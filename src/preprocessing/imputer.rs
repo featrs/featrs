@@ -25,6 +25,18 @@ pub enum Strategy {
     Constant(f64),
 }
 
+impl Strategy {
+    /// Short strategy label used in error messages.
+    fn label(&self) -> &'static str {
+        match self {
+            Strategy::Mean => "Mean",
+            Strategy::Median => "Median",
+            Strategy::MostFrequent => "MostFrequent",
+            Strategy::Constant(_) => "Constant",
+        }
+    }
+}
+
 /// Impute missing values using basic statistics.
 ///
 /// Only operates on [`Float64`](DataType::Float64) columns. A `NaN` cell
@@ -83,6 +95,25 @@ impl SimpleImputer {
     pub fn constant(value: f64) -> Self {
         Self::new(Strategy::Constant(value))
     }
+
+    /// Reject a non-finite fill statistic from `Mean` or `Median` at fit time
+    /// instead of writing `inf` or `NaN` into every null (issue #287).
+    ///
+    /// Mean and even-length Median of large finite values can overflow to ±inf.
+    /// A ±inf already in the column always makes the Mean non-finite, and makes
+    /// the Median non-finite only when it is one of the middle values.
+    /// `MostFrequent` and `Constant` do not call this and remain unchanged.
+    fn finite_fill(&self, column: &str, statistic: &str, value: f64) -> Result<f64> {
+        if !value.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "SimpleImputer({}): column '{}' {} overflowed or is not finite",
+                self.strategy.label(),
+                column,
+                statistic
+            )));
+        }
+        Ok(value)
+    }
 }
 
 impl Fit<DataFrame> for SimpleImputer {
@@ -129,38 +160,43 @@ impl Fit<DataFrame> for SimpleImputer {
                 Strategy::Mean => {
                     if all_vals.is_empty() {
                         return Err(Error::Computation(format!(
-                            "SimpleImputer(Mean): column '{}' has no non-missing values. \
+                            "SimpleImputer({}): column '{}' has no non-missing values. \
                              Cannot compute the mean of an all-null or all-NaN column. \
                              Use Strategy::Constant instead.",
+                            self.strategy.label(),
                             name
                         )));
                     }
-                    all_vals.iter().sum::<f64>() / all_vals.len() as f64
+                    let mean = all_vals.iter().sum::<f64>() / all_vals.len() as f64;
+                    self.finite_fill(&name, "mean", mean)?
                 }
                 Strategy::Median => {
                     let mut sorted = all_vals.clone();
                     sorted.sort_by(|a, b| a.total_cmp(b));
                     if sorted.is_empty() {
                         return Err(Error::Computation(format!(
-                            "SimpleImputer(Median): column '{}' has no non-missing values. \
+                            "SimpleImputer({}): column '{}' has no non-missing values. \
                              Cannot compute the median of an all-null or all-NaN column. \
                              Use Strategy::Constant instead.",
+                            self.strategy.label(),
                             name
                         )));
                     }
                     let mid = sorted.len() / 2;
-                    if sorted.len().is_multiple_of(2) {
+                    let median = if sorted.len().is_multiple_of(2) {
                         (sorted[mid - 1] + sorted[mid]) / 2.0
                     } else {
                         sorted[mid]
-                    }
+                    };
+                    self.finite_fill(&name, "median", median)?
                 }
                 Strategy::MostFrequent => {
                     if all_vals.is_empty() {
                         return Err(Error::Computation(format!(
-                            "SimpleImputer(MostFrequent): column '{}' has no non-missing values. \
+                            "SimpleImputer({}): column '{}' has no non-missing values. \
                              Cannot compute the mode of an all-null or all-NaN column. \
                              Use Strategy::Constant instead.",
+                            self.strategy.label(),
                             name
                         )));
                     }
@@ -173,7 +209,8 @@ impl Fit<DataFrame> for SimpleImputer {
                         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
                         .ok_or_else(|| {
                             Error::Computation(format!(
-                                "SimpleImputer(MostFrequent): column '{}' has no non-missing values",
+                                "SimpleImputer({}): column '{}' has no non-missing values",
+                                self.strategy.label(),
                                 name
                             ))
                         })?;
@@ -181,24 +218,6 @@ impl Fit<DataFrame> for SimpleImputer {
                 }
                 Strategy::Constant(v) => v,
             };
-
-            // Mean and even-length Median of large finite values can overflow
-            // to ±inf. A ±inf already in the column always makes the Mean
-            // non-finite, and makes the Median non-finite only when it is one
-            // of the middle values. Reject at fit rather than writing inf or
-            // NaN into every null (issue #287). MostFrequent and Constant are
-            // unchanged.
-            if matches!(self.strategy, Strategy::Mean | Strategy::Median) && !fill.is_finite() {
-                let (label, stat) = match self.strategy {
-                    Strategy::Mean => ("Mean", "mean"),
-                    Strategy::Median => ("Median", "median"),
-                    _ => unreachable!(),
-                };
-                return Err(Error::InvalidInput(format!(
-                    "SimpleImputer({}): column '{}' {} overflowed or is not finite",
-                    label, name, stat
-                )));
-            }
 
             fill_values.insert(name, fill);
         }
@@ -526,7 +545,7 @@ mod tests {
     /// Regression for #287: a Mean or even-length Median of finite values
     /// near the top of the f64 range can overflow to +inf. Fit must reject
     /// that non-finite statistic instead of writing inf into every null cell.
-    fn overflowing_mean_frame() -> DataFrame {
+    fn overflowing_frame() -> DataFrame {
         let x = Column::from(Series::new(
             "x".into(),
             &[Some(1.7e308_f64), Some(1.7e308), None],
@@ -535,31 +554,38 @@ mod tests {
     }
 
     #[test]
-    fn test_imputer_mean_overflow_error() {
-        let mut imp = SimpleImputer::mean();
-        let err = imp.fit(overflowing_mean_frame()).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(_)),
-            "Mean overflow must be InvalidInput, got {err}"
-        );
-        assert!(
-            err.to_string().contains("overflow"),
-            "error should mention overflow, got {err}"
-        );
+    fn test_strategy_label() {
+        assert_eq!(Strategy::Mean.label(), "Mean");
+        assert_eq!(Strategy::Median.label(), "Median");
+        assert_eq!(Strategy::MostFrequent.label(), "MostFrequent");
+        assert_eq!(Strategy::Constant(0.0).label(), "Constant");
     }
 
     #[test]
-    fn test_imputer_median_overflow_error() {
-        let mut imp = SimpleImputer::median();
-        let err = imp.fit(overflowing_mean_frame()).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(_)),
-            "Median overflow must be InvalidInput, got {err}"
-        );
-        assert!(
-            err.to_string().contains("overflow"),
-            "error should mention overflow, got {err}"
-        );
+    fn test_imputer_overflow_error() {
+        for mut imp in [SimpleImputer::mean(), SimpleImputer::median()] {
+            let label = imp.strategy.label();
+            let stat = label.to_ascii_lowercase();
+            let expected_name = format!("SimpleImputer({label})");
+            let err = imp.fit(overflowing_frame()).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "{label} overflow must be InvalidInput, got {err}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("overflow"),
+                "error should mention overflow, got {msg}"
+            );
+            assert!(
+                msg.contains(&expected_name),
+                "error should name {expected_name}, got {msg}"
+            );
+            assert!(
+                msg.contains(&stat),
+                "error should mention {stat}, got {msg}"
+            );
+        }
     }
 
     #[test]
