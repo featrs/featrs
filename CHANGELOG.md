@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `PolynomialFeatures.fit` detects generated-name collisions for degree three
+  or higher with ordinary powers without building the full list of terms (#345).
 - `FRegression` skips rows with non-finite feature or target values per
   feature, so NaN and infinity no longer corrupt feature scores (#342).
 - `MinMaxScaler` now returns `Error::InvalidInput` at fit when a finite
