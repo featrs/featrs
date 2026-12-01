@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `DatetimeFeatures.transform` returns `Error::InvalidInput` with the column
+  name and actual dtype when a fitted column is no longer Date or Datetime (#339).
 - `PolynomialFeatures.fit` detects generated-name collisions for degree three
   or higher with ordinary powers without building the full list of terms (#345).
 - `FRegression` skips rows with non-finite feature or target values per

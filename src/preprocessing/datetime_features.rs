@@ -329,6 +329,14 @@ impl Transform<DataFrame> for DatetimeFeatures {
                 .as_materialized_series()
                 .clone();
 
+            if !is_datetime_dtype(s.dtype()) {
+                return Err(Error::InvalidInput(format!(
+                    "DatetimeFeatures.transform: column '{col}' has dtype {}; expected Date or \
+                     Datetime. Convert it to Date or Datetime before transforming.",
+                    s.dtype()
+                )));
+            }
+
             for comp in &self.components {
                 let result = extract_component(&s, *comp, col)?;
                 let out_name = format!("{col}_{}", comp.suffix());
@@ -785,6 +793,42 @@ mod tests {
         let mut xf = DatetimeFeatures::new().columns(&["x"]);
         let err = xf.fit(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn test_transform_rejects_changed_date_dtype() {
+        let date = date_col("d", &[Some(D0)]);
+        let floats = Series::new("d".into(), &[1.0_f64]).into();
+        assert_transform_rejects_changed_dtype(date, floats);
+    }
+
+    #[test]
+    fn test_transform_rejects_changed_datetime_dtype() {
+        let datetime = datetime_col("t", &[Some(T0)]);
+        let integers = Series::new("t".into(), &[1_i64]).into();
+        assert_transform_rejects_changed_dtype(datetime, integers);
+    }
+
+    fn assert_transform_rejects_changed_dtype(fitted: Column, changed: Column) {
+        let name = changed.name().to_string();
+        let dtype = changed.dtype().to_string();
+        let mut xf = DatetimeFeatures::new()
+            .columns(&[&name])
+            .components(&[DatetimeComponent::Year]);
+        xf.fit(DataFrame::new(1, vec![fitted]).unwrap()).unwrap();
+
+        let err = xf
+            .transform(DataFrame::new(1, vec![changed]).unwrap())
+            .unwrap_err();
+        match err {
+            Error::InvalidInput(msg) => {
+                assert!(
+                    msg.contains(&format!("column '{name}' has dtype {dtype}")),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected Error::InvalidInput, got {other:?}"),
+        }
     }
 
     #[test]
