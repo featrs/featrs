@@ -159,7 +159,7 @@ impl Transform<DataFrame> for MaxAbsScaler {
 
         let mut out = x.clone();
         for (name, scale) in names.iter().zip(max_abs) {
-            replace_f64_column(&mut out, name, "MaxAbsScaler", |v| {
+            replace_f64_column(&mut out, name, "MaxAbsScaler", "transform", |v| {
                 if *scale == 0.0 {
                     // All-zero column at fit time: division by zero is
                     // undefined, so the value is passed through unchanged.
@@ -195,7 +195,7 @@ impl InverseTransform<DataFrame> for MaxAbsScaler {
 
         let mut out = x.clone();
         for (name, scale) in names.iter().zip(max_abs) {
-            replace_f64_column(&mut out, name, "MaxAbsScaler", |v| {
+            replace_f64_column(&mut out, name, "MaxAbsScaler", "inverse_transform", |v| {
                 if *scale == 0.0 { v } else { v * *scale }
             })?;
         }

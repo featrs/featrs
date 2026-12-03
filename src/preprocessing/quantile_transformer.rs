@@ -204,19 +204,25 @@ impl Transform<DataFrame> for QuantileTransformer {
             let min_ref = references[0];
             let max_ref = references[n_q - 1];
 
-            replace_f64_column(&mut out, &qr.name, "QuantileTransformer", |v| {
-                if v.is_nan() {
-                    return f64::NAN;
-                }
-                let rank = map_value_to_rank(v, min_ref, max_ref, references, n_q);
-                match normal {
-                    Some(ref dist) => {
-                        let clipped = rank.clamp(PROBIT_EPSILON, 1.0 - PROBIT_EPSILON);
-                        dist.inverse_cdf(clipped)
+            replace_f64_column(
+                &mut out,
+                &qr.name,
+                "QuantileTransformer",
+                "transform",
+                |v| {
+                    if v.is_nan() {
+                        return f64::NAN;
                     }
-                    None => rank,
-                }
-            })?;
+                    let rank = map_value_to_rank(v, min_ref, max_ref, references, n_q);
+                    match normal {
+                        Some(ref dist) => {
+                            let clipped = rank.clamp(PROBIT_EPSILON, 1.0 - PROBIT_EPSILON);
+                            dist.inverse_cdf(clipped)
+                        }
+                        None => rank,
+                    }
+                },
+            )?;
         }
 
         Ok(out)
@@ -283,16 +289,22 @@ impl InverseTransform<DataFrame> for QuantileTransformer {
                 continue;
             }
 
-            replace_f64_column(&mut out, &qr.name, "QuantileTransformer", |v| {
-                if v.is_nan() {
-                    return f64::NAN;
-                }
-                let rank = match normal {
-                    Some(ref dist) => dist.cdf(v),
-                    None => v,
-                };
-                map_rank_to_value(rank, references, n_q)
-            })?;
+            replace_f64_column(
+                &mut out,
+                &qr.name,
+                "QuantileTransformer",
+                "inverse_transform",
+                |v| {
+                    if v.is_nan() {
+                        return f64::NAN;
+                    }
+                    let rank = match normal {
+                        Some(ref dist) => dist.cdf(v),
+                        None => v,
+                    };
+                    map_rank_to_value(rank, references, n_q)
+                },
+            )?;
         }
 
         Ok(out)

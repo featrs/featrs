@@ -228,7 +228,9 @@ impl Transform<DataFrame> for StandardScaler {
         for p in params {
             let mean = p.mean;
             let std = p.std;
-            replace_f64_column(&mut out, &p.name, "StandardScaler", |v| (v - mean) / std)?;
+            replace_f64_column(&mut out, &p.name, "StandardScaler", "transform", |v| {
+                (v - mean) / std
+            })?;
         }
 
         Ok(out)
@@ -303,7 +305,13 @@ impl InverseTransform<DataFrame> for StandardScaler {
         for p in params {
             let mean = p.mean;
             let std = p.std;
-            replace_f64_column(&mut out, &p.name, "StandardScaler", |v| v * std + mean)?;
+            replace_f64_column(
+                &mut out,
+                &p.name,
+                "StandardScaler",
+                "inverse_transform",
+                |v| v * std + mean,
+            )?;
         }
 
         Ok(out)
@@ -474,7 +482,7 @@ impl Transform<DataFrame> for MinMaxScaler {
         })? {
             let min = p.min;
             let scale = p.scale;
-            replace_f64_column(&mut out, &p.name, "MinMaxScaler", |v| {
+            replace_f64_column(&mut out, &p.name, "MinMaxScaler", "transform", |v| {
                 (v - min) * scale + r_min
             })?;
         }
@@ -553,9 +561,13 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
         for p in params {
             let min = p.min;
             let scale = p.scale;
-            replace_f64_column(&mut out, &p.name, "MinMaxScaler", |v| {
-                (v - r_min) / scale + min
-            })?;
+            replace_f64_column(
+                &mut out,
+                &p.name,
+                "MinMaxScaler",
+                "inverse_transform",
+                |v| (v - r_min) / scale + min,
+            )?;
         }
 
         Ok(out)
@@ -788,7 +800,9 @@ impl Transform<DataFrame> for RobustScaler {
         })? {
             let center = p.center;
             let scale = p.scale;
-            replace_f64_column(&mut out, &p.name, "RobustScaler", |v| (v - center) / scale)?;
+            replace_f64_column(&mut out, &p.name, "RobustScaler", "transform", |v| {
+                (v - center) / scale
+            })?;
         }
 
         Ok(out)
@@ -816,7 +830,13 @@ impl InverseTransform<DataFrame> for RobustScaler {
         for p in params {
             let center = p.center;
             let scale = p.scale;
-            replace_f64_column(&mut out, &p.name, "RobustScaler", |v| v * scale + center)?;
+            replace_f64_column(
+                &mut out,
+                &p.name,
+                "RobustScaler",
+                "inverse_transform",
+                |v| v * scale + center,
+            )?;
         }
 
         Ok(out)

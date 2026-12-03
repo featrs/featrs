@@ -330,13 +330,19 @@ impl Transform<DataFrame> for LogTransformer {
         let mut out = x.clone();
 
         for name in &self.fitted_columns {
-            replace_f64_column(&mut out, name, "LogTransformer", |v| match self.method {
-                LogMethod::Ln => v.ln(),
-                LogMethod::Log1p => v.ln_1p(),
-                LogMethod::Log2 => v.log2(),
-                LogMethod::Log10 => v.log10(),
-                LogMethod::LogBase(b) => v.log(b),
-            })?;
+            replace_f64_column(
+                &mut out,
+                name,
+                "LogTransformer",
+                "transform",
+                |v| match self.method {
+                    LogMethod::Ln => v.ln(),
+                    LogMethod::Log1p => v.ln_1p(),
+                    LogMethod::Log2 => v.log2(),
+                    LogMethod::Log10 => v.log10(),
+                    LogMethod::LogBase(b) => v.log(b),
+                },
+            )?;
         }
 
         Ok(out)
@@ -423,13 +429,19 @@ impl InverseTransform<DataFrame> for LogTransformer {
         let mut out = x.clone();
 
         for name in &self.fitted_columns {
-            replace_f64_column(&mut out, name, "LogTransformer", |v| match self.method {
-                LogMethod::Ln => v.exp(),
-                LogMethod::Log1p => v.exp_m1(),
-                LogMethod::Log2 => 2.0_f64.powf(v),
-                LogMethod::Log10 => 10.0_f64.powf(v),
-                LogMethod::LogBase(b) => b.powf(v),
-            })?;
+            replace_f64_column(
+                &mut out,
+                name,
+                "LogTransformer",
+                "inverse_transform",
+                |v| match self.method {
+                    LogMethod::Ln => v.exp(),
+                    LogMethod::Log1p => v.exp_m1(),
+                    LogMethod::Log2 => 2.0_f64.powf(v),
+                    LogMethod::Log10 => 10.0_f64.powf(v),
+                    LogMethod::LogBase(b) => b.powf(v),
+                },
+            )?;
         }
 
         Ok(out)

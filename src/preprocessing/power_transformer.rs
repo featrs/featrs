@@ -365,15 +365,15 @@ impl Transform<DataFrame> for PowerTransformer {
             let method = self.method;
 
             if method == PowerMethod::BoxCox {
-                let s = out.column(p.name.as_str()).map_err(|e| {
+                let s = out.column(p.name.as_str()).map_err(|_| {
                     Error::InvalidInput(format!(
-                        "PowerTransformer.transform: column '{}' not found. {e}",
+                        "PowerTransformer.transform: column '{}' not found",
                         p.name
                     ))
                 })?;
-                let ca = s.f64().map_err(|e| {
+                let ca = s.f64().map_err(|_| {
                     Error::InvalidInput(format!(
-                        "PowerTransformer.transform: column '{}' has dtype {}; expected Float64. {e}",
+                        "PowerTransformer.transform: column '{}' has dtype {}; expected Float64",
                         p.name,
                         s.dtype()
                     ))
@@ -388,13 +388,19 @@ impl Transform<DataFrame> for PowerTransformer {
                 }
             }
 
-            replace_f64_column(&mut out, &p.name, "PowerTransformer", move |v| {
-                let y = match method {
-                    PowerMethod::BoxCox => box_cox(v, lambda),
-                    PowerMethod::YeoJohnson => yeo_johnson(v, lambda),
-                };
-                (y - mean) / std
-            })?;
+            replace_f64_column(
+                &mut out,
+                &p.name,
+                "PowerTransformer",
+                "transform",
+                move |v| {
+                    let y = match method {
+                        PowerMethod::BoxCox => box_cox(v, lambda),
+                        PowerMethod::YeoJohnson => yeo_johnson(v, lambda),
+                    };
+                    (y - mean) / std
+                },
+            )?;
         }
 
         Ok(out)
@@ -435,16 +441,16 @@ impl InverseTransform<DataFrame> for PowerTransformer {
             let std = p.std;
 
             let bad = {
-                let s = out.column(p.name.as_str()).map_err(|e| {
+                let s = out.column(p.name.as_str()).map_err(|_| {
                     Error::InvalidInput(format!(
-                        "PowerTransformer.inverse_transform: column '{}' not found. {e}",
+                        "PowerTransformer.inverse_transform: column '{}' not found",
                         p.name
                     ))
                 })?;
-                let ca = s.f64().map_err(|e| {
+                let ca = s.f64().map_err(|_| {
                     Error::InvalidInput(format!(
                         "PowerTransformer.inverse_transform: column '{}' has dtype {}; \
-                         expected Float64. {e}",
+                         expected Float64",
                         p.name,
                         s.dtype()
                     ))
@@ -463,9 +469,13 @@ impl InverseTransform<DataFrame> for PowerTransformer {
                 )));
             }
 
-            replace_f64_column(&mut out, &p.name, "PowerTransformer", move |v| {
-                inverse_power(v * std + mean, method, lambda).unwrap_or(f64::NAN)
-            })?;
+            replace_f64_column(
+                &mut out,
+                &p.name,
+                "PowerTransformer",
+                "inverse_transform",
+                move |v| inverse_power(v * std + mean, method, lambda).unwrap_or(f64::NAN),
+            )?;
         }
 
         Ok(out)

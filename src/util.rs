@@ -68,16 +68,23 @@ pub(crate) fn finite_f64_values(
 /// replacing the column in place.
 ///
 /// `f` maps each non-null `f64` value to its replacement; nulls are preserved.
-/// `who` names the calling transformer for error context.
+/// `who` names the calling transformer and `op` the method being run
+/// (`"transform"` or `"inverse_transform"`) for error context.
 ///
 /// This collapses the `column(name).unwrap()` → `f64().unwrap()` →
 /// `replace(...).unwrap()` boilerplate that would otherwise be duplicated in
 /// every f64-based transformer's `transform` implementation.
-pub fn replace_f64_column<F>(df: &mut DataFrame, name: &str, who: &str, f: F) -> Result<()>
+pub fn replace_f64_column<F>(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    f: F,
+) -> Result<()>
 where
     F: Fn(f64) -> f64,
 {
-    replace_f64_column_opt(df, name, who, move |v| Some(f(v)))
+    replace_f64_column_opt(df, name, who, op, move |v| Some(f(v)))
 }
 
 /// Apply a per-element optional f64 transform to a single named column of `df`,
@@ -86,24 +93,31 @@ where
 /// Unlike [`replace_f64_column`], `f` may return `None` to emit a null,
 /// letting callers map sentinel values such as `NaN` to missing data instead
 /// of a computed value. Input nulls never reach `f` and stay null.
-/// `who` names the calling transformer for error context.
-pub fn replace_f64_column_opt<F>(df: &mut DataFrame, name: &str, who: &str, f: F) -> Result<()>
+/// `who` names the calling transformer and `op` the method being run for
+/// error context.
+pub fn replace_f64_column_opt<F>(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    f: F,
+) -> Result<()>
 where
     F: Fn(f64) -> Option<f64>,
 {
-    let s = df.column(name).map_err(|e| {
-        Error::InvalidInput(format!("{who}.transform: column '{name}' not found. {e}"))
-    })?;
-    let ca = s.f64().map_err(|e| {
+    let s = df
+        .column(name)
+        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
+    let ca = s.f64().map_err(|_| {
         Error::InvalidInput(format!(
-            "{who}.transform: column '{name}' has dtype {}; expected Float64. {e}",
+            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
             s.dtype()
         ))
     })?;
     let mapped: ChunkedArray<Float64Type> = ca.iter().map(|opt| opt.and_then(&f)).collect();
     df.replace(name, mapped.into_series().into()).map_err(|e| {
         Error::Computation(format!(
-            "{who}.transform: failed to replace column '{name}'. {e}"
+            "{who}.{op}: failed to replace column '{name}'. {e}"
         ))
     })?;
     Ok(())
@@ -214,7 +228,7 @@ mod tests {
         ));
         let mut df = DataFrame::new(3, vec![x]).unwrap();
 
-        replace_f64_column_opt(&mut df, "x", "Test", |v| {
+        replace_f64_column_opt(&mut df, "x", "Test", "transform", |v| {
             if v.is_nan() { None } else { Some(v) }
         })
         .unwrap();
@@ -228,7 +242,7 @@ mod tests {
     #[test]
     fn test_replace_f64_column_opt_missing_column_errors() {
         let mut df = DataFrame::new(0, Vec::<Column>::new()).unwrap();
-        let err = replace_f64_column_opt(&mut df, "nope", "Test", Some).unwrap_err();
+        let err = replace_f64_column_opt(&mut df, "nope", "Test", "transform", Some).unwrap_err();
         assert!(
             err.to_string().contains("not found"),
             "error should name the missing column"
@@ -239,7 +253,7 @@ mod tests {
     fn test_replace_f64_column_opt_wrong_dtype_errors() {
         let s = Column::from(Series::new("s".into(), &["a".to_string(), "b".to_string()]));
         let mut df = DataFrame::new(2, vec![s]).unwrap();
-        let err = replace_f64_column_opt(&mut df, "s", "Test", Some).unwrap_err();
+        let err = replace_f64_column_opt(&mut df, "s", "Test", "transform", Some).unwrap_err();
         assert!(
             err.to_string().contains("expected Float64"),
             "error should mention the dtype requirement"

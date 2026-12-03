@@ -236,7 +236,9 @@ impl Transform<DataFrame> for Winsorizer {
             // order the pair defensively.
             let lo = p.lo.min(p.hi);
             let hi = p.lo.max(p.hi);
-            replace_f64_column(&mut out, &p.name, "Winsorizer", |v| v.clamp(lo, hi))?;
+            replace_f64_column(&mut out, &p.name, "Winsorizer", "transform", |v| {
+                v.clamp(lo, hi)
+            })?;
         }
 
         Ok(out)
