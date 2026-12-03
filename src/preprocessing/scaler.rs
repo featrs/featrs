@@ -634,7 +634,8 @@ impl Default for RobustScaler {
 /// Interpolates between the two nearest elements when the percentile falls
 /// between them, per the `numpy.percentile` default (linear) method.
 /// Returns `0.0` for an empty slice; for a single element the element
-/// itself. Shared by the quantile-based transformers (e.g. `Winsorizer`).
+/// itself. Shared by `RobustScaler` and the quantile-based transformers
+/// (e.g. `Winsorizer`).
 pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
     if n == 0 {
@@ -699,7 +700,27 @@ impl Fit<DataFrame> for RobustScaler {
                 ))
             })?;
 
-            let (Some(median), Some(q1), Some(q3)) = (median, q1, q3) else {
+            let quantiles = match (median, q1, q3) {
+                (Some(median), Some(q1), Some(q3))
+                    if median.is_finite() && q1.is_finite() && q3.is_finite() =>
+                {
+                    Some((median, q1, q3))
+                }
+                (Some(_), Some(_), Some(_)) => {
+                    // Polars interpolates as `lower + fraction * (upper - lower)`,
+                    // which overflows when the bounds have opposite signs near
+                    // f64::MAX. The weighted form keeps the products in range.
+                    let mut vals: Vec<f64> = finite.iter().flatten().collect();
+                    vals.sort_by(|a, b| a.total_cmp(b));
+                    Some((
+                        percentile_sorted(&vals, 50.0),
+                        percentile_sorted(&vals, 25.0),
+                        percentile_sorted(&vals, 75.0),
+                    ))
+                }
+                _ => None,
+            };
+            let Some((median, q1, q3)) = quantiles else {
                 return Err(Error::Computation(format!(
                     "RobustScaler: column '{}' has no non-null, finite values. \
                      Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
@@ -1252,6 +1273,23 @@ mod tests {
         assert_relative_eq!(vals[2], 0.0, epsilon = 1e-6);
         assert_relative_eq!(vals[3], 0.5, epsilon = 1e-6);
         assert_relative_eq!(vals[4], 1.0, epsilon = 1e-6);
+    }
+
+    /// Regression: linear interpolation that computes `upper - lower` first
+    /// overflows for opposite-sign extreme values. The scaler keeps the
+    /// weighted interpolation, so [-1e308, 1e308] fits with a finite median
+    /// and IQR.
+    #[test]
+    fn test_robust_scaler_opposite_extreme_values_fit() {
+        let x = Column::from(Series::new("x".into(), &[-1.0e308_f64, 1.0e308]));
+        let df = DataFrame::new(2, vec![x]).unwrap();
+        let mut scaler = RobustScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let out = scaler.transform(df).unwrap();
+        let vals = column_values(&out, "x");
+
+        assert_relative_eq!(vals[0], -1.0, epsilon = 1e-12);
+        assert_relative_eq!(vals[1], 1.0, epsilon = 1e-12);
     }
 
     /// RobustScaler must reject columns where IQR computation overflows f64.
