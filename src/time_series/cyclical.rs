@@ -8,6 +8,7 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
+use std::collections::HashSet;
 
 /// Encode cyclical features with sin/cos transformation.
 ///
@@ -18,6 +19,10 @@ use polars::prelude::*;
 /// `>= 1`; otherwise `fit` returns [`Error::InvalidInput`] whose message
 /// contains `period must be >= 1`. A zero period would divide by zero and
 /// silently emit `NaN`/`±Inf` encodings.
+///
+/// Each column may be configured only once; a repeated column makes `fit`
+/// return [`Error::InvalidInput`], since the later period would overwrite
+/// the earlier one's `{col}_sin`/`{col}_cos` output.
 ///
 /// # Example
 ///
@@ -103,6 +108,15 @@ impl Fit<DataFrame> for CyclicalEncoder {
             if *period < 1.0 {
                 return Err(Error::InvalidInput(format!(
                     "CyclicalEncoder: period must be >= 1 (got {period} for column '{col}')."
+                )));
+            }
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (col, _) in &self.columns {
+            if !seen.insert(col.as_str()) {
+                return Err(Error::InvalidInput(format!(
+                    "CyclicalEncoder: duplicate column '{col}' in columns. \
+                     Each column may be configured once."
                 )));
             }
         }
@@ -281,6 +295,32 @@ mod tests {
         assert!(
             matches!(err, Error::InvalidInput(ref msg) if msg.contains("period must be >= 1")),
             "Expected Error::InvalidInput containing 'period must be >= 1', got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_duplicate_column_rejected_with_periods() {
+        let vals = Column::from(Series::new("hour".into(), &[6.0_f64]));
+        let df = DataFrame::new(1, vec![vals]).unwrap();
+        let mut enc = CyclicalEncoder::with_periods(&[("hour", 24), ("hour", 12)]);
+        let err = enc.fit(df).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(ref msg) if msg.contains("duplicate column 'hour'")),
+            "Expected Error::InvalidInput naming duplicate 'hour', got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_duplicate_column_rejected_new() {
+        let vals = Column::from(Series::new("x".into(), &[6.0_f64]));
+        let df = DataFrame::new(1, vec![vals]).unwrap();
+        let mut enc = CyclicalEncoder::new(&["x", "x"], 24);
+        let err = enc.fit(df).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(ref msg) if msg.contains("duplicate column 'x'")),
+            "Expected Error::InvalidInput naming duplicate 'x', got: {:?}",
             err
         );
     }
