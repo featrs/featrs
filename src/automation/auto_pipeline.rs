@@ -418,7 +418,7 @@ impl AutoPipeline {
     /// Build a pipeline whose policy is inferred from `df`.
     ///
     /// The returned pipeline uses the default configuration plus automatic
-    /// imputation when a `Float64` column has missing values and automatic
+    /// imputation when a `Float64` column has missing values (null or `NaN`) and automatic
     /// scaling when the frame has at least one `Float64` column.
     ///
     /// # Errors
@@ -447,7 +447,13 @@ impl AutoPipeline {
         let mut has_missing_numeric = false;
         for column in numeric {
             has_numeric = true;
-            if column.null_count() > 0 {
+            // Polars does not count NaN as null, but `AutoImputer` treats it as
+            // missing, so check for both.
+            if column.null_count() > 0
+                || column
+                    .f64()
+                    .is_ok_and(|ca| ca.iter().flatten().any(f64::is_nan))
+            {
                 has_missing_numeric = true;
             }
         }
@@ -1521,6 +1527,19 @@ mod tests {
         let auto = AutoPipeline::from_inferred_schema(&strings).unwrap();
         assert!(auto.config().scaler.is_none());
         assert!(auto.config().imputer.is_none());
+    }
+
+    #[test]
+    fn from_inferred_schema_imputes_nan_only_missing() {
+        let x = frame(vec![f64_column("x", &[1.0, f64::NAN, 3.0])]);
+        let mut auto = AutoPipeline::from_inferred_schema(&x).unwrap();
+        assert!(auto.config().imputer.is_some());
+
+        auto.fit(x.clone()).unwrap();
+        let out = auto.transform(x).unwrap();
+        let values = out.column("x").unwrap().f64().unwrap().clone();
+        assert_eq!(values.null_count(), 0);
+        assert!(!values.iter().flatten().any(f64::is_nan));
     }
 
     #[test]
