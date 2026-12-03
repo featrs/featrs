@@ -466,13 +466,19 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                 let mut out = x.clone();
                 for be in bins {
                     let edges = be.edges.clone();
-                    replace_f64_column(&mut out, &be.column, "KBinsDiscretizer", |v| {
-                        if v.is_finite() {
-                            bin_index(&edges, v) as f64
-                        } else {
-                            f64::NAN
-                        }
-                    })?;
+                    replace_f64_column(
+                        &mut out,
+                        &be.column,
+                        "KBinsDiscretizer",
+                        "transform",
+                        |v| {
+                            if v.is_finite() {
+                                bin_index(&edges, v) as f64
+                            } else {
+                                f64::NAN
+                            }
+                        },
+                    )?;
                 }
                 Ok(out)
             }

@@ -139,7 +139,7 @@ impl Transform<DataFrame> for Binarizer {
         let threshold = self.threshold;
 
         for name in &col_names {
-            replace_f64_column_opt(&mut out, name.as_str(), "Binarizer", |v| {
+            replace_f64_column_opt(&mut out, name.as_str(), "Binarizer", "transform", |v| {
                 if v.is_nan() {
                     None
                 } else if v > threshold {

@@ -328,7 +328,9 @@ impl Transform<DataFrame> for OutlierClipper {
             // min > max, so order the pair defensively.
             let lo = p.lo.min(p.hi);
             let hi = p.lo.max(p.hi);
-            replace_f64_column(&mut out, &p.name, "OutlierClipper", |v| v.clamp(lo, hi))?;
+            replace_f64_column(&mut out, &p.name, "OutlierClipper", "transform", |v| {
+                v.clamp(lo, hi)
+            })?;
         }
 
         Ok(out)

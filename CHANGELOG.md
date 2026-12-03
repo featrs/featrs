@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `inverse_transform` column errors on `StandardScaler`, `MinMaxScaler`,
+  `RobustScaler`, `MaxAbsScaler`, `LogTransformer`, `PowerTransformer`, and
+  `QuantileTransformer` now name `inverse_transform` instead of `transform`.
+  Missing-column and dtype errors no longer repeat the Polars reason after the
+  message (#383).
 - `DatetimeFeatures.transform` returns `Error::InvalidInput` with the column
   name and actual dtype when a fitted column is no longer Date or Datetime (#339).
 - `PolynomialFeatures.fit` detects generated-name collisions for degree three
