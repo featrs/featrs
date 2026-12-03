@@ -3,7 +3,9 @@
 //! These utilities exist to keep the per-transformer code free of duplicated
 //! column-discovery, validation, and in-place replacement boilerplate.
 
-use polars::prelude::{ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series};
+use polars::prelude::{
+    ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
+};
 
 use crate::traits::{Error, Result};
 
@@ -44,6 +46,22 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
         )));
     }
     Ok(cols)
+}
+
+/// The non-null, finite values of a `Float64` column.
+///
+/// Returns the column unchanged when every value is already finite, so the
+/// common case costs one scan instead of a copy. `who` names the calling
+/// transformer for error context.
+pub(crate) fn finite_f64_values(
+    ca: &ChunkedArray<Float64Type>,
+    who: &str,
+) -> Result<ChunkedArray<Float64Type>> {
+    if ca.iter().all(|v| v.is_some_and(f64::is_finite)) {
+        return Ok(ca.clone());
+    }
+    ca.filter(&ca.is_finite())
+        .map_err(|e| Error::Computation(format!("{who}: failed to filter non-finite values. {e}")))
 }
 
 /// Apply a per-element f64 transform to a single named column of `df`,

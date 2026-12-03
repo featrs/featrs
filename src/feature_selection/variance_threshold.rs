@@ -11,6 +11,7 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::subset_names;
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::finite_f64_values;
 use polars::prelude::*;
 
 /// Remove features with variance below a threshold.
@@ -108,14 +109,14 @@ impl Fit<DataFrame> for VarianceThreshold {
                     e
                 ))
             })?;
-            let vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
-            if vals.is_empty() {
+            let finite = finite_f64_values(ca, "VarianceThreshold")?;
+            let Some(var) = finite.var(0) else {
                 continue;
-            }
-            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-            let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
-
-            if var >= self.threshold {
+            };
+            // A finite column whose sum overflows f64 yields a non-finite
+            // variance; treat an overflowed variance as unbounded so the
+            // column is retained, as it was before the kernel switch.
+            if var.is_nan() || var >= self.threshold {
                 selected.push(name);
             }
         }
@@ -284,6 +285,27 @@ mod tests {
 
         assert_eq!(result.width(), 1);
         assert_eq!(result.get_column_names()[0].as_str(), "good");
+    }
+
+    /// A column can hold finite values whose variance is not representable
+    /// in f64. An overflowed variance must count as unbounded, not as zero,
+    /// so the column is retained.
+    #[test]
+    fn test_variance_threshold_overflowing_variance_keeps_column() {
+        let df = DataFrame::new(
+            4,
+            vec![Column::from(Series::new(
+                "huge".into(),
+                &[1.0e308f64, 0.9e308, 1.1e308, 1.2e308],
+            ))],
+        )
+        .unwrap();
+
+        let mut vt = VarianceThreshold::new(0.5);
+        vt.fit(df.clone()).unwrap();
+        let result = vt.transform(df).unwrap();
+
+        assert_eq!(result.get_column_names(), &["huge"]);
     }
 
     #[test]
