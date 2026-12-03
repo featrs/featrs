@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drops by about 80% for `MinMaxScaler` and 35% for `RobustScaler` on the
   scaler benchmarks (#24).
 
+### Changed (breaking)
+
+- `util::replace_f64_column` and `util::replace_f64_column_opt` take an `op`
+  argument after `who` and before the mapping closure, so their column errors
+  can name the method that ran. **Migration:** pass `"transform"` from a forward
+  path or `"inverse_transform"` from an inverse path (#383).
+
 ### Fixed
 
 - `inverse_transform` column errors on `StandardScaler`, `MinMaxScaler`,
