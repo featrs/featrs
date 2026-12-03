@@ -31,6 +31,10 @@ fn check_inverse(err: Error, who: &str) {
         "{msg}"
     );
     assert!(!msg.contains(".transform:"), "{msg}");
+    assert!(
+        !msg.contains("not found. "),
+        "reason must not repeat: {msg}"
+    );
 }
 
 fn check_forward(err: Error, who: &str) {
@@ -66,3 +70,44 @@ op_label_tests!(min_max_scaler_labels_ops, MinMaxScaler, "MinMaxScaler");
 op_label_tests!(robust_scaler_labels_ops, RobustScaler, "RobustScaler");
 op_label_tests!(max_abs_scaler_labels_ops, MaxAbsScaler, "MaxAbsScaler");
 op_label_tests!(log_transformer_labels_ops, LogTransformer, "LogTransformer");
+op_label_tests!(
+    power_transformer_labels_ops,
+    PowerTransformer,
+    "PowerTransformer"
+);
+op_label_tests!(
+    quantile_transformer_labels_ops,
+    QuantileTransformer,
+    "QuantileTransformer"
+);
+
+/// The Box-Cox path checks the column before the shared helper runs.
+#[test]
+fn power_transformer_box_cox_pre_check_names_the_operation_once() {
+    let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
+    t.fit(train()).unwrap();
+    let msg = t.transform(only_x()).unwrap_err().to_string();
+    assert!(
+        msg.contains("PowerTransformer.transform: column 'y' not found"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("not found. "),
+        "reason must not repeat: {msg}"
+    );
+}
+
+#[test]
+fn power_transformer_inverse_dtype_error_does_not_repeat_the_reason() {
+    let mut t = PowerTransformer::new();
+    t.fit(train()).unwrap();
+    let msg = t.inverse_transform(int_y()).unwrap_err().to_string();
+    assert!(
+        msg.contains("PowerTransformer.inverse_transform: column 'y' has dtype i64"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("invalid series dtype"),
+        "reason must not repeat: {msg}"
+    );
+}
