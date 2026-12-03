@@ -16,7 +16,7 @@ use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{finite_f64_values, replace_f64_column, require_f64_columns};
 
 /// Standardize features by removing the mean and scaling to unit variance.
 ///
@@ -117,7 +117,7 @@ impl Fit<DataFrame> for StandardScaler {
                 ))
             })?;
 
-            let _ca = s.f64().map_err(|e| {
+            let ca = s.f64().map_err(|e| {
                 Error::InvalidInput(format!(
                     "StandardScaler: column '{}' has dtype {}; expected Float64. {}",
                     name,
@@ -126,18 +126,20 @@ impl Fit<DataFrame> for StandardScaler {
                 ))
             })?;
 
-            let vals: Vec<f64> = _ca.iter().flatten().filter(|v| v.is_finite()).collect();
+            let finite = finite_f64_values(ca, "StandardScaler")?;
 
-            if vals.is_empty() {
-                return Err(Error::Computation(format!(
-                    "StandardScaler: column '{}' has no non-null, finite values. \
-                     Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                    name
-                )));
-            }
+            let fitted_mean = match finite.mean() {
+                Some(mean) => mean,
+                None => {
+                    return Err(Error::Computation(format!(
+                        "StandardScaler: column '{}' has no non-null, finite values. \
+                         Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
+                        name
+                    )));
+                }
+            };
 
             let (col_mean, col_std) = if self.with_mean || self.with_std {
-                let fitted_mean = vals.iter().sum::<f64>() / vals.len() as f64;
                 if !fitted_mean.is_finite() {
                     return Err(Error::InvalidInput(format!(
                         "StandardScaler: column '{}' mean overflowed or is not finite. \
@@ -148,8 +150,16 @@ impl Fit<DataFrame> for StandardScaler {
                 let mean = if self.with_mean { fitted_mean } else { 0.0 };
 
                 let std = if self.with_std {
-                    let var = vals.iter().map(|v| (v - fitted_mean).powi(2)).sum::<f64>()
-                        / vals.len() as f64;
+                    let var = match finite.var(0) {
+                        Some(var) => var,
+                        None => {
+                            return Err(Error::Computation(format!(
+                                "StandardScaler: column '{}' has no non-null, finite values. \
+                                 Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
+                                name
+                            )));
+                        }
+                    };
                     if !var.is_finite() || var < 0.0 {
                         return Err(Error::InvalidInput(format!(
                             "StandardScaler: column '{}' variance overflowed or is not finite. \
@@ -396,18 +406,16 @@ impl Fit<DataFrame> for MinMaxScaler {
                     e
                 ))
             })?;
-            let vals: Vec<f64> = ca.iter().flatten().filter(|v| !v.is_nan()).collect();
-
-            if vals.is_empty() {
-                return Err(Error::Computation(format!(
-                    "MinMaxScaler: column '{}' has no non-null, non-NaN values. \
-                     Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                    name
-                )));
-            }
-
-            let col_min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-            let col_max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let (col_min, col_max) = match (ca.min(), ca.max()) {
+                (Some(min), Some(max)) if !min.is_nan() && !max.is_nan() => (min, max),
+                _ => {
+                    return Err(Error::Computation(format!(
+                        "MinMaxScaler: column '{}' has no non-null, non-NaN values. \
+                         Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
+                        name
+                    )));
+                }
+            };
             let span = col_max - col_min;
 
             // ±inf input values are left to the input policy in #183; only a
@@ -676,21 +684,50 @@ impl Fit<DataFrame> for RobustScaler {
                     e
                 ))
             })?;
-            let mut vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
+            let finite = finite_f64_values(ca, "RobustScaler")?;
 
-            if vals.is_empty() {
+            let median = finite.median();
+            let q1 = finite.quantile(0.25, QuantileMethod::Linear).map_err(|e| {
+                Error::Computation(format!(
+                    "RobustScaler: column '{}' quantile failed. {}",
+                    name, e
+                ))
+            })?;
+            let q3 = finite.quantile(0.75, QuantileMethod::Linear).map_err(|e| {
+                Error::Computation(format!(
+                    "RobustScaler: column '{}' quantile failed. {}",
+                    name, e
+                ))
+            })?;
+
+            let quantiles = match (median, q1, q3) {
+                (Some(median), Some(q1), Some(q3))
+                    if median.is_finite() && q1.is_finite() && q3.is_finite() =>
+                {
+                    Some((median, q1, q3))
+                }
+                (Some(_), Some(_), Some(_)) => {
+                    // Polars interpolates as `lower + fraction * (upper - lower)`,
+                    // which overflows when the bounds have opposite signs near
+                    // f64::MAX. The weighted form keeps the products in range.
+                    let mut vals: Vec<f64> = finite.iter().flatten().collect();
+                    vals.sort_by(|a, b| a.total_cmp(b));
+                    Some((
+                        percentile_sorted(&vals, 50.0),
+                        percentile_sorted(&vals, 25.0),
+                        percentile_sorted(&vals, 75.0),
+                    ))
+                }
+                _ => None,
+            };
+            let Some((median, q1, q3)) = quantiles else {
                 return Err(Error::Computation(format!(
                     "RobustScaler: column '{}' has no non-null, finite values. \
                      Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
                     name
                 )));
-            }
+            };
 
-            vals.sort_by(|a, b| a.total_cmp(b));
-
-            let median = percentile_sorted(&vals, 50.0);
-            let q1 = percentile_sorted(&vals, 25.0);
-            let q3 = percentile_sorted(&vals, 75.0);
             let iqr = q3 - q1;
 
             if self.with_centering && !median.is_finite() {
@@ -1080,6 +1117,31 @@ mod tests {
         assert_relative_eq!(vals[2].unwrap(), 1.0, epsilon = 1e-6);
     }
 
+    /// Fit statistics come from the finite values only. The transform still
+    /// applies the fitted formula to every non-null input, so infinities stay
+    /// infinite and NaN stays NaN.
+    #[test]
+    fn test_standard_scaler_ignores_non_finite_at_fit() {
+        let x = Column::from(Series::new(
+            "x".into(),
+            &[1.0f64, f64::INFINITY, 3.0, f64::NAN, 5.0, f64::NEG_INFINITY],
+        ));
+        let df = DataFrame::new(6, vec![x]).unwrap();
+        let mut scaler = StandardScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let out = scaler.transform(df).unwrap();
+        let ca = out.column("x").unwrap().f64().unwrap();
+        let vals: Vec<Option<f64>> = ca.iter().collect();
+
+        let std = (8.0f64 / 3.0).sqrt();
+        assert_relative_eq!(vals[0].unwrap(), -2.0 / std, epsilon = 1e-12);
+        assert!(vals[1].unwrap().is_infinite());
+        assert_relative_eq!(vals[2].unwrap(), 0.0, epsilon = 1e-12);
+        assert!(vals[3].unwrap().is_nan());
+        assert_relative_eq!(vals[4].unwrap(), 2.0 / std, epsilon = 1e-12);
+        assert!(vals[5].unwrap().is_infinite());
+    }
+
     /// Regression for #35: an all-null column must error at `fit` time.
     #[test]
     fn test_robust_scaler_all_null_column_error() {
@@ -1123,6 +1185,28 @@ mod tests {
             "NaN input must map to NaN through transform"
         );
         assert_relative_eq!(vals[2].unwrap(), 1.0, epsilon = 1e-6);
+    }
+
+    /// Median and IQR come from the finite values only. With [1, 3, 5] the
+    /// median is 3 and the IQR is 2, so the finite values scale to [-1, 0, 1].
+    #[test]
+    fn test_robust_scaler_ignores_non_finite_at_fit() {
+        let x = Column::from(Series::new(
+            "x".into(),
+            &[1.0f64, f64::NAN, 3.0, f64::INFINITY, 5.0],
+        ));
+        let df = DataFrame::new(5, vec![x]).unwrap();
+        let mut scaler = RobustScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let out = scaler.transform(df).unwrap();
+        let ca = out.column("x").unwrap().f64().unwrap();
+        let vals: Vec<Option<f64>> = ca.iter().collect();
+
+        assert_relative_eq!(vals[0].unwrap(), -1.0, epsilon = 1e-12);
+        assert!(vals[1].unwrap().is_nan());
+        assert_relative_eq!(vals[2].unwrap(), 0.0, epsilon = 1e-12);
+        assert!(vals[3].unwrap().is_infinite());
+        assert_relative_eq!(vals[4].unwrap(), 1.0, epsilon = 1e-12);
     }
 
     /// Regression for #181: extreme magnitude values (~1e300) must error
@@ -1189,6 +1273,23 @@ mod tests {
         assert_relative_eq!(vals[2], 0.0, epsilon = 1e-6);
         assert_relative_eq!(vals[3], 0.5, epsilon = 1e-6);
         assert_relative_eq!(vals[4], 1.0, epsilon = 1e-6);
+    }
+
+    /// Regression: linear interpolation that computes `upper - lower` first
+    /// overflows for opposite-sign extreme values. The scaler keeps the
+    /// weighted interpolation, so [-1e308, 1e308] fits with a finite median
+    /// and IQR.
+    #[test]
+    fn test_robust_scaler_opposite_extreme_values_fit() {
+        let x = Column::from(Series::new("x".into(), &[-1.0e308_f64, 1.0e308]));
+        let df = DataFrame::new(2, vec![x]).unwrap();
+        let mut scaler = RobustScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let out = scaler.transform(df).unwrap();
+        let vals = column_values(&out, "x");
+
+        assert_relative_eq!(vals[0], -1.0, epsilon = 1e-12);
+        assert_relative_eq!(vals[1], 1.0, epsilon = 1e-12);
     }
 
     /// RobustScaler must reject columns where IQR computation overflows f64.

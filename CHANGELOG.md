@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Polars kernels measured side by side (#21). The default profile divides
   every row count by ten; `FEATRS_BENCH_PROFILE=full` runs the larger sizes.
 
+### Changed
+
+- `StandardScaler`, `MinMaxScaler`, `RobustScaler`, and `VarianceThreshold`
+  compute their fit statistics with Polars kernels instead of hand loops.
+  `MinMaxScaler::fit` and `RobustScaler::fit` no longer copy the column into a
+  `Vec`, and `RobustScaler::fit` uses the Polars quantile kernel. Fit time
+  drops by about 80% for `MinMaxScaler` and 35% for `RobustScaler` on the
+  scaler benchmarks (#24).
+
 ### Fixed
 
 - `DatetimeFeatures.transform` returns `Error::InvalidInput` with the column
