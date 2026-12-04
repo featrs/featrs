@@ -119,8 +119,8 @@ pub enum HolidayCountry {
 ///   earlier reform — US Memorial Day/Columbus Day/Washington's Birthday,
 ///   Japan's Coming of Age, Marine, Respect for the Aged and Sports Days — the
 ///   current-era rule is used for all years, so pre-reform years are
-///   approximate. The `Date` dtype itself starts at 1970-01-01, which bounds
-///   how far back this matters in practice.
+///   approximate. Polars `Date` stores a signed day count since 1970-01-01,
+///   so it can represent dates before that epoch.
 /// - **One-off government moves are not modeled.** The GB Early May bank
 ///   holiday was moved to 2020-05-08 for the 75th anniversary of VE Day, and
 ///   GB had one-off holidays on 2022-06-02/06-03 (Platinum Jubilee),
