@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `AutoPipeline::from_inferred_schema` enables automatic imputation for a
+  `Float64` column whose only missing values are `NaN`, matching what
+  `AutoImputer` treats as missing (#388).
 - `inverse_transform` column errors on `StandardScaler`, `MinMaxScaler`,
   `RobustScaler`, `MaxAbsScaler`, `LogTransformer`, `PowerTransformer`, and
   `QuantileTransformer` now name `inverse_transform` instead of `transform`.
