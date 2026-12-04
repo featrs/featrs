@@ -10,7 +10,7 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_unique_names};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Apply multiple transformers to the same input and concatenate their outputs.
 ///
@@ -31,9 +31,10 @@ use std::collections::HashMap;
 /// # Validation
 ///
 /// `fit` rejects a frame with 0 rows or 0 columns with
-/// [`Error::InvalidInput`], matching `ColumnTransformer`. `transform` does
-/// not check the input row count; each transformer output must keep the input
-/// height.
+/// [`Error::InvalidInput`], matching `ColumnTransformer`. A successful fit
+/// freezes the input column names; `transform` and `feature_names_out` reject
+/// missing or unexpected columns. `transform` does not check the input row
+/// count; each transformer output must keep the input height.
 ///
 /// # Example
 ///
@@ -74,6 +75,7 @@ use std::collections::HashMap;
 pub struct FeatureUnion {
     transformers: Vec<(String, Box<dyn DataFrameTransformer>)>,
     fitted: bool,
+    fitted_columns: Vec<String>,
 }
 
 impl FeatureUnion {
@@ -92,6 +94,7 @@ impl FeatureUnion {
         Ok(Self {
             transformers,
             fitted: false,
+            fitted_columns: Vec::new(),
         })
     }
 
@@ -107,6 +110,39 @@ impl FeatureUnion {
     pub fn n_components(&self) -> usize {
         self.transformers.len()
     }
+
+    fn validate_input_columns(&self, input_columns: &[String], phase: &str) -> Result<()> {
+        let expected: HashSet<&str> = self.fitted_columns.iter().map(String::as_str).collect();
+        let mut actual = HashSet::new();
+
+        if let Some(name) = input_columns
+            .iter()
+            .find(|name| !actual.insert(name.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "FeatureUnion.{phase}: duplicate column '{name}' in the input."
+            )));
+        }
+
+        if let Some(name) = self
+            .fitted_columns
+            .iter()
+            .find(|name| !actual.contains(name.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "FeatureUnion.{phase}: fitted column '{name}' is missing from the input."
+            )));
+        }
+        if let Some(name) = input_columns
+            .iter()
+            .find(|name| !expected.contains(name.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "FeatureUnion.{phase}: unexpected column '{name}'. The input schema was frozen at fit time."
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for FeatureUnion {
@@ -120,6 +156,7 @@ impl Default for FeatureUnion {
         Self {
             transformers: Vec::new(),
             fitted: false,
+            fitted_columns: Vec::new(),
         }
     }
 }
@@ -143,6 +180,7 @@ impl Fit<DataFrame> for FeatureUnion {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         // Reset up front: a failed re-fit must not leave stale state behind.
         self.fitted = false;
+        self.fitted_columns.clear();
 
         if self.transformers.is_empty() {
             return Err(Error::InvalidInput(
@@ -166,6 +204,11 @@ impl Fit<DataFrame> for FeatureUnion {
                 .fit(x.clone())
                 .map_err(|e| wrap_error(e, name, "fit"))?;
         }
+        self.fitted_columns = x
+            .get_column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         self.fitted = true;
         Ok(())
     }
@@ -183,6 +226,12 @@ impl Transform<DataFrame> for FeatureUnion {
                     .into(),
             ));
         }
+        let input_columns = x
+            .get_column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        self.validate_input_columns(&input_columns, "transform")?;
 
         let mut parts: Vec<(&str, DataFrame)> = Vec::with_capacity(self.transformers.len());
 
@@ -248,6 +297,7 @@ impl FeatureNamesOut for FeatureUnion {
     /// Concatenate every child's output plan for the full input, in order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "FeatureUnion")?;
+        self.validate_input_columns(input_columns, "feature_names_out")?;
         let mut names = Vec::new();
         for (name, transformer) in &self.transformers {
             let part = transformer
@@ -423,6 +473,59 @@ mod tests {
         assert_eq!(
             result.column("a").unwrap().f64().unwrap().get(1),
             expected.column("a").unwrap().f64().unwrap().get(1)
+        );
+    }
+
+    #[test]
+    fn test_feature_union_transform_rejects_input_schema_drift() {
+        let mut union =
+            FeatureUnion::new(vec![("scale".into(), Box::new(StandardScaler::new()))]).unwrap();
+        let df = make_test_df();
+        union.fit(df.clone()).unwrap();
+
+        let mut extra = df.clone();
+        extra
+            .with_column(Column::from(Series::new(
+                "c".into(),
+                &[10.0_f64, 20.0, 30.0],
+            )))
+            .unwrap();
+        let error = union.transform(extra).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        assert!(
+            error.to_string().contains("unexpected column 'c'"),
+            "got {error}"
+        );
+
+        let missing = df.select(["a"]).unwrap();
+        let error = union.transform(missing).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        assert!(
+            error.to_string().contains("fitted column 'b' is missing"),
+            "got {error}"
+        );
+    }
+
+    #[test]
+    fn test_feature_union_feature_names_reject_input_schema_drift() {
+        let mut union =
+            FeatureUnion::new(vec![("scale".into(), Box::new(StandardScaler::new()))]).unwrap();
+        union.fit(make_test_df()).unwrap();
+
+        let error = union
+            .feature_names_out(&["a".into(), "b".into(), "c".into()])
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        assert!(
+            error.to_string().contains("unexpected column 'c'"),
+            "got {error}"
+        );
+
+        let error = union.feature_names_out(&["a".into()]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        assert!(
+            error.to_string().contains("fitted column 'b' is missing"),
+            "got {error}"
         );
     }
 
