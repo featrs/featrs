@@ -455,6 +455,7 @@ impl AutoPipeline {
                     .is_ok_and(|ca| ca.iter().flatten().any(f64::is_nan))
             {
                 has_missing_numeric = true;
+                break;
             }
         }
         if has_missing_numeric {
