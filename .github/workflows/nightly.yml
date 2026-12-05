@@ -48,8 +48,9 @@ jobs:
           git fetch --tags --force
 
           # Use all tags, not `git describe`: nightly tags live on synthetic
-          # commits that are not reachable from main.
-          latest_tag=$(git tag --sort=-v:refname | head -n1 || true)
+          # commits that are not reachable from main. Only vMAJOR.MINOR.PATCH
+          # tags count, so a crafted tag name never becomes a version.
+          latest_tag=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
           if [ -n "$latest_tag" ]; then
             changed=$(git diff --name-only "$latest_tag"..HEAD \
               | grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|.*\.md|\.github/|docs/)' \
@@ -105,6 +106,10 @@ jobs:
             exit 0
           fi
 
+          if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'crates.io reported an unexpected version %q.\n' "$latest" >&2
+            exit 1
+          fi
           IFS=. read -r major minor patch <<< "$latest"
           next="$major.$minor.$((patch + 1))"
           tag="v$next"
@@ -119,26 +124,26 @@ jobs:
 
       - name: Tag nightly snapshot
         if: steps.version.outputs.release == 'true' && steps.version.outputs.bump == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          tag="${{ steps.version.outputs.tag }}"
-          version="${{ steps.version.outputs.version }}"
-
-          cargo set-version "$version"
+          cargo set-version "$VERSION"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml
-          git commit -m "chore(release): $tag [nightly]"
+          git commit -m "chore(release): $TAG [nightly]"
 
-          if git rev-parse "refs/tags/$tag" >/dev/null 2>&1; then
-            git tag -d "$tag"
+          if git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            git tag -d "$TAG"
           fi
-          git tag -a "$tag" -m "$tag [nightly]"
+          git tag -a "$TAG" -m "$TAG [nightly]"
 
           # Push only the tag. main stays at the milestone version; nightlies are
           # snapshots published from a version-bump commit.
-          git push --force origin "refs/tags/$tag"
+          git push --force origin "refs/tags/$TAG"
 
   release:
     name: Publish nightly

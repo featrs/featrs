@@ -27,8 +27,26 @@ jobs:
   publish:
     name: Publish ${{ inputs.tag }}
     runs-on: ubuntu-latest
+    # Pass inputs through the environment so the shell never parses them as
+    # source.
+    env:
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ inputs.version }}
+      NIGHTLY: ${{ inputs.nightly }}
 
     steps:
+      - name: Validate release inputs
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Refusing to release: version %q is not MAJOR.MINOR.PATCH.\n' "$VERSION" >&2
+            exit 1
+          fi
+          if [ "$TAG" != "v$VERSION" ]; then
+            printf 'Refusing to release: tag %q is not v%s.\n' "$TAG" "$VERSION" >&2
+            exit 1
+          fi
+
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
@@ -42,8 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           manifest_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [ "$manifest_version" != "${{ inputs.version }}" ]; then
-            echo "Tag is ${{ inputs.version }} but Cargo.toml is $manifest_version" >&2
+          if [ "$manifest_version" != "$VERSION" ]; then
+            echo "Tag is $VERSION but Cargo.toml is $manifest_version" >&2
             exit 1
           fi
 
@@ -57,9 +75,9 @@ jobs:
           set -euo pipefail
           status=$(curl -sS -o /dev/null -w '%{http_code}' \
             -H 'User-Agent: featrs-release-workflow (https://github.com/featrs/featrs)' \
-            "https://crates.io/api/v1/crates/featrs/${{ inputs.version }}")
+            "https://crates.io/api/v1/crates/featrs/$VERSION")
           if [ "$status" = "200" ]; then
-            echo "featrs ${{ inputs.version }} is already on crates.io; skipping publish."
+            echo "featrs $VERSION is already on crates.io; skipping publish."
           else
             cargo publish
           fi
@@ -68,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/release-notes
-          if [ "${{ inputs.nightly }}" = "true" ]; then
+          if [ "$NIGHTLY" = "true" ]; then
             cat > target/release-notes/body.md <<'EOF'
           Automated nightly snapshot of `main`.
 
@@ -76,13 +94,13 @@ jobs:
           milestone release.
           EOF
           else
-            awk -v ver="${{ inputs.version }}" '
+            awk -v ver="$VERSION" '
               $0 ~ "^## \\[" ver "\\]" { flag=1; next }
               flag && /^## \[/ { exit }
               flag
             ' CHANGELOG.md > target/release-notes/body.md
             if [ ! -s target/release-notes/body.md ]; then
-              echo "No CHANGELOG.md entry found for ${{ inputs.version }}" >&2
+              echo "No CHANGELOG.md entry found for $VERSION" >&2
               exit 1
             fi
           fi
