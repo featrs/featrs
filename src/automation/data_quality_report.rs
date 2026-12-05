@@ -267,12 +267,10 @@ pub enum Recommendation {
 /// Correlations, dtype-mismatch detection, `Datetime`/`Binary` breakdowns and
 /// `to_json` are out of scope: JSON output waits on an optional `serde` feature
 /// (see issue #28), and the rest add disproportionate code for a first
-/// diagnostic. Imputation advice covers every `Float64` column with a usable
-/// finite summary; a `Float32`, integer, boolean, datetime or `String` column
-/// with nulls is left to the caller, because the crate's only imputer
-/// ([`SimpleImputer`](crate::preprocessing::imputer::SimpleImputer)) accepts
-/// `Float64` alone. Scaler
-/// advice reads the distribution shape only, so a sparse column (more than half
+/// diagnostic. Imputation advice covers `Float64` columns with null or `NaN`
+/// values and a usable finite summary, matching the dtype supported by
+/// [`SimpleImputer`](crate::preprocessing::imputer::SimpleImputer). Scaler advice
+/// reads the distribution shape only, so a sparse column (more than half
 /// exact zeros) is offered `StandardScaler` where
 /// [`AutoScaler`](crate::preprocessing::auto_scaler::AutoScaler) would pick
 /// `MaxAbsScaler`.
@@ -720,15 +718,14 @@ fn build_recommendations(
     }
 
     for c in columns {
-        if c.null_count == 0 || dropped.contains(&c.name.as_str()) {
+        if (c.null_count == 0 && c.nan_count == 0) || dropped.contains(&c.name.as_str()) {
             continue;
         }
         let strategy = match &c.statistics {
             Some(s) if s.skew.abs() > 1.0 => "Median",
             Some(_) => "Mean",
-            // No numeric summary: the column is non-`Float64` (or all-`±Inf`).
-            // `SimpleImputer` accepts `Float64` alone, so there is no crate
-            // imputer to name here and the caller fills it.
+            // A numeric summary requires a `Float64` column with at least one
+            // finite value.
             None => continue,
         };
         out.push(Recommendation::ImputeColumn {
@@ -1168,6 +1165,11 @@ mod tests {
         assert_eq!(c.nan_count, 2);
         assert_relative_eq!(c.null_fraction, 0.0);
         assert!(c.statistics.is_none());
+        assert!(
+            !r.recommendations
+                .iter()
+                .any(|x| matches!(x, Recommendation::ImputeColumn { .. }))
+        );
     }
 
     #[test]
@@ -1328,6 +1330,22 @@ mod tests {
             x,
             Recommendation::DropColumn { name, .. } if name == "k"
         )));
+    }
+
+    #[test]
+    fn test_nan_only_missing_values_get_imputation_before_scaling() {
+        let frame = df(vec![col("num", &[1.0, 2.0, 3.0, f64::NAN, 5.0, 6.0])]);
+        let r = report(&frame);
+        let c = column(&r, "num");
+        assert_eq!(c.null_count, 0);
+        assert_eq!(c.nan_count, 1);
+        assert!(matches!(
+            r.recommendations.as_slice(),
+            [
+                Recommendation::ImputeColumn { name, suggested_strategy },
+                Recommendation::ScaleColumn { name: scaled, .. },
+            ] if name == "num" && suggested_strategy == "Mean" && scaled == "num"
+        ));
     }
 
     #[test]
