@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column set differs from the one fitted, returning `Error::InvalidInput` that
   names the first unexpected or missing column instead of silently widening the
   output (#340).
+- `BinaryEncoder.fit` now rejects generated `{column}_bit_{j}` names that
+  collide with another output column, returning `Error::InvalidInput` instead
+  of fitting and then failing `transform` on the same frame (#307).
 - `AutoPipeline::from_inferred_schema` enables automatic imputation for a
   `Float64` column whose only missing values are `NaN`, matching what
   `AutoImputer` treats as missing (#388).
