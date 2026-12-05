@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `KBinsDiscretizer.fit` with `BinStrategy::Uniform` or `BinStrategy::Quantile`
+  returns `Error::InvalidInput` when `n_bins` exceeds the new
+  `KBinsDiscretizer::MAX_N_BINS` (65,536), before building any bin edges,
+  instead of panicking with a capacity overflow or allocating memory in
+  proportion to `n_bins`. `BinStrategy::KMeans` is unchanged (#393).
 - `FeatureUnion::transform` and `feature_names_out` reject an input whose
   column set differs from the one fitted, returning `Error::InvalidInput` that
   names the first unexpected or missing column instead of silently widening the

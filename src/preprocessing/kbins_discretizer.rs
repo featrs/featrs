@@ -113,6 +113,15 @@ pub struct KBinsDiscretizer {
 }
 
 impl KBinsDiscretizer {
+    /// Largest `n_bins` accepted by [`BinStrategy::Uniform`] and
+    /// [`BinStrategy::Quantile`].
+    ///
+    /// Both strategies allocate `n_bins + 1` edges per column regardless of
+    /// the data, so [`fit`](Fit::fit) rejects a larger value with
+    /// [`Error::InvalidInput`] before allocating. [`BinStrategy::KMeans`]
+    /// produces at most one bin per distinct value and is not limited.
+    pub const MAX_N_BINS: usize = 65_536;
+
     /// Create a new `KBinsDiscretizer`.
     ///
     /// Defaults: `n_bins = 5`, [`BinStrategy::Uniform`],
@@ -129,8 +138,9 @@ impl KBinsDiscretizer {
 
     /// Set the number of bins (default: `5`).
     ///
-    /// Must be at least `2`; an [`Error::InvalidInput`] is returned from
-    /// [`fit`](Fit::fit) otherwise.
+    /// Must be at least `2`, and at most [`MAX_N_BINS`](Self::MAX_N_BINS) for
+    /// [`BinStrategy::Uniform`] and [`BinStrategy::Quantile`]; an
+    /// [`Error::InvalidInput`] is returned from [`fit`](Fit::fit) otherwise.
     pub fn n_bins(mut self, k: usize) -> Self {
         self.n_bins = k;
         self
@@ -333,6 +343,17 @@ impl Fit<DataFrame> for KBinsDiscretizer {
         if self.n_bins < 2 {
             return Err(Error::InvalidInput(format!(
                 "KBinsDiscretizer.fit: n_bins must be at least 2, got {}.",
+                self.n_bins
+            )));
+        }
+        // Uniform and quantile allocate `n_bins + 1` edges per column no
+        // matter how many distinct values there are, so bound them before
+        // any edge builder runs. KMeans stops at the distinct-value count.
+        if self.strategy != BinStrategy::KMeans && self.n_bins > Self::MAX_N_BINS {
+            return Err(Error::InvalidInput(format!(
+                "KBinsDiscretizer.fit: n_bins must be at most {} for the {:?} strategy, got {}.",
+                Self::MAX_N_BINS,
+                self.strategy,
                 self.n_bins
             )));
         }
@@ -851,6 +872,67 @@ mod tests {
         let mut kb = KBinsDiscretizer::new().n_bins(1);
         let err = kb.fit(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    fn grid_strategies() -> [BinStrategy; 2] {
+        [BinStrategy::Uniform, BinStrategy::Quantile]
+    }
+
+    #[test]
+    fn test_n_bins_usize_max_rejected_for_grid_strategies() {
+        for strategy in grid_strategies() {
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(usize::MAX)
+                .strategy(strategy);
+            // A nonconstant column so the constant-column shortcut cannot
+            // skip the edge builders (#393).
+            let err = kb.fit(make_df(&[0.0, 1.0])).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(ref m) if m.contains("at most")),
+                "{strategy:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_n_bins_above_max_rejected_for_grid_strategies() {
+        for strategy in grid_strategies() {
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(KBinsDiscretizer::MAX_N_BINS + 1)
+                .strategy(strategy);
+            let err = kb.fit(make_df(&[0.0, 1.0])).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(ref m) if m.contains("at most")),
+                "{strategy:?}: {err}"
+            );
+            assert!(kb.effective_bins("x").is_none());
+        }
+    }
+
+    #[test]
+    fn test_n_bins_at_max_accepted_for_grid_strategies() {
+        for strategy in grid_strategies() {
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(KBinsDiscretizer::MAX_N_BINS)
+                .strategy(strategy);
+            kb.fit(make_df(&[0.0, 1.0])).unwrap();
+            assert_eq!(
+                kb.effective_bins("x"),
+                Some(KBinsDiscretizer::MAX_N_BINS),
+                "{strategy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_kmeans_n_bins_above_max_still_fits() {
+        // KMeans caps its centers at the distinct-value count, so a large
+        // n_bins never allocates beyond the data and stays accepted.
+        let mut kb = KBinsDiscretizer::new()
+            .n_bins(usize::MAX)
+            .strategy(BinStrategy::KMeans);
+        kb.fit(make_df(&[0.0, 1.0])).unwrap();
+        assert_eq!(kb.effective_bins("x"), Some(2));
     }
 
     #[test]
