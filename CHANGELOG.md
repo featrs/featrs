@@ -46,6 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ColumnTransformer` records its passthrough columns at fit time, so
+  `transform` and `feature_names_out` keep the fitted names and order instead of
+  deriving the remainder from each batch. A fitted passthrough column missing
+  from a later input now returns `Error::InvalidInput` instead of silently
+  narrowing the output, and an unclaimed column that was absent at fit is
+  ignored instead of silently widening it. `AutoImputer` excludes the columns it
+  dropped from that remainder, so later inputs can omit them (#319).
 - `KBinsDiscretizer.fit` with `BinStrategy::Uniform` or `BinStrategy::Quantile`
   returns `Error::InvalidInput` when `n_bins` exceeds the new
   `KBinsDiscretizer::MAX_N_BINS` (65,536), before building any bin edges. A
