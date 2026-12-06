@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Vec`, and `RobustScaler::fit` uses the Polars quantile kernel. Fit time
   drops by about 80% for `MinMaxScaler` and 35% for `RobustScaler` on the
   scaler benchmarks (#24).
+- `Pipeline` has an inherent `fit_transform` that fits and transforms in one
+  pass, so each step's `transform` runs once. Calling `pipeline.fit_transform(x)`
+  used to take the `FitTransform` default, `fit(x.clone())` then `transform(x)`,
+  which transformed every intermediate step twice. Output, errors, and the
+  fitted state are unchanged. Code that is generic over `FitTransform` still
+  uses the trait default (#389).
 
 ### Changed (breaking)
 
