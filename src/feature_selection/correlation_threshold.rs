@@ -38,6 +38,8 @@ pub enum CorrelationMethod {
 /// threshold is greater than `0.0`; at a threshold of exactly `0.0` such a
 /// column is dropped like any other (`0.0 >= 0.0`).
 ///
+/// Changing a setting after fitting requires a new fit.
+///
 /// # Example
 ///
 /// ```rust
@@ -64,6 +66,11 @@ pub struct CorrelationThreshold {
 }
 
 impl CorrelationThreshold {
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.selected_columns = None;
+    }
+
     /// Create a new `CorrelationThreshold` transformer.
     ///
     /// Defaults to a `threshold` of `0.9` and the [`Pearson`](CorrelationMethod::Pearson)
@@ -85,12 +92,14 @@ impl CorrelationThreshold {
     /// but the first column. Values outside this range are rejected at fit time.
     pub fn threshold(mut self, threshold: f64) -> Self {
         self.threshold = threshold;
+        self.reset_fit();
         self
     }
 
     /// Set the correlation method used to measure feature similarity.
     pub fn method(mut self, method: CorrelationMethod) -> Self {
         self.method = method;
+        self.reset_fit();
         self
     }
 }
@@ -105,8 +114,7 @@ impl Fit<DataFrame> for CorrelationThreshold {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
-        self.fitted = false;
-        self.selected_columns = None;
+        self.reset_fit();
 
         if x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -346,6 +354,44 @@ mod tests {
 
     fn f64_col(name: &str, vals: &[f64]) -> Column {
         Column::from(Series::new(name.into(), vals))
+    }
+
+    #[test]
+    fn test_reconfiguration_requires_refit() {
+        let features = frame(vec![
+            f64_col("a", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]),
+            f64_col("b", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1000.0]),
+        ]);
+        let names = vec!["a".into(), "b".into()];
+        let builders: [fn(CorrelationThreshold) -> CorrelationThreshold; 2] = [
+            |selector| selector.threshold(0.0),
+            |selector| selector.method(CorrelationMethod::Spearman),
+        ];
+        for reconfigure in builders {
+            let mut selector = CorrelationThreshold::new();
+            selector.fit(features.clone()).unwrap();
+            assert_eq!(selector.feature_names_out(&names).unwrap(), ["a", "b"]);
+
+            let mut selector = reconfigure(selector);
+            assert!(matches!(
+                selector.transform(features.clone()),
+                Err(Error::NotFitted(_))
+            ));
+            assert!(matches!(
+                selector.feature_names_out(&names),
+                Err(Error::NotFitted(_))
+            ));
+
+            selector.fit(features.clone()).unwrap();
+            assert_eq!(
+                selector
+                    .transform(features.clone())
+                    .unwrap()
+                    .get_column_names(),
+                &["a"]
+            );
+            assert_eq!(selector.feature_names_out(&names).unwrap(), ["a"]);
+        }
     }
 
     #[test]
