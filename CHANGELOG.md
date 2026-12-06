@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `KBinsDiscretizer.fit` with `BinStrategy::Uniform` or `BinStrategy::Quantile`
+  returns `Error::InvalidInput` when `n_bins` exceeds the new
+  `KBinsDiscretizer::MAX_N_BINS` (65,536), before building any bin edges. A
+  `usize::MAX` value no longer panics with a capacity overflow, and a large one
+  no longer allocates memory in proportion to `n_bins`. A column that is
+  constant collapses to a single bin without building edges, so such a fit used
+  to succeed at any `n_bins` and is now rejected too. **Migration:** keep
+  `n_bins` at or below `MAX_N_BINS`. `BinStrategy::KMeans` is unchanged (#393).
 - `DataQualityReport` recommends imputation for `Float64` columns whose only
   missing values are `NaN`, when the suggested fill value is finite (#343).
 - `FeatureUnion::transform` and `feature_names_out` reject an input whose
