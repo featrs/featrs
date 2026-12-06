@@ -1015,9 +1015,10 @@ impl Transform<DataFrame> for FrequencyEncoder {
 ///   `with_column(col("*").cast(Float64))`) before feeding it to a scaler or
 ///   normalizer.
 /// - If a generated name (e.g. `color_bit_0`) would collide with another
-///   output column, [`transform`](Transform::transform) returns
-///   [`Error::InvalidInput`] instead of silently overwriting data. Rename
-///   the conflicting input column before encoding.
+///   output column, [`fit`](Fit::fit) returns [`Error::InvalidInput`]
+///   instead of silently overwriting data, and
+///   [`transform`](Transform::transform) does the same for a collision that
+///   only appears then. Rename the conflicting input column before encoding.
 ///
 /// # Example
 ///
@@ -1059,6 +1060,51 @@ impl Default for BinaryEncoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Reject a frame whose binary-encoded output would repeat a column name.
+///
+/// Walks the columns in the order `transform` emits them, so `fit` and
+/// `transform` report the same collision. `names` and `bits` are the fitted
+/// columns and their bit widths; `op` names the calling method.
+fn ensure_binary_output_unique(
+    x: &DataFrame,
+    names: &[String],
+    bits: &[usize],
+    op: &str,
+) -> Result<()> {
+    let fitted_bits: HashMap<&str, usize> = names
+        .iter()
+        .map(String::as_str)
+        .zip(bits.iter().copied())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    for col in x.columns() {
+        let name = col.name().as_str();
+        match fitted_bits.get(name) {
+            Some(&n_bits) => {
+                for j in 0..n_bits {
+                    let bit_name = format!("{name}_bit_{j}");
+                    if !seen.insert(bit_name.clone()) {
+                        return Err(Error::InvalidInput(format!(
+                            "BinaryEncoder.{op}: generated column '{bit_name}' \
+                             collides with another output column. Rename the \
+                             conflicting input column before encoding."
+                        )));
+                    }
+                }
+            }
+            None => {
+                if !seen.insert(name.to_string()) {
+                    return Err(Error::InvalidInput(format!(
+                        "BinaryEncoder.{op}: column '{name}' collides with another \
+                         output column. Rename the conflicting input column before encoding."
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Fit<DataFrame> for BinaryEncoder {
@@ -1131,6 +1177,10 @@ impl Fit<DataFrame> for BinaryEncoder {
             ));
         }
 
+        // Reject name collisions up front so a successful fit can always
+        // transform the frame it was fitted on.
+        ensure_binary_output_unique(&x, &names, &bits, "fit")?;
+
         self.column_names = Some(names);
         self.category_ids = Some(ids);
         self.n_bits = Some(bits);
@@ -1193,13 +1243,14 @@ impl Transform<DataFrame> for BinaryEncoder {
             }
         }
 
+        ensure_binary_output_unique(&x, names, bits, "transform")?;
+
         let fitted_idx: std::collections::HashMap<&str, usize> = names
             .iter()
             .enumerate()
             .map(|(i, n)| (n.as_str(), i))
             .collect();
         let mut out_cols: Vec<Column> = Vec::new();
-        let mut output_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for col in x.columns() {
             let name = col.name();
@@ -1218,13 +1269,6 @@ impl Transform<DataFrame> for BinaryEncoder {
 
                     for j in 0..n_bits {
                         let bit_name = format!("{name}_bit_{j}");
-                        if !output_names.insert(bit_name.clone()) {
-                            return Err(Error::InvalidInput(format!(
-                                "BinaryEncoder.transform: generated column '{bit_name}' \
-                                 collides with another output column. Rename the \
-                                 conflicting input column before encoding."
-                            )));
-                        }
                         // Bit `j` is the `2^j`-place (least-significant) bit of
                         // the category ID. Unseen categories (no mapping entry)
                         // encode as ID 0, i.e. an all-zeros vector.
@@ -1239,15 +1283,7 @@ impl Transform<DataFrame> for BinaryEncoder {
                         out_cols.push(Column::from(series));
                     }
                 }
-                None => {
-                    if !output_names.insert(name.to_string()) {
-                        return Err(Error::InvalidInput(format!(
-                            "BinaryEncoder.transform: column '{name}' collides with another \
-                             output column. Rename the conflicting input column before encoding."
-                        )));
-                    }
-                    out_cols.push(col.clone());
-                }
+                None => out_cols.push(col.clone()),
             }
         }
 
@@ -2732,6 +2768,23 @@ mod tests {
         let df = DataFrame::new(2, vec![clash, a]).unwrap();
         let err = enc.transform(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn test_binary_encoder_fit_rejects_generated_name_collision() {
+        let a = Column::from(Series::new("a".into(), &["x", "y"]));
+        let clash = Column::from(Series::new("a_bit_0".into(), &[1.0f64, 2.0]));
+
+        // Both orderings: the colliding column after and before the fitted one.
+        for columns in [vec![a.clone(), clash.clone()], vec![clash, a]] {
+            let df = DataFrame::new(2, columns).unwrap();
+            let mut enc = BinaryEncoder::new();
+            let err = enc.fit(df.clone()).unwrap_err();
+            assert!(matches!(&err, Error::InvalidInput(m) if m.contains("a_bit_0")));
+
+            let err = enc.transform(df).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)));
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ use std::collections::HashMap;
 
 use polars::prelude::*;
 
+use crate::preprocessing::imputer::median_of_sorted;
 use crate::preprocessing::scaler::percentile_sorted;
 use crate::traits::{Error, Result};
 
@@ -267,12 +268,10 @@ pub enum Recommendation {
 /// Correlations, dtype-mismatch detection, `Datetime`/`Binary` breakdowns and
 /// `to_json` are out of scope: JSON output waits on an optional `serde` feature
 /// (see issue #28), and the rest add disproportionate code for a first
-/// diagnostic. Imputation advice covers every `Float64` column with a usable
-/// finite summary; a `Float32`, integer, boolean, datetime or `String` column
-/// with nulls is left to the caller, because the crate's only imputer
-/// ([`SimpleImputer`](crate::preprocessing::imputer::SimpleImputer)) accepts
-/// `Float64` alone. Scaler
-/// advice reads the distribution shape only, so a sparse column (more than half
+/// diagnostic. Imputation advice covers `Float64` columns with null or `NaN`
+/// values and a usable numeric summary, provided the suggested fill is finite
+/// under [`SimpleImputer`](crate::preprocessing::imputer::SimpleImputer).
+/// Scaler advice reads the distribution shape only, so a sparse column (more than half
 /// exact zeros) is offered `StandardScaler` where
 /// [`AutoScaler`](crate::preprocessing::auto_scaler::AutoScaler) would pick
 /// `MaxAbsScaler`.
@@ -317,8 +316,11 @@ impl DataQualityReport {
         }
 
         let mut columns = Vec::with_capacity(df.width());
+        let mut imputation_strategies = Vec::with_capacity(df.width());
         for col in df.columns() {
-            columns.push(inspect_column(col, df.height())?);
+            let (column, strategy) = inspect_column(col, df.height())?;
+            columns.push(column);
+            imputation_strategies.push(strategy);
         }
 
         let total_cells = (df.height() as u64) * (df.width() as u64);
@@ -356,7 +358,12 @@ impl DataQualityReport {
             .map(|c| c.name.clone())
             .collect();
 
-        let recommendations = build_recommendations(&columns, duplicated_rows, &duplicate_columns);
+        let recommendations = build_recommendations(
+            &columns,
+            &imputation_strategies,
+            duplicated_rows,
+            &duplicate_columns,
+        );
 
         Ok(Self {
             columns,
@@ -472,8 +479,11 @@ fn md_cell(value: &str) -> String {
     value.replace('|', "\\|").replace(['\n', '\r'], " ")
 }
 
-/// Build the per-column report for one column of a frame with `height` rows.
-fn inspect_column(col: &Column, height: usize) -> Result<ColumnQualityReport> {
+/// Build the per-column report and identify any usable imputation strategy.
+fn inspect_column(
+    col: &Column,
+    height: usize,
+) -> Result<(ColumnQualityReport, Option<&'static str>)> {
     let name = col.name().to_string();
     let dtype = col.dtype().clone();
     let null_count = col.null_count() as u64;
@@ -505,6 +515,7 @@ fn inspect_column(col: &Column, height: usize) -> Result<ColumnQualityReport> {
         outliers: None,
         string_stats: None,
     };
+    let mut imputation = None;
 
     if dtype == DataType::Float64 {
         let ca = col.f64().map_err(|e| {
@@ -515,22 +526,30 @@ fn inspect_column(col: &Column, height: usize) -> Result<ColumnQualityReport> {
         })?;
         let mut vals: Vec<f64> = Vec::with_capacity(ca.len());
         let mut nan_count = 0u64;
-        let mut inf_count = 0u64;
+        let mut inf_count = 0;
+        let mut negative_inf_count = 0;
         for v in ca.iter().flatten() {
             if v.is_nan() {
                 nan_count += 1;
             } else if v.is_infinite() {
                 inf_count += 1;
+                negative_inf_count += usize::from(v.is_sign_negative());
             } else {
                 vals.push(v);
             }
         }
         report.nan_count = nan_count;
-        report.inf_count = inf_count;
+        report.inf_count = inf_count as u64;
 
         if !vals.is_empty() {
-            report.statistics = Some(numeric_stats(&vals));
-            report.outliers = Some(outlier_info(&vals));
+            let mut sorted = vals.clone();
+            sorted.sort_by(f64::total_cmp);
+            let statistics = numeric_stats(&vals, &sorted);
+            if null_count > 0 || nan_count > 0 {
+                imputation = imputation_advice(&statistics, &sorted, inf_count, negative_inf_count);
+            }
+            report.statistics = Some(statistics);
+            report.outliers = Some(outlier_info(&vals, &sorted));
         }
     } else if dtype == DataType::String {
         let ca = col.str().map_err(|e| {
@@ -542,7 +561,7 @@ fn inspect_column(col: &Column, height: usize) -> Result<ColumnQualityReport> {
         report.string_stats = Some(string_stats(ca));
     }
 
-    Ok(report)
+    Ok((report, imputation))
 }
 
 /// Cardinality bucket for a distinct-value count.
@@ -558,15 +577,13 @@ fn cardinality_of(unique_count: usize) -> Cardinality {
 
 /// Mean, spread and standardized moments of the finite values.
 ///
-/// `vals` must be non-empty and hold only finite values.
-fn numeric_stats(vals: &[f64]) -> NumericStats {
+/// `vals` must be non-empty and hold only finite values. `sorted` is a sorted
+/// copy of `vals`.
+fn numeric_stats(vals: &[f64], sorted: &[f64]) -> NumericStats {
     let n = vals.len() as f64;
     let mean = vals.iter().sum::<f64>() / n;
     let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
     let std = variance.sqrt();
-
-    let mut sorted = vals.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
 
     // The standardized moments divide by a power of the standard deviation, so
     // they are undefined for a constant column (and for magnitudes that
@@ -590,7 +607,7 @@ fn numeric_stats(vals: &[f64]) -> NumericStats {
         std,
         min: sorted[0],
         max: sorted[sorted.len() - 1],
-        median: percentile_sorted(&sorted, 50.0),
+        median: percentile_sorted(sorted, 50.0),
         skew,
         kurtosis,
     }
@@ -598,16 +615,13 @@ fn numeric_stats(vals: &[f64]) -> NumericStats {
 
 /// Outlier counts under the IQR, z-score and MAD rules.
 ///
-/// `vals` must be non-empty and hold only finite values. Each rule degrades to
-/// "no outliers" when its spread is zero, because a point-sized fence would
-/// flag every remaining value.
-fn outlier_info(vals: &[f64]) -> OutlierInfo {
+/// `vals` must be non-empty and hold only finite values. `sorted` is a sorted
+/// copy of `vals`. Each rule degrades to "no outliers" when its spread is zero,
+/// because a point-sized fence would flag every remaining value.
+fn outlier_info(vals: &[f64], sorted: &[f64]) -> OutlierInfo {
     let n = vals.len() as f64;
-    let mut sorted = vals.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-
-    let q1 = percentile_sorted(&sorted, 25.0);
-    let q3 = percentile_sorted(&sorted, 75.0);
+    let q1 = percentile_sorted(sorted, 25.0);
+    let q3 = percentile_sorted(sorted, 75.0);
     let iqr = q3 - q1;
     let (iqr_lo, iqr_hi) = if iqr > 0.0 {
         (q1 - 1.5 * iqr, q3 + 1.5 * iqr)
@@ -626,7 +640,7 @@ fn outlier_info(vals: &[f64]) -> OutlierInfo {
         0
     };
 
-    let median = percentile_sorted(&sorted, 50.0);
+    let median = percentile_sorted(sorted, 50.0);
     let mut devs: Vec<f64> = vals.iter().map(|v| (v - median).abs()).collect();
     devs.sort_by(|a, b| a.total_cmp(b));
     let mad = percentile_sorted(&devs, 50.0);
@@ -695,6 +709,7 @@ fn is_duplicate_of(a: &Column, b: &Column) -> bool {
 /// then frame-level duplicate removal.
 fn build_recommendations(
     columns: &[ColumnQualityReport],
+    imputation_strategies: &[Option<&str>],
     duplicated_rows: u64,
     duplicate_columns: &[String],
 ) -> Vec<Recommendation> {
@@ -719,17 +734,12 @@ fn build_recommendations(
         }
     }
 
-    for c in columns {
-        if c.null_count == 0 || dropped.contains(&c.name.as_str()) {
+    for (c, strategy) in columns.iter().zip(imputation_strategies.iter().copied()) {
+        if dropped.contains(&c.name.as_str()) {
             continue;
         }
-        let strategy = match &c.statistics {
-            Some(s) if s.skew.abs() > 1.0 => "Median",
-            Some(_) => "Mean",
-            // No numeric summary: the column is non-`Float64` (or all-`±Inf`).
-            // `SimpleImputer` accepts `Float64` alone, so there is no crate
-            // imputer to name here and the caller fills it.
-            None => continue,
+        let Some(strategy) = strategy else {
+            continue;
         };
         out.push(Recommendation::ImputeColumn {
             name: c.name.clone(),
@@ -782,6 +792,26 @@ fn build_recommendations(
     }
 
     out
+}
+
+/// Return the preferred strategy when its actual fill value is finite.
+fn imputation_advice(
+    stats: &NumericStats,
+    sorted: &[f64],
+    inf_count: usize,
+    negative_inf_count: usize,
+) -> Option<&'static str> {
+    if stats.skew.abs() > 1.0 {
+        // SimpleImputer retains infinities. Negative infinities precede the
+        // finite slice, so shift the middle positions by their count.
+        let non_missing = sorted.len() + inf_count;
+        let left = ((non_missing - 1) / 2).checked_sub(negative_inf_count)?;
+        let right = (non_missing / 2).checked_sub(negative_inf_count)?;
+        let middle = sorted.get(left..=right)?;
+        median_of_sorted(middle).is_finite().then_some("Median")
+    } else {
+        (inf_count == 0 && stats.mean.is_finite()).then_some("Mean")
+    }
 }
 
 /// Scaler suggestion for a numeric column, following the same
@@ -872,6 +902,8 @@ fn list_or_none(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preprocessing::imputer::SimpleImputer;
+    use crate::traits::{Fit, Transform};
     use approx::assert_relative_eq;
 
     fn col(name: &str, vals: &[f64]) -> Column {
@@ -1168,6 +1200,11 @@ mod tests {
         assert_eq!(c.nan_count, 2);
         assert_relative_eq!(c.null_fraction, 0.0);
         assert!(c.statistics.is_none());
+        assert!(
+            !r.recommendations
+                .iter()
+                .any(|x| matches!(x, Recommendation::ImputeColumn { .. }))
+        );
     }
 
     #[test]
@@ -1328,6 +1365,111 @@ mod tests {
             x,
             Recommendation::DropColumn { name, .. } if name == "k"
         )));
+    }
+
+    #[test]
+    fn test_nan_only_missing_values_get_imputation_before_scaling() {
+        let frame = df(vec![col("num", &[1.0, 2.0, 3.0, f64::NAN, 5.0, 6.0])]);
+        let r = report(&frame);
+        let c = column(&r, "num");
+        assert_eq!(c.null_count, 0);
+        assert_eq!(c.nan_count, 1);
+        assert!(matches!(
+            r.recommendations.as_slice(),
+            [
+                Recommendation::ImputeColumn { name, suggested_strategy },
+                Recommendation::ScaleColumn { name: scaled, .. },
+            ] if name == "num" && suggested_strategy == "Mean" && scaled == "num"
+        ));
+    }
+
+    #[test]
+    fn test_report_omits_nonfinite_mean_fills() {
+        for values in [
+            &[1.0, 2.0, 3.0, f64::INFINITY][..],
+            &[1.0, 2.0, 3.0, f64::NEG_INFINITY],
+            &[1.0, 2.0, 3.0, f64::NEG_INFINITY, f64::INFINITY],
+            &[f64::MAX, f64::MAX, -f64::MAX],
+        ] {
+            for missing in [Some(f64::NAN), None] {
+                let values: Vec<_> = values.iter().copied().map(Some).chain([missing]).collect();
+                let frame = df(vec![Column::from(Series::new("num".into(), &values))]);
+                let err = SimpleImputer::mean().fit(frame.clone()).unwrap_err();
+                assert!(matches!(err, Error::InvalidInput(_)));
+
+                let r = report(&frame);
+                assert!(
+                    !r.recommendations
+                        .iter()
+                        .any(|x| matches!(x, Recommendation::ImputeColumn { .. })),
+                    "reported {:?} for {values:?}, but fit returned {err}",
+                    r.recommendations
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_report_recommends_finite_median_with_infinities() {
+        for (infinities, fill) in [
+            (
+                &[f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY][..],
+                2.0,
+            ),
+            (
+                &[
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                ][..],
+                1.5,
+            ),
+        ] {
+            let mut vals = vec![0.0, 1.0, 2.0, 3.0, 4.0, 100.0];
+            vals.extend_from_slice(infinities);
+            vals.push(f64::NAN);
+            let frame = df(vec![col("num", &vals)]);
+            let r = report(&frame);
+            assert!(r.recommendations.iter().any(|x| matches!(
+                x,
+                Recommendation::ImputeColumn { suggested_strategy, .. } if suggested_strategy == "Median"
+            )));
+
+            let mut imputer = SimpleImputer::median();
+            imputer.fit(frame.clone()).unwrap();
+            let filled = imputer.transform(frame).unwrap();
+            assert_eq!(
+                filled
+                    .column("num")
+                    .unwrap()
+                    .f64()
+                    .unwrap()
+                    .get(vals.len() - 1),
+                Some(fill)
+            );
+        }
+    }
+
+    #[test]
+    fn test_report_omits_median_fills_with_infinite_middle_values() {
+        for inf in [f64::NEG_INFINITY, f64::INFINITY] {
+            let mut vals = vec![0.0, 1.0, 2.0, 3.0, 4.0, 100.0];
+            vals.extend([inf; 6]);
+            vals.push(f64::NAN);
+            let frame = df(vec![col("num", &vals)]);
+            let err = SimpleImputer::median().fit(frame.clone()).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)));
+
+            let r = report(&frame);
+            assert!(
+                !r.recommendations
+                    .iter()
+                    .any(|x| matches!(x, Recommendation::ImputeColumn { .. })),
+                "reported {:?} for {vals:?}, but fit returned {err}",
+                r.recommendations
+            );
+        }
     }
 
     #[test]
