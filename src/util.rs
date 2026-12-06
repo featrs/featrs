@@ -215,6 +215,44 @@ pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Res
     Ok(result.into_series())
 }
 
+/// The default `max_output_cells` budget for transformers that build a dense
+/// `Float64` output: 100 million cells, about 800 MB of values.
+///
+/// [`OneHotEncoder`](crate::preprocessing::encoder::OneHotEncoder) and the
+/// text vectorizers emit one column per category or vocabulary term, so their
+/// output grows as rows times features. The budget turns an input that would
+/// need gigabytes into an [`Error::InvalidInput`] before anything is
+/// allocated. Raise it with each transformer's `max_output_cells` setter.
+pub const DEFAULT_MAX_OUTPUT_CELLS: usize = 100_000_000;
+
+/// Reject a dense output of `rows` by `features` cells that exceeds
+/// `max_cells`, before the caller allocates it.
+///
+/// The product uses checked arithmetic, so a shape whose cell count overflows
+/// `usize` is rejected instead of wrapping to a small number. `who` names the
+/// calling transformer and starts the message, so a wrapper can relabel it.
+pub(crate) fn check_output_cells(
+    who: &str,
+    rows: usize,
+    features: usize,
+    max_cells: usize,
+) -> Result<()> {
+    match rows.checked_mul(features) {
+        Some(cells) if cells <= max_cells => Ok(()),
+        Some(cells) => Err(Error::InvalidInput(format!(
+            "{who}: the dense output would have {rows} rows x {features} columns = \
+             {cells} cells, over the max_output_cells budget of {max_cells}. \
+             Reduce the number of output columns or rows, or raise the budget \
+             with .max_output_cells(n)."
+        ))),
+        None => Err(Error::InvalidInput(format!(
+            "{who}: the dense output of {rows} rows x {features} columns overflows \
+             the cell count, over the max_output_cells budget of {max_cells}. \
+             Reduce the number of output columns or rows."
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +296,29 @@ mod tests {
             err.to_string().contains("expected Float64"),
             "error should mention the dtype requirement"
         );
+    }
+
+    #[test]
+    fn test_check_output_cells_accepts_the_budget_exactly() {
+        check_output_cells("Test", 4, 5, 20).unwrap();
+        check_output_cells("Test", 0, usize::MAX, 0).unwrap();
+        check_output_cells("Test", usize::MAX, 1, usize::MAX).unwrap();
+    }
+
+    #[test]
+    fn test_check_output_cells_rejects_one_cell_over() {
+        let err = check_output_cells("Test", 3, 7, 20).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("Test: "), "{msg}");
+        assert!(msg.contains("21 cells"), "{msg}");
+        assert!(msg.contains("max_output_cells budget of 20"), "{msg}");
+    }
+
+    #[test]
+    fn test_check_output_cells_rejects_an_overflowing_product() {
+        let err = check_output_cells("Test", usize::MAX, 2, usize::MAX).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(err.to_string().contains("overflows"), "{err}");
     }
 }

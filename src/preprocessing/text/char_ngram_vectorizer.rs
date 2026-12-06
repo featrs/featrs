@@ -8,6 +8,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -59,7 +60,8 @@ pub enum Analyzer {
 /// counting map rather than collected per document first, but the vocabulary
 /// itself is still bounded only by the distinct substrings seen, so cap it with
 /// `max_features` when using wide ranges — the output is one `Float64` column
-/// per term.
+/// per term. `transform` rejects an output larger than
+/// [`max_output_cells`](Self::max_output_cells) before allocating it.
 ///
 /// # Example
 ///
@@ -93,6 +95,7 @@ pub struct CharacterNGramVectorizer {
     min_df: usize,
     max_df: f64,
     lowercase: bool,
+    max_output_cells: usize,
     vocabulary: Option<HashMap<String, u32>>,
     /// Terms in vocabulary-index order (`terms[i]` is the term whose vocabulary
     /// index is `i`), so `transform` emits columns deterministically instead of
@@ -156,6 +159,17 @@ impl CharacterNGramVectorizer {
         self
     }
 
+    /// The largest output, in rows times vocabulary terms, that `transform`
+    /// will build (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// A larger output is rejected with [`Error::InvalidInput`] before the
+    /// count matrix is allocated. Raise the budget when the memory is
+    /// available, or cap the vocabulary with `max_features`.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        self.max_output_cells = n;
+        self
+    }
+
     /// Discard the learned vocabulary.
     ///
     /// Every configuration change invalidates the vocabulary it was learned
@@ -179,6 +193,7 @@ impl Default for CharacterNGramVectorizer {
             min_df: 1,
             max_df: 1.0,
             lowercase: true,
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             vocabulary: None,
             terms: Vec::new(),
         }
@@ -417,6 +432,12 @@ impl Transform<DataFrame> for CharacterNGramVectorizer {
         }
 
         let n_rows = x.height();
+        check_output_cells(
+            "CharacterNGramVectorizer",
+            n_rows,
+            self.terms.len(),
+            self.max_output_cells,
+        )?;
         let (lo, hi) = self.ngram_range;
         // Look terms up by character slice so counting allocates nothing per
         // occurrence (only once per vocabulary entry, here).
@@ -995,5 +1016,37 @@ mod tests {
         let v = v.ngram_range(2, 3);
         let err = v.transform(df).unwrap_err().to_string();
         assert!(err.contains("not fitted"), "{err}");
+    }
+
+    /// #392: `transform` rejects a count matrix over `max_output_cells` before
+    /// allocating it, and one exactly at the budget is unchanged.
+    #[test]
+    fn test_transform_rejects_output_over_max_output_cells() {
+        // 2 documents x {ab, bc, cd} = 6 cells.
+        let df = make_df(&["abc", "bcd"]);
+        let v = || {
+            CharacterNGramVectorizer::new()
+                .column("text")
+                .ngram_range(2, 2)
+        };
+        let mut over = v().max_output_cells(5);
+        over.fit(df.clone()).unwrap();
+        let err = over.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CharacterNGramVectorizer: the dense output"),
+            "{msg}"
+        );
+        assert!(msg.contains("6 cells"), "{msg}");
+
+        let mut exact = v().max_output_cells(6);
+        exact.fit(df.clone()).unwrap();
+        let mut default = v();
+        default.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            default.transform(df).unwrap()
+        );
     }
 }
