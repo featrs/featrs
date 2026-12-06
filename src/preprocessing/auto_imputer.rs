@@ -16,6 +16,7 @@ use polars::prelude::*;
 use super::imputer::{SimpleImputer, Strategy};
 use crate::pipeline::DataFrameTransformer;
 use crate::pipeline::column_transformer::{ColumnTransformer, Remainder};
+use crate::pipeline::ensure_non_empty_rows;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -119,7 +120,8 @@ impl PartialEq for ImputationStrategy {
 /// strategy that was chosen, with the pass-through remainder last** — not in
 /// the input order. Column names are preserved, so select by name rather than
 /// by position when the order matters. Columns dropped by
-/// [`NullColumnBehavior::Drop`] are removed from the result.
+/// [`NullColumnBehavior::Drop`] are removed from the result and can be
+/// omitted from later inputs.
 ///
 /// # Example
 ///
@@ -144,10 +146,9 @@ pub struct AutoImputer {
     high_null_threshold: f64,
     skew_threshold: f64,
     null_column_behavior: NullColumnBehavior,
-    chosen: Option<Box<dyn DataFrameTransformer>>,
+    chosen: Option<ColumnTransformer>,
     chosen_name: Option<String>,
     column_types: Option<Vec<(String, ImputationStrategy)>>,
-    dropped: Vec<String>,
 }
 
 impl AutoImputer {
@@ -162,7 +163,6 @@ impl AutoImputer {
             chosen: None,
             chosen_name: None,
             column_types: None,
-            dropped: Vec::new(),
         }
     }
 
@@ -173,7 +173,6 @@ impl AutoImputer {
         self.chosen = None;
         self.chosen_name = None;
         self.column_types = None;
-        self.dropped.clear();
     }
 
     /// Force one [`Strategy`] for every imputed column instead of using the
@@ -350,7 +349,16 @@ impl Fit<DataFrame> for AutoImputer {
             plan.push((name.clone(), strat));
         }
 
-        let composite = fit_plan(&plan, &x)?;
+        let kept = if dropped.is_empty() {
+            x
+        } else {
+            x.drop_many(dropped.iter().map(String::as_str))
+        };
+        let composite = if kept.width() == 0 {
+            None
+        } else {
+            Some(fit_plan(&plan, kept)?)
+        };
 
         let mut seen: Vec<ImputationStrategy> = Vec::new();
         for (_, s) in &plan {
@@ -364,14 +372,13 @@ impl Fit<DataFrame> for AutoImputer {
             .collect::<Vec<_>>()
             .join("+");
 
-        self.dropped = dropped;
         self.column_types = Some(plan);
         self.chosen_name = if chosen_name.is_empty() {
             None
         } else {
             Some(chosen_name)
         };
-        self.chosen = Some(Box::new(composite));
+        self.chosen = composite;
         self.fitted = true;
         Ok(())
     }
@@ -386,16 +393,13 @@ impl Transform<DataFrame> for AutoImputer {
                 "AutoImputer has not been fitted. Call .fit(dataframe) before .transform().".into(),
             ));
         }
-        let chosen = self.chosen.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "AutoImputer has not been fitted. Call .fit(dataframe) before .transform().".into(),
-            )
-        })?;
-        let mut out = chosen.transform(x)?;
-        if !self.dropped.is_empty() {
-            out = out.drop_many(self.dropped.iter().map(|s| s.as_str()));
+        if let Some(chosen) = &self.chosen {
+            return chosen.transform(x);
         }
-        Ok(out)
+
+        // A fitted plan can drop every column and still preserve the row count.
+        ensure_non_empty_rows(&x, "AutoImputer.transform")?;
+        Ok(DataFrame::empty_with_height(x.height()))
     }
 }
 
@@ -444,9 +448,8 @@ fn strategy_name(s: ImputationStrategy) -> String {
     }
 }
 
-/// Instantiate the delegate for a concrete strategy. `Skipped` and `Dropped`
-/// have no delegate — those columns are left to the pass-through remainder (and
-/// removed afterwards, for `Dropped`).
+/// Instantiate the delegate for a concrete strategy. Skipped columns pass
+/// through the remainder and dropped columns are excluded from the delegate's fit.
 fn make_imputer(s: ImputationStrategy) -> Option<Box<dyn DataFrameTransformer>> {
     match s {
         ImputationStrategy::Mean => Some(Box::new(SimpleImputer::mean())),
@@ -472,7 +475,7 @@ fn make_imputer(s: ImputationStrategy) -> Option<Box<dyn DataFrameTransformer>> 
 /// the same strategy. A uniform-strategy fast path would skip the grouping, at
 /// the cost of a second code path to keep in sync; add one if profiling shows
 /// the grouping matters.
-fn fit_plan(plan: &[(String, ImputationStrategy)], x: &DataFrame) -> Result<ColumnTransformer> {
+fn fit_plan(plan: &[(String, ImputationStrategy)], x: DataFrame) -> Result<ColumnTransformer> {
     let mut entries: Vec<(
         ImputationStrategy,
         Box<dyn DataFrameTransformer>,
@@ -493,26 +496,19 @@ fn fit_plan(plan: &[(String, ImputationStrategy)], x: &DataFrame) -> Result<Colu
         .map(|(s, t, cols)| (strategy_name(s), t, cols))
         .collect();
     let mut composite = ColumnTransformer::new(named, Remainder::Passthrough);
-    composite.fit(x.clone())?;
+    composite.fit(x)?;
     Ok(composite)
 }
 
 impl FeatureNamesOut for AutoImputer {
-    /// Delegate to the fitted composite, then remove the dropped columns.
+    /// Return the fitted composite's feature names, or an empty list if every
+    /// column was dropped.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "AutoImputer")?;
-        let chosen = self.chosen.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "AutoImputer has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
-        Ok(chosen
-            .feature_names_out(input_columns)?
-            .into_iter()
-            .filter(|name| !self.dropped.contains(name))
-            .collect())
+        match &self.chosen {
+            Some(chosen) => chosen.feature_names_out(input_columns),
+            None => Ok(Vec::new()),
+        }
     }
 }
 
@@ -634,9 +630,13 @@ mod tests {
         let mut imp = AutoImputer::new();
         imp.fit(df.clone()).unwrap();
         assert_eq!(imp.chosen_name(), Some("Dropped"));
-        let out = imp.transform(df).unwrap();
+        let out = imp.transform(df.clone()).unwrap();
         assert_eq!(out.get_column_names(), &["x"]);
         assert_eq!(out.height(), 2);
+
+        let without_dropped = df.select(["x"]).unwrap();
+        assert_eq!(imp.transform(without_dropped).unwrap(), out);
+        assert_eq!(imp.feature_names_out(&["x".into()]).unwrap(), ["x"]);
     }
 
     #[test]
@@ -910,6 +910,10 @@ mod tests {
         let out = imp.transform(df).unwrap();
         assert_eq!(out.height(), 3);
         assert_eq!(out.width(), 0);
+
+        let without_dropped = DataFrame::empty_with_height(3);
+        assert_eq!(imp.transform(without_dropped).unwrap().shape(), (3, 0));
+        assert!(imp.feature_names_out(&[]).unwrap().is_empty());
     }
 
     #[test]
