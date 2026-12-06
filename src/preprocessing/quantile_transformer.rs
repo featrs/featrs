@@ -407,7 +407,13 @@ fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q
     // `Err(i)` from the search above means `references[lo] < v < references[hi]`,
     // so the two bounds are always distinct here and only the grid guard at the
     // top can be degenerate.
-    let t = (v - r_lo) / (r_hi - r_lo);
+    let span = r_hi - r_lo;
+    let t = if span.is_infinite() {
+        // Halving before subtraction keeps both differences representable.
+        (v * 0.5 - r_lo * 0.5) / (r_hi * 0.5 - r_lo * 0.5)
+    } else {
+        (v - r_lo) / span
+    };
     (lo as f64 + t) / (n_q - 1) as f64
 }
 
@@ -456,6 +462,28 @@ mod tests {
         assert_relative_eq!(vals[2], 0.5, epsilon = 1e-6);
         assert_relative_eq!(vals[3], 0.75, epsilon = 1e-6);
         assert_relative_eq!(vals[4], 1.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_interpolation_with_overflowing_reference_span() {
+        let max = f64::MAX;
+        let fit = df!("x" => [-max, max]).unwrap();
+        let probe = [-max, -max * 0.5, 0.0, max * 0.5, max];
+        let mut qt = QuantileTransformer::new();
+        qt.fit(fit).unwrap();
+
+        let transformed = qt.transform(df!("x" => probe).unwrap()).unwrap();
+        for (rank, expected) in column_values(&transformed, "x")
+            .into_iter()
+            .zip([0.0, 0.25, 0.5, 0.75, 1.0])
+        {
+            assert_relative_eq!(rank, expected, epsilon = f64::EPSILON);
+        }
+
+        let inverted = qt.inverse_transform(transformed).unwrap();
+        for (value, expected) in column_values(&inverted, "x").into_iter().zip(probe) {
+            assert_relative_eq!(value / max, expected / max, epsilon = f64::EPSILON);
+        }
     }
 
     #[test]
