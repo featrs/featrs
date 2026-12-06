@@ -125,6 +125,30 @@ pub(crate) fn ensure_non_empty_rows(x: &DataFrame, who: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reject a step output that changed the row count or came back with no
+/// columns. `in_rows` is the step's input height, captured before the input
+/// was moved into the step.
+pub(crate) fn ensure_step_output(
+    in_rows: usize,
+    out: &DataFrame,
+    i: usize,
+    name: &str,
+    phase: &str,
+) -> Result<()> {
+    if out.height() != in_rows {
+        return Err(Error::InvalidInput(format!(
+            "Pipeline: step {i} ('{name}') failed during {phase}: returned {} rows but the input has {in_rows} rows.",
+            out.height(),
+        )));
+    }
+    if out.width() == 0 {
+        return Err(Error::InvalidInput(format!(
+            "Pipeline: step {i} ('{name}') failed during {phase}: returned a DataFrame with 0 columns.",
+        )));
+    }
+    Ok(())
+}
+
 fn wrap_step_error(e: Error, i: usize, name: &str, phase: &str) -> Error {
     let msg = format!(
         "Pipeline: step {} ('{}') failed during {}: {}",
@@ -151,9 +175,12 @@ impl Fit<DataFrame> for Pipeline {
                 .fit(x_curr.clone())
                 .map_err(|e| wrap_step_error(e, i, name, "fit"))?;
             if !is_last {
-                x_curr = transformer
+                let in_rows = x_curr.height();
+                let out = transformer
                     .transform(x_curr)
                     .map_err(|e| wrap_step_error(e, i, name, "intermediate transform"))?;
+                ensure_step_output(in_rows, &out, i, name, "intermediate transform")?;
+                x_curr = out;
             }
         }
         self.fitted = true;
@@ -175,9 +202,12 @@ impl Transform<DataFrame> for Pipeline {
         ensure_non_empty_rows(&x, "Pipeline.transform")?;
         let mut x_curr = x;
         for (i, (name, transformer)) in self.steps.iter().enumerate() {
-            x_curr = transformer
+            let in_rows = x_curr.height();
+            let out = transformer
                 .transform(x_curr)
                 .map_err(|e| wrap_step_error(e, i, name, "transform"))?;
+            ensure_step_output(in_rows, &out, i, name, "transform")?;
+            x_curr = out;
         }
         Ok(x_curr)
     }
@@ -244,6 +274,50 @@ mod tests {
 
         assert_eq!(result.width(), 2);
         assert_eq!(result.height(), 3);
+    }
+
+    /// Test-only step that returns only the first row, so its output height
+    /// differs from its input.
+    struct FirstRowOnly;
+
+    impl Fit<DataFrame> for FirstRowOnly {
+        type Output = ();
+
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for FirstRowOnly {
+        type Output = DataFrame;
+
+        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+            Ok(x.head(Some(1)))
+        }
+    }
+
+    impl FeatureNamesOut for FirstRowOnly {
+        fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
+            Ok(input_columns.to_vec())
+        }
+    }
+
+    #[test]
+    fn test_pipeline_rejects_step_that_drops_rows() {
+        let mut pipeline = Pipeline::new(vec![
+            ("first".into(), Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>),
+            ("binarizer".into(), Box::new(Binarizer::new(2.0))),
+        ])
+        .unwrap();
+        let df = make_test_df();
+        pipeline.fit(df.clone()).unwrap();
+
+        let result = pipeline.transform(df);
+        assert!(
+            matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("step 0")),
+            "expected InvalidInput naming step 0, got {:?}",
+            result.as_ref().map(|out| out.shape()),
+        );
     }
 
     #[test]
