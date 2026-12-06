@@ -14,6 +14,7 @@ use crate::traits::output_names::{
 };
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -88,6 +89,11 @@ pub enum HandleUnknown {
 /// category is *also* all zeros, so an unseen category becomes
 /// indistinguishable from it.
 ///
+/// The output is a dense `Float64` frame with one column per category, so it
+/// grows as rows times categories. `transform` rejects an output larger than
+/// [`max_output_cells`](Self::max_output_cells) with [`Error::InvalidInput`]
+/// before allocating it.
+///
 /// # Example
 ///
 /// ```rust
@@ -125,6 +131,7 @@ pub struct OneHotEncoder {
     categories: Option<Vec<OneHotCategory>>,
     drop_first: bool,
     handle_unknown: HandleUnknown,
+    max_output_cells: usize,
 }
 
 struct OneHotCategory {
@@ -183,6 +190,7 @@ impl OneHotEncoder {
             categories: None,
             drop_first: false,
             handle_unknown: HandleUnknown::default(),
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
         }
     }
 
@@ -202,6 +210,16 @@ impl OneHotEncoder {
     /// (default: [`HandleUnknown::Error`]).
     pub fn handle_unknown(mut self, value: HandleUnknown) -> Self {
         self.handle_unknown = value;
+        self
+    }
+
+    /// The largest output, in rows times one-hot columns, that `transform`
+    /// will build (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// A larger output is rejected with [`Error::InvalidInput`] before any
+    /// column is allocated. Raise the budget when the memory is available.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        self.max_output_cells = n;
         self
     }
 }
@@ -338,10 +356,17 @@ impl Transform<DataFrame> for OneHotEncoder {
             }
         }
 
-        let mut new_cols: Vec<Column> = Vec::new();
         let n_rows = x.height();
+        let planned = planned_pairs(cats, self.drop_first);
+        check_output_cells(
+            "OneHotEncoder",
+            n_rows,
+            planned.len(),
+            self.max_output_cells,
+        )?;
 
-        for (col, category) in &planned_pairs(cats, self.drop_first) {
+        let mut new_cols: Vec<Column> = Vec::new();
+        for (col, category) in &planned {
             let ca = fitted_series(&x, col, &fitted_columns)?;
 
             let mut vals = vec![0.0f64; n_rows];
@@ -2903,5 +2928,41 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("Missing column 'size'"), "message: {msg}");
+    }
+
+    /// #392: the dense output is rows times one-hot columns, so `transform`
+    /// rejects one over `max_output_cells` before allocating it, and an
+    /// output exactly at the budget is unchanged.
+    #[test]
+    fn test_one_hot_rejects_output_over_max_output_cells() {
+        let df = make_categorical_df();
+        // 4 rows x (3 colors + 3 sizes) = 24 cells.
+        let mut over = OneHotEncoder::new().max_output_cells(23);
+        over.fit(df.clone()).unwrap();
+        let err = over.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("OneHotEncoder: the dense output"), "{msg}");
+        assert!(msg.contains("24 cells"), "{msg}");
+
+        let mut exact = OneHotEncoder::new().max_output_cells(24);
+        exact.fit(df.clone()).unwrap();
+        let mut default = OneHotEncoder::new();
+        default.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            default.transform(df).unwrap()
+        );
+    }
+
+    /// #392: the budget counts the columns `transform` emits, so categories
+    /// removed by `drop_first` do not count against it.
+    #[test]
+    fn test_one_hot_budget_counts_dropped_categories_out() {
+        let df = make_categorical_df();
+        // drop_first leaves 2 colors + 2 sizes: 4 rows x 4 columns = 16 cells.
+        let mut enc = OneHotEncoder::new().drop_first(true).max_output_cells(16);
+        enc.fit(df.clone()).unwrap();
+        assert_eq!(enc.transform(df).unwrap().width(), 4);
     }
 }

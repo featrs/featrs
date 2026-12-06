@@ -30,6 +30,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   argument after `who` and before the mapping closure, so their column errors
   can name the method that ran. **Migration:** pass `"transform"` from a forward
   path or `"inverse_transform"` from an inverse path (#383).
+- `OneHotEncoder`, `CountVectorizer`, `CharacterNGramVectorizer`, and
+  `TFIDFVectorizer` reject a dense output of more than `max_output_cells`
+  rows times output columns with `Error::InvalidInput` before allocating it,
+  instead of building an output of any size. The default budget is
+  `util::DEFAULT_MAX_OUTPUT_CELLS` (100 million cells, about 800 MB of
+  `Float64`), and the cell count uses checked arithmetic, so an overflowing
+  shape is rejected too. `TFIDFVectorizer` applies the check in `fit` as well,
+  since fitting counts the training documents. **Migration:** call
+  `.max_output_cells(n)` with a larger `n` when the memory is available.
+  `AutoTypeDetector` and `AutoPipeline` build their `OneHotEncoder` internally
+  with the default budget and expose no setting to raise it, so a one-hot
+  expansion over 100 million cells in either one now fails with no workaround
+  short of encoding those columns with your own `OneHotEncoder` (#392).
 
 ### Fixed
 
