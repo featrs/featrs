@@ -80,6 +80,8 @@ pub enum EWMAStatistic {
 /// input column or with another generated name is rejected at fit time with
 /// [`Error::InvalidInput`]; existing columns otherwise pass through unchanged.
 ///
+/// Call `fit` again after configuring an already fitted transformer.
+///
 /// # Example
 ///
 /// ```rust
@@ -128,6 +130,7 @@ impl ExponentiallyWeightedMovingAverage {
     /// Set the statistic to compute (default: [`EWMAStatistic::Mean`]).
     pub fn statistic(mut self, s: EWMAStatistic) -> Self {
         self.statistic = s;
+        self.fitted = false;
         self
     }
 
@@ -136,6 +139,7 @@ impl ExponentiallyWeightedMovingAverage {
     /// Defaults to `true` (pandas default).
     pub fn adjust(mut self, b: bool) -> Self {
         self.adjust = b;
+        self.fitted = false;
         self
     }
 
@@ -143,6 +147,7 @@ impl ExponentiallyWeightedMovingAverage {
     /// non-null value is produced (default: `0`).
     pub fn min_periods(mut self, p: usize) -> Self {
         self.min_periods = p;
+        self.fitted = false;
         self
     }
 
@@ -152,6 +157,7 @@ impl ExponentiallyWeightedMovingAverage {
     /// on).
     pub fn ignore_na(mut self, b: bool) -> Self {
         self.ignore_na = b;
+        self.fitted = false;
         self
     }
 
@@ -645,6 +651,37 @@ mod tests {
         let e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(0.5));
         let err = e.transform(df).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)));
+    }
+
+    #[test]
+    fn test_builder_changes_require_refit() {
+        let df = make_df(&[1.0, 2.0]);
+        let input_names = ["x".to_owned()];
+        let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(0.5));
+        let changes: [fn(ExponentiallyWeightedMovingAverage) -> ExponentiallyWeightedMovingAverage;
+            4] = [
+            |e| e.statistic(EWMAStatistic::Std),
+            |e| e.adjust(false),
+            |e| e.min_periods(2),
+            |e| e.ignore_na(true),
+        ];
+        for change in changes {
+            e.fit(df.clone()).unwrap();
+            e = change(e);
+            assert!(matches!(e.transform(df.clone()), Err(Error::NotFitted(_))));
+            assert!(matches!(
+                e.feature_names_out(&input_names),
+                Err(Error::NotFitted(_))
+            ));
+        }
+
+        e.fit(df.clone()).unwrap();
+        let result = e.transform(df).unwrap();
+        assert_eq!(
+            e.feature_names_out(&input_names).unwrap(),
+            ["x", "x_ewm_std_0.5"]
+        );
+        assert_eq!(output(&result, "x_ewm_std_0.5")[0], None);
     }
 
     #[test]
