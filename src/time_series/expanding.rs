@@ -86,8 +86,10 @@ impl ExpandingAggregator {
 
     /// Set the minimum number of non-null observations required before a
     /// non-null value is produced (default: `1`).
+    /// Call `fit` again after changing this option on a fitted aggregator.
     pub fn min_periods(mut self, p: usize) -> Self {
         self.min_periods = p;
+        self.fitted = false;
         self
     }
 
@@ -343,6 +345,24 @@ mod tests {
         assert!(expanded.get(0).is_none());
         assert_relative_eq!(expanded.get(1).unwrap(), 1.5, epsilon = 1e-9);
         assert_relative_eq!(expanded.get(2).unwrap(), 2.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_builder_changes_require_refit() {
+        let df = make_df(&[1.0, 2.0]);
+        let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
+        e.fit(df.clone()).unwrap();
+
+        let mut e = e.min_periods(0);
+        assert!(matches!(e.transform(df.clone()), Err(Error::NotFitted(_))));
+        assert!(matches!(e.fit(df.clone()), Err(Error::InvalidInput(_))));
+
+        let mut e = e.min_periods(2);
+        e.fit(df.clone()).unwrap();
+        let result = e.transform(df).unwrap();
+        let values = result.column("x_expanding_mean").unwrap().f64().unwrap();
+        assert_eq!(values.get(0), None);
+        assert_eq!(values.get(1), Some(1.5));
     }
 
     #[test]
