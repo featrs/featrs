@@ -3,6 +3,7 @@
 //! [`RollingAggregator`] computes rolling mean, std, min, max, sum
 //! over a fixed window. Analogous to `df.rolling()` in pandas.
 
+use super::statistics::{window_mean, window_std_dev};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -88,9 +89,7 @@ impl RollingAggregator {
                         None
                     } else {
                         match self.function {
-                            RollingFn::Mean => {
-                                Some(window.iter().flatten().copied().sum::<f64>() / w as f64)
-                            }
+                            RollingFn::Mean => Some(window_mean(window)),
                             RollingFn::Sum => Some(window.iter().flatten().copied().sum()),
                             // NaN values are ignored for Min and Max, matching
                             // `ExpandingAggregator`. A window whose values are
@@ -98,16 +97,7 @@ impl RollingAggregator {
                             // `INFINITY`/`NEG_INFINITY` fold seed.
                             RollingFn::Min => window.iter().flatten().copied().reduce(f64::min),
                             RollingFn::Max => window.iter().flatten().copied().reduce(f64::max),
-                            RollingFn::Std => {
-                                let mean = window.iter().flatten().copied().sum::<f64>() / w as f64;
-                                let var = window
-                                    .iter()
-                                    .flatten()
-                                    .map(|v| (v - mean).powi(2))
-                                    .sum::<f64>()
-                                    / w as f64;
-                                Some(var.sqrt())
-                            }
+                            RollingFn::Std => Some(window_std_dev(window)),
                         }
                     }
                 }
@@ -217,6 +207,7 @@ impl FeatureNamesOut for RollingAggregator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use approx::assert_relative_eq;
 
     fn rolling_mean(vals: &[Option<f64>], window_size: usize) -> Vec<Option<f64>> {
         let col = Column::from(Series::new("x".into(), vals));
@@ -249,6 +240,52 @@ mod tests {
             rolled.iter().collect::<Vec<_>>(),
             vec![None, None, Some(2.0), Some(3.0), Some(4.0)]
         );
+    }
+
+    #[test]
+    fn test_finite_rolling_mean_with_overflowing_sum() {
+        assert_eq!(
+            rolling_mean(&[Some(f64::MAX); 4], 3),
+            vec![None, None, Some(f64::MAX), Some(f64::MAX)]
+        );
+        let max = f64::MAX;
+        let mixed = rolling_mean(
+            &[Some(max), Some(max), Some(1.0), Some(-max), Some(-max)],
+            5,
+        );
+        assert_relative_eq!(mixed[4].unwrap(), 0.2, epsilon = 1e-15);
+    }
+
+    #[test]
+    fn test_finite_rolling_std_at_extreme_scales() {
+        let max = f64::MAX;
+        let below_max = f64::from_bits(max.to_bits() - 1);
+        for (input, expected) in [
+            ([max, max], 0.0),
+            ([max, -max], max),
+            ([max, below_max], (max - below_max) * 0.5),
+            ([1e-200, -1e-200], 1e-200),
+        ] {
+            let frame = df!("x" => input).unwrap();
+            let mut aggregator = RollingAggregator::new(&["x"], 2, RollingFn::Std);
+            aggregator.fit(frame.clone()).unwrap();
+            let output = aggregator.transform(frame).unwrap();
+            let std = output.column("x_std_2").unwrap().f64().unwrap();
+            assert_eq!(std.get(0), None);
+            assert_eq!(std.get(1), Some(expected), "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn test_rolling_std_propagates_nonfinite_values() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let frame = df!("x" => [value, 1.0]).unwrap();
+            let mut aggregator = RollingAggregator::new(&["x"], 2, RollingFn::Std);
+            aggregator.fit(frame.clone()).unwrap();
+            let output = aggregator.transform(frame).unwrap();
+            let std = output.column("x_std_2").unwrap().f64().unwrap();
+            assert!(std.get(1).unwrap().is_nan());
+        }
     }
 
     #[test]
