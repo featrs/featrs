@@ -12,6 +12,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
 use regex::Regex;
 use std::borrow::Cow;
@@ -77,7 +78,8 @@ pub enum Tokenizer {
 /// - With a large vocabulary (`V > 10000`) the output is a dense `V`-column
 ///   frame of `Float64`s, which is usually the wrong representation — cap
 ///   `max_features`, raise `min_df`, or reach for a hashing transformer when
-///   the term space is unbounded.
+///   the term space is unbounded. `transform` rejects an output larger than
+///   [`max_output_cells`](Self::max_output_cells) before allocating it.
 /// - `strip_accents` is deliberately not implemented: it would need a Unicode
 ///   normalization crate, which the text preprocessing in this crate avoids.
 ///
@@ -118,6 +120,7 @@ pub struct CountVectorizer {
     max_df: f64,
     stop_words: Option<Vec<String>>,
     lowercase: bool,
+    max_output_cells: usize,
     vocabulary: Option<HashMap<String, u32>>,
     /// Terms in vocabulary-index order (`terms[i]` is the term whose vocabulary
     /// index is `i`), so `transform` emits columns deterministically instead of
@@ -191,6 +194,17 @@ impl CountVectorizer {
         self
     }
 
+    /// The largest output, in rows times vocabulary terms, that `transform`
+    /// will build (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// A larger output is rejected with [`Error::InvalidInput`] before the
+    /// count matrix is allocated. Raise the budget when the memory is
+    /// available, or cap the vocabulary with `max_features`.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        self.max_output_cells = n;
+        self
+    }
+
     /// Discard the learned vocabulary.
     ///
     /// Every configuration change invalidates the vocabulary it was learned
@@ -215,6 +229,7 @@ impl Default for CountVectorizer {
             max_df: 1.0,
             stop_words: None,
             lowercase: true,
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             vocabulary: None,
             terms: Vec::new(),
         }
@@ -468,6 +483,12 @@ impl Transform<DataFrame> for CountVectorizer {
             .collect();
 
         let n_rows = x.height();
+        check_output_cells(
+            "CountVectorizer",
+            n_rows,
+            self.terms.len(),
+            self.max_output_cells,
+        )?;
         let (lo, hi) = self.ngram_range;
         let mut counts = vec![vec![0.0f64; n_rows]; self.terms.len()];
         for (row, doc) in ca.iter().enumerate() {
@@ -1007,5 +1028,29 @@ mod tests {
             DataFrame::new(1, vec![Column::from(Series::new("text".into(), &[1i32]))]).unwrap();
         let err = v.transform(numeric).unwrap_err();
         assert!(err.to_string().contains("expected String"), "{err}");
+    }
+
+    /// #392: `transform` rejects a count matrix over `max_output_cells` before
+    /// allocating it, and one exactly at the budget is unchanged.
+    #[test]
+    fn test_transform_rejects_output_over_max_output_cells() {
+        // 3 documents x 6 terms = 18 cells.
+        let df = make_df(&["the cat sat", "the dog ran", "cat and dog"]);
+        let mut over = CountVectorizer::new().column("text").max_output_cells(17);
+        over.fit(df.clone()).unwrap();
+        let err = over.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("CountVectorizer: the dense output"), "{msg}");
+        assert!(msg.contains("18 cells"), "{msg}");
+
+        let mut exact = CountVectorizer::new().column("text").max_output_cells(18);
+        exact.fit(df.clone()).unwrap();
+        let mut default = CountVectorizer::new().column("text");
+        default.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            default.transform(df).unwrap()
+        );
     }
 }

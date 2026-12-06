@@ -442,7 +442,7 @@ fn fit_plan(plan: &[(String, ScalingStrategy)], x: &DataFrame) -> Result<ColumnT
 }
 
 impl FeatureNamesOut for AutoScaler {
-    /// Delegate to the fitted composite, which preserves every input name.
+    /// Delegate to the fitted composite, which preserves the fitted column names.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "AutoScaler")?;
         let chosen = self.chosen.as_ref().ok_or_else(|| {
