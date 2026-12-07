@@ -48,6 +48,51 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
     Ok(cols)
 }
 
+/// The default `max_terms` budget for transformers that generate one output
+/// column per combination of input columns: one million generated terms.
+///
+/// [`PolynomialFeatures`](crate::preprocessing::polynomial_features::PolynomialFeatures),
+/// [`InteractionFeatures`](crate::preprocessing::interaction_features::InteractionFeatures)
+/// and [`RatioFeatures`](crate::preprocessing::ratio_features::RatioFeatures)
+/// generate a number of terms that grows with a power of the input column
+/// count, so a wide frame of a single row can request billions of them. The
+/// budget turns such a request into an [`Error::InvalidInput`] before any term
+/// is generated. Raise it with each transformer's `max_terms` setter.
+pub const DEFAULT_MAX_TERMS: usize = 1_000_000;
+
+/// The number of pairs `(i, j)` with `i < j` among `n` items, plus the `n`
+/// pairs with `i == j` when `include_self` is set, or `None` when the count
+/// overflows `usize`.
+pub(crate) fn pair_count(n: usize, include_self: bool) -> Option<usize> {
+    let n = n as u128;
+    let pairs = if include_self {
+        n * (n + 1) / 2
+    } else {
+        n * n.saturating_sub(1) / 2
+    };
+    usize::try_from(pairs).ok()
+}
+
+/// Reject a configuration that would generate more than `max_terms` terms,
+/// before the caller generates any of them.
+///
+/// `terms` is `None` when the caller's checked count overflowed `usize`, which
+/// is always over the budget. `who` names the calling transformer.
+pub(crate) fn check_term_count(who: &str, terms: Option<usize>, max_terms: usize) -> Result<()> {
+    match terms {
+        Some(terms) if terms <= max_terms => Ok(()),
+        Some(terms) => Err(Error::InvalidInput(format!(
+            "{who}: the configuration would generate {terms} terms, over the max_terms \
+             budget of {max_terms}. Select fewer input columns, or raise the budget with \
+             .max_terms(n) when the memory is available."
+        ))),
+        None => Err(Error::InvalidInput(format!(
+            "{who}: the number of generated terms overflows usize, over the max_terms \
+             budget of {max_terms}. Select fewer input columns."
+        ))),
+    }
+}
+
 /// The non-null, finite values of a `Float64` column.
 ///
 /// Returns the column unchanged when every value is already finite, so the
@@ -257,6 +302,37 @@ pub(crate) fn check_output_cells(
 mod tests {
     use super::*;
     use polars::prelude::{Column, NamedFrom};
+
+    #[test]
+    fn test_pair_count_matches_enumeration_and_detects_overflow() {
+        for n in 0..6 {
+            let distinct = (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).count();
+            assert_eq!(pair_count(n, false), Some(distinct));
+            assert_eq!(pair_count(n, true), Some(distinct + n));
+        }
+        // usize::MAX * (usize::MAX - 1) / 2 needs about 2 * usize::BITS bits.
+        assert_eq!(pair_count(usize::MAX, false), None);
+        assert_eq!(pair_count(usize::MAX, true), None);
+    }
+
+    #[test]
+    fn test_check_term_count_accepts_the_budget_exactly() {
+        check_term_count("Test", Some(20), 20).unwrap();
+        check_term_count("Test", Some(0), 0).unwrap();
+        let err = check_term_count("Test", Some(21), 20).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("Test: "), "{msg}");
+        assert!(msg.contains("21 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 20"), "{msg}");
+    }
+
+    #[test]
+    fn test_check_term_count_rejects_an_overflowed_count() {
+        let err = check_term_count("Test", None, usize::MAX).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("overflows usize"), "{err}");
+    }
 
     #[test]
     fn test_replace_f64_column_opt_maps_none_to_null() {
