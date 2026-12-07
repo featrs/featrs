@@ -20,6 +20,7 @@ pub enum Strategy {
     /// Replace missing values with the column median.
     Median,
     /// Replace missing values with the most frequent value in the column.
+    /// Ties choose the smallest value according to [`f64::total_cmp`].
     MostFrequent,
     /// Replace missing values with a constant value.
     Constant(f64),
@@ -210,7 +211,11 @@ impl Fit<DataFrame> for SimpleImputer {
                     }
                     let (max_key, _) = freq
                         .into_iter()
-                        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                        .min_by(|(a_bits, a_count), (b_bits, b_count)| {
+                            b_count.cmp(a_count).then_with(|| {
+                                f64::from_bits(*a_bits).total_cmp(&f64::from_bits(*b_bits))
+                            })
+                        })
                         .ok_or_else(|| {
                             Error::Computation(format!(
                                 "SimpleImputer({}): column '{}' has no non-missing values",
@@ -419,6 +424,26 @@ mod tests {
             .flatten()
             .collect();
         assert_relative_eq!(vals[3], 2.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_imputer_most_frequent_negative_ties() {
+        let negative = Column::from(Series::new(
+            "negative".into(),
+            &[Some(-1.0), Some(-5.0), Some(-1.0), Some(-5.0), None],
+        ));
+        let mixed = Column::from(Series::new(
+            "mixed".into(),
+            &[Some(2.0), Some(-1.0), Some(2.0), Some(-1.0), None],
+        ));
+        let df = DataFrame::new(5, vec![negative, mixed]).unwrap();
+        let mut imputer = SimpleImputer::most_frequent();
+        imputer.fit(df.clone()).unwrap();
+
+        let filled = imputer.transform(df).unwrap();
+        let fills =
+            ["negative", "mixed"].map(|name| filled.column(name).unwrap().f64().unwrap().get(4));
+        assert_eq!(fills, [Some(-5.0), Some(-1.0)]);
     }
 
     #[test]
