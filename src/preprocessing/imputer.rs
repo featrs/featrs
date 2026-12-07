@@ -482,6 +482,63 @@ mod tests {
     }
 
     #[test]
+    fn test_imputer_most_frequent_signed_zero() {
+        // -0.0 and +0.0 are numerically equal and must share one frequency
+        // count (issue #438). Zero appears 4x and 1.0 appears 3x, so the
+        // null fills with zero, not 1.0.
+        let x = Column::from(Series::new(
+            "x".into(),
+            &[
+                Some(-0.0f64),
+                Some(-0.0),
+                Some(0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(1.0),
+                Some(1.0),
+                None,
+            ],
+        ));
+        let df = DataFrame::new(8, vec![x]).unwrap();
+        let mut imp = SimpleImputer::most_frequent();
+        imp.fit(df.clone()).unwrap();
+        let result = imp.transform(df).unwrap();
+        let vals: Vec<f64> = result
+            .column("x")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(vals[7], 0.0);
+        assert!(vals[7].is_sign_positive(), "got {:e}", vals[7]);
+    }
+
+    #[test]
+    fn test_imputer_most_frequent_signed_zero_tie() {
+        // Merged zero (2x, once signed each way) ties 1.0 (2x); the tie
+        // must resolve deterministically to the smallest value, zero.
+        let x = Column::from(Series::new(
+            "x".into(),
+            &[Some(-0.0f64), Some(0.0), Some(1.0), Some(1.0), None],
+        ));
+        let df = DataFrame::new(5, vec![x]).unwrap();
+        let mut imp = SimpleImputer::most_frequent();
+        imp.fit(df.clone()).unwrap();
+        let result = imp.transform(df).unwrap();
+        let vals: Vec<f64> = result
+            .column("x")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(vals[4], 0.0);
+    }
+
+    #[test]
     fn test_imputer_all_null_column_error() {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
