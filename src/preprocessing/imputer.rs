@@ -207,7 +207,10 @@ impl Fit<DataFrame> for SimpleImputer {
                     }
                     let mut freq: HashMap<u64, usize> = HashMap::new();
                     for &v in &all_vals {
-                        *freq.entry(v.to_bits()).or_default() += 1;
+                        // -0.0 and +0.0 are numerically equal, so they share
+                        // one frequency count (issue #438).
+                        let key = if v == 0.0 { 0.0f64 } else { v };
+                        *freq.entry(key.to_bits()).or_default() += 1;
                     }
                     let (max_key, _) = freq
                         .into_iter()
