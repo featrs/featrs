@@ -57,7 +57,9 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{require_f64_columns, series_div};
+use crate::util::{
+    DEFAULT_MAX_TERMS, check_term_count, pair_count, require_f64_columns, series_div,
+};
 
 /// Suffix inserted between the two source column names to form a ratio
 /// column name (e.g. `a_div_b`).
@@ -73,6 +75,11 @@ const NAME_SEP: &str = "_div_";
 /// resolves and validates the column set, and [`transform`](Transform::transform)
 /// emits the element-wise ratio for every pair. Implements [`Fit`] and
 /// [`Transform`] on [`DataFrame`].
+///
+/// `n` fitted columns generate `n * (n - 1) / 2` ratios (twice that with
+/// reciprocals). `fit`, `transform` and `feature_names_out` reject more than
+/// [`max_terms`](RatioFeatures::max_terms) of them with
+/// [`Error::InvalidInput`] before any is generated.
 ///
 /// # Example
 ///
@@ -103,6 +110,7 @@ pub struct RatioFeatures {
     fitted_columns: Vec<String>,
     include_reciprocal: bool,
     epsilon: f64,
+    max_terms: usize,
 }
 
 impl RatioFeatures {
@@ -118,6 +126,7 @@ impl RatioFeatures {
             fitted_columns: Vec::new(),
             include_reciprocal: false,
             epsilon: 1e-12,
+            max_terms: DEFAULT_MAX_TERMS,
         }
     }
 
@@ -160,6 +169,39 @@ impl RatioFeatures {
     pub fn epsilon(mut self, e: f64) -> Self {
         self.epsilon = e;
         self
+    }
+
+    /// The largest number of ratio columns that `fit`, `transform` and
+    /// `feature_names_out` will generate (default [`DEFAULT_MAX_TERMS`]).
+    ///
+    /// A configuration that generates more, reciprocals included, is
+    /// rejected with [`Error::InvalidInput`] before any ratio is generated.
+    /// Raise the budget when the memory is available.
+    pub fn max_terms(mut self, n: usize) -> Self {
+        self.max_terms = n;
+        self
+    }
+
+    /// Reject `n` columns whose ratios exceed the `max_terms` budget.
+    fn check_term_budget(&self, n: usize) -> Result<()> {
+        let factor = if self.include_reciprocal { 2 } else { 1 };
+        check_term_count(
+            "RatioFeatures",
+            pair_count(n, false).and_then(|pairs| pairs.checked_mul(factor)),
+            self.max_terms,
+        )
+    }
+
+    /// The `(i, j)` index pairs into the fitted column list, in output order:
+    /// `j > i`, each followed by its reciprocal `(j, i)` when enabled.
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let n = self.fitted_columns.len();
+        (0..n).flat_map(move |i| {
+            (i + 1..n).flat_map(move |j| {
+                let reciprocal = self.include_reciprocal.then_some((j, i));
+                std::iter::once((i, j)).chain(reciprocal)
+            })
+        })
     }
 }
 
@@ -217,6 +259,7 @@ impl Fit<DataFrame> for RatioFeatures {
         let mut fitted = resolved;
         fitted.sort();
         fitted.dedup();
+        self.check_term_budget(fitted.len())?;
         self.fitted_columns = fitted;
         self.fitted = true;
         Ok(())
@@ -255,18 +298,7 @@ impl Transform<DataFrame> for RatioFeatures {
             // Fewer than two columns → no pairs → pass-through.
             return Ok(out);
         }
-
-        // (i, j) index pairs into the fitted column list; j strictly greater
-        // than i. With include_reciprocal, (j, i) is appended after (i, j).
-        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(n * (n - 1));
-        for i in 0..n {
-            for j in (i + 1)..n {
-                pairs.push((i, j));
-                if self.include_reciprocal {
-                    pairs.push((j, i));
-                }
-            }
-        }
+        self.check_term_budget(n)?;
 
         // Reject name collisions up front: `DataFrame::with_column` silently
         // REPLACES an existing column with the same name, so without this
@@ -279,10 +311,10 @@ impl Transform<DataFrame> for RatioFeatures {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        for (i, j) in &pairs {
+        for (i, j) in self.pairs() {
             let out_name = format!(
                 "{}{}{}",
-                self.fitted_columns[*i], NAME_SEP, self.fitted_columns[*j]
+                self.fitted_columns[i], NAME_SEP, self.fitted_columns[j]
             );
             if !used.insert(out_name.clone()) {
                 return Err(Error::InvalidInput(format!(
@@ -293,7 +325,7 @@ impl Transform<DataFrame> for RatioFeatures {
             }
         }
 
-        for (i, j) in pairs {
+        for (i, j) in self.pairs() {
             let name_i = &self.fitted_columns[i];
             let name_j = &self.fitted_columns[j];
 
@@ -335,22 +367,16 @@ impl FeatureNamesOut for RatioFeatures {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "RatioFeatures")?;
         ensure_required_present(input_columns, &self.fitted_columns, "RatioFeatures")?;
-        let n = self.fitted_columns.len();
-        let mut generated = Vec::new();
-        for i in 0..n {
-            for j in (i + 1)..n {
-                generated.push(format!(
+        self.check_term_budget(self.fitted_columns.len())?;
+        let generated: Vec<String> = self
+            .pairs()
+            .map(|(i, j)| {
+                format!(
                     "{}{}{}",
                     self.fitted_columns[i], NAME_SEP, self.fitted_columns[j]
-                ));
-                if self.include_reciprocal {
-                    generated.push(format!(
-                        "{}{}{}",
-                        self.fitted_columns[j], NAME_SEP, self.fitted_columns[i]
-                    ));
-                }
-            }
-        }
+                )
+            })
+            .collect();
         ensure_generated_fresh(input_columns, &generated, "RatioFeatures")?;
         Ok(with_generated_names(input_columns, generated))
     }
@@ -871,5 +897,73 @@ mod tests {
         let mut rf = RatioFeatures::new().epsilon(-1.0);
         let err = rf.fit(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    /// #391: `fit` rejects a column set whose ratios exceed `max_terms`
+    /// before generating any, counting reciprocals only when enabled, and
+    /// output exactly at the budget is unchanged.
+    #[test]
+    fn test_fit_rejects_ratios_over_max_terms() {
+        let df = make_three_col_df();
+        // a_div_b, a_div_c, b_div_c: 3 ratios.
+        let mut over = RatioFeatures::new().max_terms(2);
+        let err = over.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("RatioFeatures: "), "{msg}");
+        assert!(msg.contains("3 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 2"), "{msg}");
+        assert!(!over.fitted && over.fitted_columns.is_empty());
+
+        let mut exact = RatioFeatures::new().max_terms(3);
+        exact.fit(df.clone()).unwrap();
+        assert_eq!(exact.transform(df.clone()).unwrap().width(), 6);
+
+        // Reciprocals double it to 6.
+        let mut over = RatioFeatures::new().include_reciprocal(true).max_terms(5);
+        let err = over.fit(df.clone()).unwrap_err().to_string();
+        assert!(err.contains("6 terms"), "{err}");
+
+        let mut exact = RatioFeatures::new().include_reciprocal(true).max_terms(6);
+        exact.fit(df.clone()).unwrap();
+        let mut default = RatioFeatures::new().include_reciprocal(true);
+        default.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            default.transform(df).unwrap()
+        );
+    }
+
+    /// #391: `include_reciprocal` can change after `fit`, so `transform` and
+    /// `feature_names_out` check the budget again.
+    #[test]
+    fn test_transform_rejects_ratios_over_max_terms_after_fit() {
+        let df = make_three_col_df();
+        let mut rf = RatioFeatures::new().max_terms(3);
+        rf.fit(df.clone()).unwrap();
+        let rf = rf.include_reciprocal(true);
+        let err = rf.transform(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("6 terms"), "{err}");
+        let names: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let err = rf.feature_names_out(&names).unwrap_err();
+        assert!(err.to_string().contains("6 terms"), "{err}");
+    }
+
+    /// #391: a wide frame of a single row is rejected at the default budget
+    /// when `fit` resolves its columns, before any pair is generated.
+    /// 1,415 columns make 1,000,405 pairs, just over one million.
+    #[test]
+    fn test_fit_rejects_wide_frame_at_default_budget() {
+        let columns = (0..1_415)
+            .map(|i| Column::from(Series::new(format!("c{i}").into(), &[1.0_f64])))
+            .collect();
+        let df = DataFrame::new(1, columns).unwrap();
+        let mut tf = RatioFeatures::new();
+        let err = tf.fit(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("1000405 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 1000000"), "{msg}");
     }
 }

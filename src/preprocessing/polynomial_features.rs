@@ -7,7 +7,9 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{require_f64_columns, series_mul, series_pow};
+use crate::util::{
+    DEFAULT_MAX_TERMS, check_term_count, require_f64_columns, series_mul, series_pow,
+};
 use polars::prelude::*;
 use std::collections::HashSet;
 
@@ -20,6 +22,13 @@ use std::collections::HashSet;
 /// Only the `Float64` columns seen at fit are expanded. Every other column
 /// (an identifier, a label, or a column that only appears at transform) is
 /// preserved unchanged in the output, after the generated features.
+///
+/// The number of generated terms grows as a power of the input column count
+/// (`C(n + degree, degree) - 1`, or the sum of `C(n, k)` for `k` up to
+/// `degree` with `interaction_only`). `fit`, `transform` and
+/// `feature_names_out` reject a configuration that generates more than
+/// [`max_terms`](Self::max_terms) terms with [`Error::InvalidInput`] before
+/// generating any of them. The bias and pass-through columns do not count.
 ///
 /// # Example
 ///
@@ -45,6 +54,7 @@ pub struct PolynomialFeatures {
     degree: usize,
     interaction_only: bool,
     include_bias: bool,
+    max_terms: usize,
     input_columns: Option<Vec<String>>,
 }
 
@@ -63,6 +73,7 @@ impl PolynomialFeatures {
             degree,
             interaction_only: false,
             include_bias: true,
+            max_terms: DEFAULT_MAX_TERMS,
             input_columns: None,
         })
     }
@@ -99,6 +110,57 @@ impl PolynomialFeatures {
         self
     }
 
+    /// The largest number of generated terms that `fit`, `transform` and
+    /// `feature_names_out` will produce (default [`DEFAULT_MAX_TERMS`]).
+    ///
+    /// A configuration that generates more is rejected with
+    /// [`Error::InvalidInput`] before any term is generated. Raise the budget
+    /// when the memory is available.
+    pub fn max_terms(mut self, n: usize) -> Self {
+        self.max_terms = n;
+        self
+    }
+
+    /// The number of terms `for_each_power` visits, or `None` when it
+    /// overflows `usize`.
+    fn term_count(n_features: usize, degree: usize, interaction_only: bool) -> Option<usize> {
+        let n = n_features as u128;
+        if interaction_only {
+            // The sum of C(n, k) for k = 1..=min(degree, n). Each C(n, k - 1)
+            // fits in usize when it is multiplied, so the product fits in u128,
+            // and C(n, k - 1) * (n - k + 1) is exactly k * C(n, k).
+            let mut binom: u128 = 1;
+            let mut total: usize = 0;
+            for k in 1..=degree.min(n_features) as u128 {
+                binom = binom * (n - k + 1) / k;
+                total = total.checked_add(usize::try_from(binom).ok()?)?;
+            }
+            Some(total)
+        } else {
+            // Every power vector with a total degree in 1..=degree:
+            // C(n + degree, degree) - 1, computed as C(m, k) with the smaller
+            // k = min(n, degree). C(m, i) grows with i for i <= m / 2, so an
+            // intermediate value over usize means the result is over too.
+            let m = n + degree as u128;
+            let mut binom: u128 = 1;
+            for i in 1..=n_features.min(degree) as u128 {
+                binom = binom.checked_mul(m - i + 1)? / i;
+                usize::try_from(binom).ok()?;
+            }
+            usize::try_from(binom - 1).ok()
+        }
+    }
+
+    /// Reject a configuration over the `max_terms` budget before any term is
+    /// generated.
+    fn check_term_budget(&self, n_features: usize) -> Result<()> {
+        check_term_count(
+            "PolynomialFeatures",
+            Self::term_count(n_features, self.degree, self.interaction_only),
+            self.max_terms,
+        )
+    }
+
     /// The output column name for one power vector, or `None` for the
     /// all-zero vector (which `transform` skips). `fit` uses this to reject
     /// colliding names, so it must stay the single source of truth.
@@ -130,7 +192,7 @@ impl PolynomialFeatures {
     ) -> Result<()> {
         let mut power = vec![0; n_features];
 
-        // Match generate_powers' order: total degree first, then ascending
+        // Match for_each_power's order: total degree first, then ascending
         // lexicographic order. Check earlier collisions before the first cube.
         for i in (0..n_features).rev() {
             power[i] = 1;
@@ -155,68 +217,92 @@ impl PolynomialFeatures {
         check_power(&power)
     }
 
+    /// Visit every power vector with a total degree in `1..=degree`, in
+    /// output order, reusing one buffer instead of storing a vector per term.
+    ///
+    /// Without `interaction_only` the order is total degree first, then
+    /// ascending lexicographic order. With it, each subset size in turn, with
+    /// the largest index chosen first.
+    fn for_each_power(
+        n_features: usize,
+        degree: usize,
+        interaction_only: bool,
+        mut visit: impl FnMut(&[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if n_features == 0 {
+            return Ok(());
+        }
+        let mut power = vec![0; n_features];
+
+        if interaction_only {
+            fn combinations(
+                powers: &mut [usize],
+                end: usize,
+                remaining: usize,
+                visit: &mut impl FnMut(&[usize]) -> Result<()>,
+            ) -> Result<()> {
+                if remaining == 0 {
+                    return visit(powers);
+                }
+                // Choose the largest index first, retaining the old bitmask
+                // order without enumerating all 2^n subsets or shifting by n.
+                for index in remaining - 1..end {
+                    powers[index] = 1;
+                    combinations(powers, index, remaining - 1, visit)?;
+                    powers[index] = 0;
+                }
+                Ok(())
+            }
+
+            for size in 1..=degree.min(n_features) {
+                combinations(&mut power, n_features, size, &mut visit)?;
+            }
+            return Ok(());
+        }
+
+        let last = n_features - 1;
+        for total in 1..=degree {
+            // The lexicographically smallest vector with this total.
+            power.fill(0);
+            power[last] = total;
+            loop {
+                visit(&power)?;
+                // The next vector raises the rightmost position `i` that has
+                // degree to its right, and moves the rest of that degree to
+                // the last position.
+                let mut tail = 0;
+                let mut next = None;
+                for i in (0..last).rev() {
+                    tail += power[i + 1];
+                    if tail > 0 {
+                        next = Some(i);
+                        break;
+                    }
+                }
+                let Some(i) = next else {
+                    break;
+                };
+                power[i] += 1;
+                power[i + 1..].fill(0);
+                power[last] = tail - 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every power vector `for_each_power` visits, collected.
+    #[cfg(test)]
     fn generate_powers(
         n_features: usize,
         degree: usize,
         interaction_only: bool,
     ) -> Vec<Vec<usize>> {
         let mut result = Vec::new();
-
-        if interaction_only {
-            fn combinations(
-                result: &mut Vec<Vec<usize>>,
-                powers: &mut [usize],
-                end: usize,
-                remaining: usize,
-            ) {
-                if remaining == 0 {
-                    result.push(powers.to_vec());
-                    return;
-                }
-                // Choose the largest index first, retaining the old bitmask
-                // order without enumerating all 2^n subsets or shifting by n.
-                for index in remaining - 1..end {
-                    powers[index] = 1;
-                    combinations(result, powers, index, remaining - 1);
-                    powers[index] = 0;
-                }
-            }
-
-            let mut powers = vec![0; n_features];
-            for size in 1..=degree.min(n_features) {
-                combinations(&mut result, &mut powers, n_features, size);
-            }
-        } else {
-            fn recurse(
-                result: &mut Vec<Vec<usize>>,
-                current: &mut Vec<usize>,
-                idx: usize,
-                remaining: usize,
-                n: usize,
-                max_degree: usize,
-            ) {
-                if idx == n {
-                    let total: usize = current.iter().sum();
-                    if total >= 1 && total <= max_degree {
-                        result.push(current.clone());
-                    }
-                    return;
-                }
-                let max_power = remaining.min(max_degree);
-                for p in 0..=max_power {
-                    current.push(p);
-                    let new_remaining = remaining.saturating_sub(p);
-                    recurse(result, current, idx + 1, new_remaining, n, max_degree);
-                    current.pop();
-                }
-            }
-
-            let mut current = Vec::with_capacity(n_features);
-            recurse(&mut result, &mut current, 0, degree, n_features, degree);
-
-            result.sort_by_key(|p| (p.iter().sum::<usize>(), p.clone()));
-        }
-
+        Self::for_each_power(n_features, degree, interaction_only, |power| {
+            result.push(power.to_vec());
+            Ok(())
+        })
+        .expect("collecting powers cannot fail");
         result
     }
 }
@@ -229,6 +315,7 @@ pub struct PolynomialFeaturesBuilder {
     degree: Option<usize>,
     interaction_only: bool,
     include_bias: bool,
+    max_terms: Option<usize>,
 }
 
 impl PolynomialFeaturesBuilder {
@@ -252,6 +339,13 @@ impl PolynomialFeaturesBuilder {
         self
     }
 
+    /// The largest number of generated terms (default
+    /// [`DEFAULT_MAX_TERMS`]). See [`PolynomialFeatures::max_terms`].
+    pub fn max_terms(mut self, n: usize) -> Self {
+        self.max_terms = Some(n);
+        self
+    }
+
     /// Build the `PolynomialFeatures` instance.
     ///
     /// Returns [`Error::InvalidInput`] if `degree` was not set or is `0`.
@@ -272,6 +366,7 @@ impl PolynomialFeaturesBuilder {
             degree,
             interaction_only: self.interaction_only,
             include_bias: self.include_bias,
+            max_terms: self.max_terms.unwrap_or(DEFAULT_MAX_TERMS),
             input_columns: None,
         })
     }
@@ -286,6 +381,7 @@ impl Default for PolynomialFeatures {
             degree: 2,
             interaction_only: false,
             include_bias: true,
+            max_terms: DEFAULT_MAX_TERMS,
             input_columns: None,
         }
     }
@@ -314,6 +410,7 @@ impl Fit<DataFrame> for PolynomialFeatures {
                     .into(),
             ));
         }
+        self.check_term_budget(col_names.len())?;
         // Reject name collisions up front: `transform` names each term with
         // `term_name`, and two equal names (e.g. an input column called
         // `a_b_inter` next to the `a * b` interaction) only fail later, inside
@@ -322,7 +419,7 @@ impl Fit<DataFrame> for PolynomialFeatures {
         if self.include_bias {
             seen.insert("bias".to_string());
         }
-        let mut check_power = |power: &[usize]| {
+        let check_power = |power: &[usize]| {
             if let Some(out_name) = Self::term_name(power, &col_names)
                 && !seen.insert(out_name.clone())
             {
@@ -338,10 +435,12 @@ impl Fit<DataFrame> for PolynomialFeatures {
         if self.degree >= 3 && !self.interaction_only {
             Self::check_powers_through_first_cube(col_names.len(), check_power)?;
         } else {
-            for power in Self::generate_powers(col_names.len(), self.degree, self.interaction_only)
-            {
-                check_power(&power)?;
-            }
+            Self::for_each_power(
+                col_names.len(),
+                self.degree,
+                self.interaction_only,
+                check_power,
+            )?;
         }
 
         // A column passed through unchanged must not share a name with a
@@ -379,7 +478,7 @@ impl Transform<DataFrame> for PolynomialFeatures {
                     .into(),
             )
         })?;
-        let powers = Self::generate_powers(input_columns.len(), self.degree, self.interaction_only);
+        self.check_term_budget(input_columns.len())?;
 
         let mut columns: Vec<Column> = Vec::new();
         let n_rows = x.height();
@@ -389,7 +488,7 @@ impl Transform<DataFrame> for PolynomialFeatures {
             columns.push(bias);
         }
 
-        for power in &powers {
+        let emit = |power: &[usize]| {
             let mut has_terms = false;
             let mut series_vec: Option<Series> = None;
 
@@ -439,7 +538,14 @@ impl Transform<DataFrame> for PolynomialFeatures {
                 renamed.rename(col_name.as_str().into());
                 columns.push(Column::from(renamed));
             }
-        }
+            Ok(())
+        };
+        Self::for_each_power(
+            input_columns.len(),
+            self.degree,
+            self.interaction_only,
+            emit,
+        )?;
 
         // Columns that were not expanded (other dtypes) are carried through
         // unchanged, in input order, after the generated features.
@@ -487,6 +593,7 @@ impl FeatureNamesOut for PolynomialFeatures {
             )
         })?;
         ensure_required_present(input_columns, fitted_columns, "PolynomialFeatures")?;
+        self.check_term_budget(fitted_columns.len())?;
         // NOTE: no input-collision check here. `transform` rebuilds the frame
         // from the generated terms, so degree-1 terms intentionally reuse the
         // fitted input names; only pass-through columns must not collide.
@@ -494,12 +601,17 @@ impl FeatureNamesOut for PolynomialFeatures {
         if self.include_bias {
             names.push("bias".to_string());
         }
-        for power in Self::generate_powers(fitted_columns.len(), self.degree, self.interaction_only)
-        {
-            if let Some(name) = Self::term_name(&power, fitted_columns) {
-                names.push(name);
-            }
-        }
+        Self::for_each_power(
+            fitted_columns.len(),
+            self.degree,
+            self.interaction_only,
+            |power| {
+                if let Some(name) = Self::term_name(power, fitted_columns) {
+                    names.push(name);
+                }
+                Ok(())
+            },
+        )?;
         for name in input_columns {
             if !fitted_columns.contains(name) {
                 if names.contains(name) {
@@ -832,5 +944,219 @@ mod tests {
                 vec![1, 1, 1]
             ]
         );
+    }
+
+    /// The generator before #391, which stored every power vector: the
+    /// reference that the streaming `for_each_power` must reproduce exactly.
+    fn reference_powers(
+        n_features: usize,
+        degree: usize,
+        interaction_only: bool,
+    ) -> Vec<Vec<usize>> {
+        let mut result = Vec::new();
+        if interaction_only {
+            fn combinations(
+                result: &mut Vec<Vec<usize>>,
+                powers: &mut [usize],
+                end: usize,
+                remaining: usize,
+            ) {
+                if remaining == 0 {
+                    result.push(powers.to_vec());
+                    return;
+                }
+                for index in remaining - 1..end {
+                    powers[index] = 1;
+                    combinations(result, powers, index, remaining - 1);
+                    powers[index] = 0;
+                }
+            }
+            let mut powers = vec![0; n_features];
+            for size in 1..=degree.min(n_features) {
+                combinations(&mut result, &mut powers, n_features, size);
+            }
+        } else {
+            fn recurse(
+                result: &mut Vec<Vec<usize>>,
+                current: &mut Vec<usize>,
+                remaining: usize,
+                n: usize,
+                max_degree: usize,
+            ) {
+                if current.len() == n {
+                    let total: usize = current.iter().sum();
+                    if total >= 1 && total <= max_degree {
+                        result.push(current.clone());
+                    }
+                    return;
+                }
+                for p in 0..=remaining.min(max_degree) {
+                    current.push(p);
+                    recurse(result, current, remaining.saturating_sub(p), n, max_degree);
+                    current.pop();
+                }
+            }
+            recurse(&mut result, &mut Vec::new(), degree, n_features, degree);
+            result.sort_by_key(|p| (p.iter().sum::<usize>(), p.clone()));
+        }
+        result
+    }
+
+    /// #391: streaming the powers keeps the old order and set, so output
+    /// names and values are unchanged, and `term_count` counts them exactly.
+    #[test]
+    fn test_streamed_powers_match_the_stored_table() {
+        for n in 0..=5 {
+            for degree in 1..=4 {
+                for interaction_only in [false, true] {
+                    let expected = reference_powers(n, degree, interaction_only);
+                    assert_eq!(
+                        PolynomialFeatures::generate_powers(n, degree, interaction_only),
+                        expected,
+                        "n={n} degree={degree} interaction_only={interaction_only}"
+                    );
+                    assert_eq!(
+                        PolynomialFeatures::term_count(n, degree, interaction_only),
+                        Some(expected.len()),
+                        "n={n} degree={degree} interaction_only={interaction_only}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #391: the term count uses checked arithmetic, so a count past `usize`
+    /// is `None` instead of wrapping to a small number.
+    #[test]
+    fn test_term_count_detects_overflow() {
+        let bits = usize::BITS as usize;
+        // 2,000 columns at degree 2 is the issue's 29.89 GiB term table.
+        assert_eq!(
+            PolynomialFeatures::term_count(2_000, 2, false),
+            Some(2_003_000)
+        );
+        // Every non-empty subset of `bits` columns: exactly usize::MAX.
+        assert_eq!(
+            PolynomialFeatures::term_count(bits, bits, true),
+            Some(usize::MAX)
+        );
+        assert_eq!(
+            PolynomialFeatures::term_count(bits + 1, bits + 1, true),
+            None
+        );
+        assert_eq!(PolynomialFeatures::term_count(usize::MAX, 2, false), None);
+        assert_eq!(PolynomialFeatures::term_count(2, usize::MAX, false), None);
+        assert_eq!(
+            PolynomialFeatures::term_count(usize::MAX, usize::MAX, true),
+            None
+        );
+    }
+
+    /// #391: `fit` rejects a configuration over `max_terms` before generating
+    /// any term, and one exactly at the budget is unchanged.
+    #[test]
+    fn test_fit_rejects_terms_over_max_terms() {
+        let df = make_test_df();
+        // a, b, a^, a_b_inter, b^: 5 terms (the bias does not count).
+        let mut over = PolynomialFeatures::new(2).unwrap().max_terms(4);
+        let err = over.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("PolynomialFeatures: "), "{msg}");
+        assert!(msg.contains("5 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 4"), "{msg}");
+        assert!(!over.fitted && over.input_columns.is_none());
+
+        let mut exact = PolynomialFeatures::new(2).unwrap().max_terms(5);
+        exact.fit(df.clone()).unwrap();
+        let mut default = PolynomialFeatures::new(2).unwrap();
+        default.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            default.transform(df).unwrap()
+        );
+
+        // a, b, c, a_b_inter, a_c_inter, b_c_inter: 6 terms.
+        let three = DataFrame::new(
+            1,
+            ["a", "b", "c"]
+                .map(|n| Column::from(Series::new(n.into(), &[1.0f64])))
+                .to_vec(),
+        )
+        .unwrap();
+        let mut pf = PolynomialFeatures::builder()
+            .degree(2)
+            .interaction_only(true)
+            .max_terms(5)
+            .build()
+            .unwrap();
+        let err = pf.fit(three.clone()).unwrap_err().to_string();
+        assert!(err.contains("6 terms"), "{err}");
+        let mut pf = PolynomialFeatures::builder()
+            .degree(2)
+            .interaction_only(true)
+            .max_terms(6)
+            .build()
+            .unwrap();
+        pf.fit(three.clone()).unwrap();
+        assert_eq!(pf.transform(three).unwrap().width(), 6);
+    }
+
+    /// #391: `interaction_only` can change after `fit`, so `transform` and
+    /// `feature_names_out` check the budget again instead of generating the
+    /// larger set.
+    #[test]
+    fn test_transform_rejects_terms_over_max_terms_after_fit() {
+        let df = make_test_df();
+        // Fits at a, b, a_b_inter: 3 terms.
+        let mut pf = PolynomialFeatures::new(2)
+            .unwrap()
+            .interaction_only(true)
+            .max_terms(3);
+        pf.fit(df.clone()).unwrap();
+        let pf = pf.interaction_only(false);
+        let err = pf.transform(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("5 terms"), "{err}");
+        let err = pf
+            .feature_names_out(&["a".to_string(), "b".to_string()])
+            .unwrap_err();
+        assert!(err.to_string().contains("5 terms"), "{err}");
+    }
+
+    /// #391: a wide one-row frame whose term count overflows `usize` is a
+    /// normal error at the default budget, not an enumeration of 2^70 terms.
+    #[test]
+    fn test_fit_rejects_an_overflowing_term_count() {
+        let columns = (0..70)
+            .map(|i| Column::from(Series::new(format!("c{i}").into(), &[1.0f64])))
+            .collect();
+        let df = DataFrame::new(1, columns).unwrap();
+        let mut pf = PolynomialFeatures::new(70).unwrap().interaction_only(true);
+        let err = pf.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("overflows usize"), "{err}");
+
+        let mut pf = PolynomialFeatures::new(usize::MAX).unwrap();
+        let err = pf.fit(df).unwrap_err();
+        assert!(err.to_string().contains("overflows usize"), "{err}");
+    }
+
+    /// #391: the issue's degree-2 shape on a single row is rejected at the
+    /// default budget before the term table is built. 1,414 columns make
+    /// C(1416, 2) - 1 = 1,001,819 terms, just over one million, which used to
+    /// need 1,001,819 vectors of 1,414 `usize` each (about 11 GiB).
+    #[test]
+    fn test_fit_rejects_wide_frame_at_default_budget() {
+        let columns = (0..1_414)
+            .map(|i| Column::from(Series::new(format!("c{i}").into(), &[1.0f64])))
+            .collect();
+        let df = DataFrame::new(1, columns).unwrap();
+        let mut pf = PolynomialFeatures::new(2).unwrap();
+        let err = pf.fit(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("1001819 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 1000000"), "{msg}");
     }
 }
