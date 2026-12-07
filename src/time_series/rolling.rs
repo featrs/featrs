@@ -115,6 +115,12 @@ impl Fit<DataFrame> for RollingAggregator {
     /// Validate the input and mark the aggregator fitted. A failed fit leaves it unfitted.
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.fitted = false;
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "RollingAggregator.fit received a DataFrame with 0 rows. Provide at least one row."
+                    .into(),
+            ));
+        }
         if self.columns.is_empty() {
             return Err(Error::InvalidInput(
                 "RollingAggregator: at least one column is required.".into(),

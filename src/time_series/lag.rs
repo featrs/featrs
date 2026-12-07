@@ -56,6 +56,11 @@ impl Fit<DataFrame> for Lagger {
     /// Validate the input and mark the transformer fitted. A failed fit leaves it unfitted.
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.fitted = false;
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "Lagger.fit received a DataFrame with 0 rows. Provide at least one row.".into(),
+            ));
+        }
         if self.columns.is_empty() {
             return Err(Error::InvalidInput(
                 "Lagger: at least one column name is required.".into(),
