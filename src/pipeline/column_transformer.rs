@@ -7,7 +7,7 @@
 use crate::pipeline::DataFrameTransformer;
 use crate::pipeline::ensure_non_empty_rows;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_unique_names};
+use crate::traits::output_names::ensure_unique_names;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 pub enum Remainder {
     /// Drop unspecified columns from the output.
     Drop,
-    /// Pass unspecified columns through unchanged.
+    /// Pass unspecified fit-time columns through unchanged, in fit-time order.
     Passthrough,
 }
 
@@ -32,6 +32,8 @@ pub enum Remainder {
 /// with 0 columns. A configuration that cannot produce any output (no
 /// transformers and `Remainder::Drop`) is rejected by `fit` rather than by
 /// `transform`. `fit` rejects a column claimed by more than one transformer.
+/// With `Remainder::Passthrough`, later inputs must include every fitted
+/// remainder column. Additional unspecified columns are ignored.
 ///
 /// # Output column names
 ///
@@ -59,7 +61,7 @@ pub enum Remainder {
 pub struct ColumnTransformer {
     transformers: Vec<(String, Box<dyn DataFrameTransformer>, Vec<String>)>,
     remainder: Remainder,
-    fitted: bool,
+    fitted_remainder: Option<Vec<String>>,
 }
 
 impl ColumnTransformer {
@@ -75,8 +77,8 @@ impl ColumnTransformer {
     /// Configuration is validated by [`Fit::fit`]: a transformer list that can
     /// never produce output (empty with [`Remainder::Drop`]) and a column
     /// claimed by more than one transformer are both rejected there. An empty
-    /// list with [`Remainder::Passthrough`] is valid — it passes the whole
-    /// frame through.
+    /// list with [`Remainder::Passthrough`] is valid and passes through every
+    /// column seen during fit.
     pub fn new(
         transformers: Vec<(String, Box<dyn DataFrameTransformer>, Vec<String>)>,
         remainder: Remainder,
@@ -84,18 +86,8 @@ impl ColumnTransformer {
         Self {
             transformers,
             remainder,
-            fitted: false,
+            fitted_remainder: None,
         }
-    }
-
-    fn all_specified_columns(&self) -> HashSet<&str> {
-        let mut cols = HashSet::new();
-        for (_, _, columns) in &self.transformers {
-            for c in columns {
-                cols.insert(c.as_str());
-            }
-        }
-        cols
     }
 }
 
@@ -115,7 +107,7 @@ impl Fit<DataFrame> for ColumnTransformer {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
-        self.fitted = false;
+        self.fitted_remainder = None;
         // Row count first: `DataFrame::empty()` is 0x0, and a 0-row frame built
         // with an empty column list is (0, 0) too, so the width check below
         // cannot distinguish them.
@@ -148,6 +140,16 @@ impl Fit<DataFrame> for ColumnTransformer {
             }
         }
 
+        let remainder = match self.remainder {
+            Remainder::Drop => Vec::new(),
+            Remainder::Passthrough => x
+                .get_column_names()
+                .into_iter()
+                .filter(|name| !seen.contains_key(name.as_str()))
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+        };
+
         for (t_name, transformer, columns) in &mut self.transformers {
             let col_names = columns.clone();
             let subset = x.select(&col_names).map_err(|e| {
@@ -170,7 +172,7 @@ impl Fit<DataFrame> for ColumnTransformer {
                 ))
             })?;
         }
-        self.fitted = true;
+        self.fitted_remainder = Some(remainder);
         Ok(())
     }
 }
@@ -179,13 +181,13 @@ impl Transform<DataFrame> for ColumnTransformer {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
+        let remainder = self.fitted_remainder.as_ref().ok_or_else(|| {
+            Error::NotFitted(
                 "ColumnTransformer has not been fitted. \
                  Call .fit(dataframe) before .transform()."
                     .into(),
-            ));
-        }
+            )
+        })?;
         ensure_non_empty_rows(&x, "ColumnTransformer.transform")?;
         // Each part carries the label used in collision errors.
         let mut parts: Vec<(String, DataFrame)> = Vec::new();
@@ -213,27 +215,13 @@ impl Transform<DataFrame> for ColumnTransformer {
             parts.push((format!("transformer '{}'", t_name), transformed));
         }
 
-        let specified = self.all_specified_columns();
-        match self.remainder {
-            Remainder::Passthrough => {
-                let remaining_cols: Vec<&str> = x
-                    .get_column_names()
-                    .iter()
-                    .filter(|name| !specified.contains(name.as_str()))
-                    .map(|s| s.as_str())
-                    .collect();
-                if !remaining_cols.is_empty() {
-                    let rem = remaining_cols.clone();
-                    let remaining = x.select(remaining_cols).map_err(|e| {
-                        Error::InvalidInput(format!(
-                            "ColumnTransformer: failed to select remainder columns {:?}: {}",
-                            rem, e
-                        ))
-                    })?;
-                    parts.push((format!("remainder passthrough {rem:?}"), remaining));
-                }
-            }
-            Remainder::Drop => {}
+        if !remainder.is_empty() {
+            let remaining = x.select(remainder).map_err(|e| {
+                Error::InvalidInput(format!(
+                    "ColumnTransformer: failed to select fitted remainder columns {remainder:?}: {e}"
+                ))
+            })?;
+            parts.push((format!("remainder passthrough {remainder:?}"), remaining));
         }
 
         if parts.is_empty() {
@@ -279,15 +267,21 @@ impl Transform<DataFrame> for ColumnTransformer {
 }
 
 impl FeatureNamesOut for ColumnTransformer {
-    /// Each child's plan for its configured columns, then the passthrough
-    /// remainder in input order (when the remainder is `Passthrough`).
+    /// Each child's plan for its configured columns, then any fitted remainder
+    /// columns in their fit-time order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "ColumnTransformer")?;
-        let specified = self.all_specified_columns();
+        let remainder = self.fitted_remainder.as_ref().ok_or_else(|| {
+            Error::NotFitted(
+                "ColumnTransformer has not been fitted. \
+                 Call .fit(dataframe) before .feature_names_out()."
+                    .into(),
+            )
+        })?;
+        let input_columns: HashSet<&str> = input_columns.iter().map(String::as_str).collect();
         let mut names = Vec::new();
         for (t_name, transformer, columns) in &self.transformers {
             for column in columns {
-                if !input_columns.contains(column) {
+                if !input_columns.contains(column.as_str()) {
                     return Err(Error::InvalidInput(format!(
                         "ColumnTransformer: transformer '{}' requests column '{}', which is \
                          not present in the input columns.",
@@ -301,12 +295,14 @@ impl FeatureNamesOut for ColumnTransformer {
                     .map_err(|e| wrap_child_error(e, t_name))?,
             );
         }
-        if matches!(self.remainder, Remainder::Passthrough) {
-            for name in input_columns {
-                if !specified.contains(name.as_str()) {
-                    names.push(name.clone());
-                }
+        for name in remainder {
+            if !input_columns.contains(name.as_str()) {
+                return Err(Error::InvalidInput(format!(
+                    "ColumnTransformer: fitted remainder column '{name}' is not present \
+                     in the input columns."
+                )));
             }
+            names.push(name.clone());
         }
         if names.is_empty() {
             return Err(Error::InvalidInput(
@@ -336,6 +332,13 @@ mod tests {
         DataFrame::new(3, vec![a, b, c]).unwrap()
     }
 
+    fn names(df: &DataFrame) -> Vec<String> {
+        df.get_column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
     #[test]
     fn test_column_transformer_selective() {
         let scaler = StandardScaler::new();
@@ -348,6 +351,75 @@ mod tests {
         ct.fit(df.clone()).unwrap();
         let result = ct.transform(df).unwrap();
         assert_eq!(result.width(), 3);
+    }
+
+    #[test]
+    fn test_column_transformer_remainder_keeps_fitted_names_and_order() {
+        let mut ct = ColumnTransformer::new(
+            vec![(
+                "scale_a".into(),
+                Box::new(StandardScaler::new()),
+                vec!["a".into()],
+            )],
+            Remainder::Passthrough,
+        );
+        let df = make_test_df();
+        ct.fit(df.clone()).unwrap();
+
+        let mut batch = df.select(["c", "a", "b"]).unwrap();
+        batch
+            .with_column(Column::from(Series::new("new".into(), [7, 8, 9])))
+            .unwrap();
+        let incoming_names = names(&batch);
+        let output = ct.transform(batch).unwrap();
+
+        assert_eq!(names(&output), ["a", "b", "c"]);
+        assert_eq!(output.column("b").unwrap(), df.column("b").unwrap());
+        assert_eq!(output.column("c").unwrap(), df.column("c").unwrap());
+        assert_eq!(
+            ct.feature_names_out(&incoming_names).unwrap(),
+            ["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn test_column_transformer_remainder_rejects_missing_fit_column() {
+        let mut ct = ColumnTransformer::new(
+            vec![(
+                "scale_a".into(),
+                Box::new(StandardScaler::new()),
+                vec!["a".into()],
+            )],
+            Remainder::Passthrough,
+        );
+        let df = make_test_df();
+        ct.fit(df.clone()).unwrap();
+
+        let batch = df.select(["a", "c"]).unwrap();
+        let err = ct.transform(batch).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(ref msg) if msg.contains("\"b\" not found")),
+            "{err}"
+        );
+
+        let err = ct.feature_names_out(&["a".into(), "c".into()]).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(ref msg) if msg.contains("'b'")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_column_transformer_remainder_updates_on_refit() {
+        let mut ct = ColumnTransformer::new(vec![], Remainder::Passthrough);
+        let df = make_test_df();
+        ct.fit(df.clone()).unwrap();
+
+        ct.fit(df.select(["c", "b"]).unwrap()).unwrap();
+
+        let input_names = ["a".into(), "b".into(), "c".into()];
+        assert_eq!(ct.feature_names_out(&input_names).unwrap(), ["c", "b"]);
+        assert_eq!(names(&ct.transform(df).unwrap()), ["c", "b"]);
     }
 
     #[test]

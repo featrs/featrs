@@ -37,6 +37,16 @@ impl Strategy {
     }
 }
 
+/// Compute the median of a nonempty, sorted slice.
+pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
+}
+
 /// Impute missing values using basic statistics.
 ///
 /// Only operates on [`Float64`](DataType::Float64) columns. A `NaN` cell
@@ -182,13 +192,7 @@ impl Fit<DataFrame> for SimpleImputer {
                             name
                         )));
                     }
-                    let mid = sorted.len() / 2;
-                    let median = if sorted.len().is_multiple_of(2) {
-                        (sorted[mid - 1] + sorted[mid]) / 2.0
-                    } else {
-                        sorted[mid]
-                    };
-                    self.finite_fill(&name, "median", median)?
+                    self.finite_fill(&name, "median", median_of_sorted(&sorted))?
                 }
                 Strategy::MostFrequent => {
                     if all_vals.is_empty() {

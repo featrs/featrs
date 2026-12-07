@@ -30,13 +30,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   argument after `who` and before the mapping closure, so their column errors
   can name the method that ran. **Migration:** pass `"transform"` from a forward
   path or `"inverse_transform"` from an inverse path (#383).
+- `OneHotEncoder`, `CountVectorizer`, `CharacterNGramVectorizer`, and
+  `TFIDFVectorizer` reject a dense output of more than `max_output_cells`
+  rows times output columns with `Error::InvalidInput` before allocating it,
+  instead of building an output of any size. The default budget is
+  `util::DEFAULT_MAX_OUTPUT_CELLS` (100 million cells, about 800 MB of
+  `Float64`), and the cell count uses checked arithmetic, so an overflowing
+  shape is rejected too. `TFIDFVectorizer` applies the check in `fit` as well,
+  since fitting counts the training documents. **Migration:** call
+  `.max_output_cells(n)` with a larger `n` when the memory is available.
+  `AutoTypeDetector` and `AutoPipeline` build their `OneHotEncoder` internally
+  with the default budget and expose no setting to raise it, so a one-hot
+  expansion over 100 million cells in either one now fails with no workaround
+  short of encoding those columns with your own `OneHotEncoder` (#392).
 
 ### Fixed
 
+- `ColumnTransformer` records its passthrough columns at fit time, so
+  `transform` and `feature_names_out` keep the fitted names and order instead of
+  deriving the remainder from each batch. A fitted passthrough column missing
+  from a later input now returns `Error::InvalidInput` instead of silently
+  narrowing the output, and an unclaimed column that was absent at fit is
+  ignored instead of silently widening it. `AutoImputer` excludes the columns it
+  dropped from that remainder, so later inputs can omit them (#319).
+- `KBinsDiscretizer.fit` with `BinStrategy::Uniform` or `BinStrategy::Quantile`
+  returns `Error::InvalidInput` when `n_bins` exceeds the new
+  `KBinsDiscretizer::MAX_N_BINS` (65,536), before building any bin edges. A
+  `usize::MAX` value no longer panics with a capacity overflow, and a large one
+  no longer allocates memory in proportion to `n_bins`. A column that is
+  constant collapses to a single bin without building edges, so such a fit used
+  to succeed at any `n_bins` and is now rejected too. **Migration:** keep
+  `n_bins` at or below `MAX_N_BINS`. `BinStrategy::KMeans` is unchanged (#393).
+- `DataQualityReport` recommends imputation for `Float64` columns whose only
+  missing values are `NaN`, when the suggested fill value is finite (#343).
 - `FeatureUnion::transform` and `feature_names_out` reject an input whose
   column set differs from the one fitted, returning `Error::InvalidInput` that
   names the first unexpected or missing column instead of silently widening the
   output (#340).
+- `BinaryEncoder.fit` now rejects generated `{column}_bit_{j}` names that
+  collide with another output column, returning `Error::InvalidInput` instead
+  of fitting and then failing `transform` on the same frame (#307).
 - `AutoPipeline::from_inferred_schema` enables automatic imputation for a
   `Float64` column whose only missing values are `NaN`, matching what
   `AutoImputer` treats as missing (#388).

@@ -14,6 +14,7 @@ use crate::traits::output_names::{
 };
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -88,6 +89,11 @@ pub enum HandleUnknown {
 /// category is *also* all zeros, so an unseen category becomes
 /// indistinguishable from it.
 ///
+/// The output is a dense `Float64` frame with one column per category, so it
+/// grows as rows times categories. `transform` rejects an output larger than
+/// [`max_output_cells`](Self::max_output_cells) with [`Error::InvalidInput`]
+/// before allocating it.
+///
 /// # Example
 ///
 /// ```rust
@@ -125,6 +131,7 @@ pub struct OneHotEncoder {
     categories: Option<Vec<OneHotCategory>>,
     drop_first: bool,
     handle_unknown: HandleUnknown,
+    max_output_cells: usize,
 }
 
 struct OneHotCategory {
@@ -183,6 +190,7 @@ impl OneHotEncoder {
             categories: None,
             drop_first: false,
             handle_unknown: HandleUnknown::default(),
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
         }
     }
 
@@ -202,6 +210,16 @@ impl OneHotEncoder {
     /// (default: [`HandleUnknown::Error`]).
     pub fn handle_unknown(mut self, value: HandleUnknown) -> Self {
         self.handle_unknown = value;
+        self
+    }
+
+    /// The largest output, in rows times one-hot columns, that `transform`
+    /// will build (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// A larger output is rejected with [`Error::InvalidInput`] before any
+    /// column is allocated. Raise the budget when the memory is available.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        self.max_output_cells = n;
         self
     }
 }
@@ -338,10 +356,17 @@ impl Transform<DataFrame> for OneHotEncoder {
             }
         }
 
-        let mut new_cols: Vec<Column> = Vec::new();
         let n_rows = x.height();
+        let planned = planned_pairs(cats, self.drop_first);
+        check_output_cells(
+            "OneHotEncoder",
+            n_rows,
+            planned.len(),
+            self.max_output_cells,
+        )?;
 
-        for (col, category) in &planned_pairs(cats, self.drop_first) {
+        let mut new_cols: Vec<Column> = Vec::new();
+        for (col, category) in &planned {
             let ca = fitted_series(&x, col, &fitted_columns)?;
 
             let mut vals = vec![0.0f64; n_rows];
@@ -990,9 +1015,10 @@ impl Transform<DataFrame> for FrequencyEncoder {
 ///   `with_column(col("*").cast(Float64))`) before feeding it to a scaler or
 ///   normalizer.
 /// - If a generated name (e.g. `color_bit_0`) would collide with another
-///   output column, [`transform`](Transform::transform) returns
-///   [`Error::InvalidInput`] instead of silently overwriting data. Rename
-///   the conflicting input column before encoding.
+///   output column, [`fit`](Fit::fit) returns [`Error::InvalidInput`]
+///   instead of silently overwriting data, and
+///   [`transform`](Transform::transform) does the same for a collision that
+///   only appears then. Rename the conflicting input column before encoding.
 ///
 /// # Example
 ///
@@ -1034,6 +1060,51 @@ impl Default for BinaryEncoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Reject a frame whose binary-encoded output would repeat a column name.
+///
+/// Walks the columns in the order `transform` emits them, so `fit` and
+/// `transform` report the same collision. `names` and `bits` are the fitted
+/// columns and their bit widths; `op` names the calling method.
+fn ensure_binary_output_unique(
+    x: &DataFrame,
+    names: &[String],
+    bits: &[usize],
+    op: &str,
+) -> Result<()> {
+    let fitted_bits: HashMap<&str, usize> = names
+        .iter()
+        .map(String::as_str)
+        .zip(bits.iter().copied())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    for col in x.columns() {
+        let name = col.name().as_str();
+        match fitted_bits.get(name) {
+            Some(&n_bits) => {
+                for j in 0..n_bits {
+                    let bit_name = format!("{name}_bit_{j}");
+                    if !seen.insert(bit_name.clone()) {
+                        return Err(Error::InvalidInput(format!(
+                            "BinaryEncoder.{op}: generated column '{bit_name}' \
+                             collides with another output column. Rename the \
+                             conflicting input column before encoding."
+                        )));
+                    }
+                }
+            }
+            None => {
+                if !seen.insert(name.to_string()) {
+                    return Err(Error::InvalidInput(format!(
+                        "BinaryEncoder.{op}: column '{name}' collides with another \
+                         output column. Rename the conflicting input column before encoding."
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Fit<DataFrame> for BinaryEncoder {
@@ -1106,6 +1177,10 @@ impl Fit<DataFrame> for BinaryEncoder {
             ));
         }
 
+        // Reject name collisions up front so a successful fit can always
+        // transform the frame it was fitted on.
+        ensure_binary_output_unique(&x, &names, &bits, "fit")?;
+
         self.column_names = Some(names);
         self.category_ids = Some(ids);
         self.n_bits = Some(bits);
@@ -1168,13 +1243,14 @@ impl Transform<DataFrame> for BinaryEncoder {
             }
         }
 
+        ensure_binary_output_unique(&x, names, bits, "transform")?;
+
         let fitted_idx: std::collections::HashMap<&str, usize> = names
             .iter()
             .enumerate()
             .map(|(i, n)| (n.as_str(), i))
             .collect();
         let mut out_cols: Vec<Column> = Vec::new();
-        let mut output_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for col in x.columns() {
             let name = col.name();
@@ -1193,13 +1269,6 @@ impl Transform<DataFrame> for BinaryEncoder {
 
                     for j in 0..n_bits {
                         let bit_name = format!("{name}_bit_{j}");
-                        if !output_names.insert(bit_name.clone()) {
-                            return Err(Error::InvalidInput(format!(
-                                "BinaryEncoder.transform: generated column '{bit_name}' \
-                                 collides with another output column. Rename the \
-                                 conflicting input column before encoding."
-                            )));
-                        }
                         // Bit `j` is the `2^j`-place (least-significant) bit of
                         // the category ID. Unseen categories (no mapping entry)
                         // encode as ID 0, i.e. an all-zeros vector.
@@ -1214,15 +1283,7 @@ impl Transform<DataFrame> for BinaryEncoder {
                         out_cols.push(Column::from(series));
                     }
                 }
-                None => {
-                    if !output_names.insert(name.to_string()) {
-                        return Err(Error::InvalidInput(format!(
-                            "BinaryEncoder.transform: column '{name}' collides with another \
-                             output column. Rename the conflicting input column before encoding."
-                        )));
-                    }
-                    out_cols.push(col.clone());
-                }
+                None => out_cols.push(col.clone()),
             }
         }
 
@@ -2710,6 +2771,23 @@ mod tests {
     }
 
     #[test]
+    fn test_binary_encoder_fit_rejects_generated_name_collision() {
+        let a = Column::from(Series::new("a".into(), &["x", "y"]));
+        let clash = Column::from(Series::new("a_bit_0".into(), &[1.0f64, 2.0]));
+
+        // Both orderings: the colliding column after and before the fitted one.
+        for columns in [vec![a.clone(), clash.clone()], vec![clash, a]] {
+            let df = DataFrame::new(2, columns).unwrap();
+            let mut enc = BinaryEncoder::new();
+            let err = enc.fit(df.clone()).unwrap_err();
+            assert!(matches!(&err, Error::InvalidInput(m) if m.contains("a_bit_0")));
+
+            let err = enc.transform(df).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)));
+        }
+    }
+
+    #[test]
     fn test_binary_encoder_multiple_fitted_columns() {
         // Two fitted String columns are each replaced in place by their bit
         // columns, interleaved with a pass-through column in input order.
@@ -2850,5 +2928,41 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("Missing column 'size'"), "message: {msg}");
+    }
+
+    /// #392: the dense output is rows times one-hot columns, so `transform`
+    /// rejects one over `max_output_cells` before allocating it, and an
+    /// output exactly at the budget is unchanged.
+    #[test]
+    fn test_one_hot_rejects_output_over_max_output_cells() {
+        let df = make_categorical_df();
+        // 4 rows x (3 colors + 3 sizes) = 24 cells.
+        let mut over = OneHotEncoder::new().max_output_cells(23);
+        over.fit(df.clone()).unwrap();
+        let err = over.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("OneHotEncoder: the dense output"), "{msg}");
+        assert!(msg.contains("24 cells"), "{msg}");
+
+        let mut exact = OneHotEncoder::new().max_output_cells(24);
+        exact.fit(df.clone()).unwrap();
+        let mut default = OneHotEncoder::new();
+        default.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            default.transform(df).unwrap()
+        );
+    }
+
+    /// #392: the budget counts the columns `transform` emits, so categories
+    /// removed by `drop_first` do not count against it.
+    #[test]
+    fn test_one_hot_budget_counts_dropped_categories_out() {
+        let df = make_categorical_df();
+        // drop_first leaves 2 colors + 2 sizes: 4 rows x 4 columns = 16 cells.
+        let mut enc = OneHotEncoder::new().drop_first(true).max_output_cells(16);
+        enc.fit(df.clone()).unwrap();
+        assert_eq!(enc.transform(df).unwrap().width(), 4);
     }
 }

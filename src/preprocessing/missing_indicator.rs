@@ -25,7 +25,8 @@ use polars::prelude::*;
 ///
 /// If a generated column name collides with an existing column in the input
 /// DataFrame or another planned indicator column, `fit` and `transform`
-/// return [`Error::InvalidInput`].
+/// return [`Error::InvalidInput`]. Fitting a frame with zero rows also returns
+/// [`Error::InvalidInput`].
 ///
 /// # Example
 ///
@@ -75,6 +76,11 @@ impl Fit<DataFrame> for MissingIndicator {
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.fitted = false;
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "MissingIndicator.fit: input must contain at least one row.".into(),
+            ));
+        }
         if self.all_columns {
             self.columns = x.get_column_names().iter().map(|s| s.to_string()).collect();
         }
@@ -314,6 +320,25 @@ mod tests {
         let ind = MissingIndicator::new(&["x"]);
         let err = ind.transform(df).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)));
+    }
+
+    #[test]
+    fn test_missing_indicator_rejects_zero_row_fit() {
+        let x = Column::from(Series::new("x".into(), &[Some(1.0_f64), None]));
+        let df = DataFrame::new(2, vec![x]).unwrap();
+
+        for mut indicator in [MissingIndicator::new(&["x"]), MissingIndicator::all()] {
+            assert!(matches!(
+                indicator.fit(df.head(Some(0))),
+                Err(Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                indicator.transform(df.clone()),
+                Err(Error::NotFitted(_))
+            ));
+            indicator.fit(df.clone()).unwrap();
+            assert_eq!(indicator.transform(df.clone()).unwrap().width(), 2);
+        }
     }
 
     #[test]

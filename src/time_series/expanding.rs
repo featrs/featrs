@@ -4,6 +4,7 @@
 //! deviation over a growing window: at each row `i` the statistic is
 //! computed over all rows `0..=i`. Analogous to `df.expanding()` in pandas.
 
+use super::statistics::RunningStdDev;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present, with_generated_names};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -86,8 +87,10 @@ impl ExpandingAggregator {
 
     /// Set the minimum number of non-null observations required before a
     /// non-null value is produced (default: `1`).
+    /// Call `fit` again after changing this option on a fitted aggregator.
     pub fn min_periods(mut self, p: usize) -> Self {
         self.min_periods = p;
+        self.fitted = false;
         self
     }
 
@@ -100,7 +103,7 @@ impl ExpandingAggregator {
         let mut min: Option<f64> = None;
         let mut max: Option<f64> = None;
         let mut mean = 0.0_f64;
-        let mut m2 = 0.0_f64;
+        let mut std_dev = RunningStdDev::new();
 
         let mut out: Vec<Option<f64>> = Vec::with_capacity(ca.len());
         for v in ca.iter() {
@@ -113,13 +116,18 @@ impl ExpandingAggregator {
                     ExpandingFn::Max => {
                         max = Some(max.map_or(x, |cur| cur.max(x)));
                     }
-                    ExpandingFn::Mean | ExpandingFn::Sum | ExpandingFn::Std => {
-                        sum += x;
-                        // Welford's online algorithm: stable running mean and M2.
+                    ExpandingFn::Mean => {
                         let delta = x - mean;
-                        mean += delta / seen as f64;
-                        m2 += delta * (x - mean);
+                        let count = seen as f64;
+                        mean = if delta.is_infinite() && x.is_finite() && mean.is_finite() {
+                            // The weighted terms fit even when the difference overflows.
+                            mean / (count / (count - 1.0)) + x / count
+                        } else {
+                            mean + delta / count
+                        };
                     }
+                    ExpandingFn::Sum => sum += x,
+                    ExpandingFn::Std => std_dev.push(x, seen),
                 }
             }
 
@@ -131,7 +139,7 @@ impl ExpandingAggregator {
                     ExpandingFn::Sum => Some(sum),
                     ExpandingFn::Min => min,
                     ExpandingFn::Max => max,
-                    ExpandingFn::Std => Some((m2 / seen as f64).sqrt()),
+                    ExpandingFn::Std => Some(std_dev.population_std_dev(seen)),
                 },
             });
         }
@@ -261,6 +269,57 @@ mod tests {
     }
 
     #[test]
+    fn test_finite_expanding_mean_with_overflowing_delta() {
+        let frame = make_df(&[f64::MAX, -f64::MAX, f64::MAX]);
+        let mut aggregator = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
+        aggregator.fit(frame.clone()).unwrap();
+        let output = aggregator.transform(frame).unwrap();
+        let mean = output.column("x_expanding_mean").unwrap().f64().unwrap();
+        assert_eq!(mean.get(1), Some(0.0));
+        assert_eq!(mean.get(2), Some(f64::MAX / 3.0));
+    }
+
+    #[test]
+    fn test_finite_expanding_std_at_extreme_scales() {
+        let subnormal = f64::from_bits(1);
+        let two_thirds = (2.0_f64 / 3.0).sqrt();
+        for (input, second, third) in [
+            ([1e160, -1e160, 0.0], 1e160, 1e160 * two_thirds),
+            ([f64::MAX, -f64::MAX, 0.0], f64::MAX, f64::MAX * two_thirds),
+            (
+                [subnormal, 3.0 * subnormal, f64::MAX],
+                subnormal,
+                f64::MAX * (2.0_f64.sqrt() / 3.0),
+            ),
+        ] {
+            let frame = make_df(&input);
+            let mut aggregator = ExpandingAggregator::new(&["x"], ExpandingFn::Std);
+            aggregator.fit(frame.clone()).unwrap();
+            let output = aggregator.transform(frame).unwrap();
+            let std = output.column("x_expanding_std").unwrap().f64().unwrap();
+            assert_eq!(std.get(0), Some(0.0));
+            assert_eq!(std.get(1), Some(second), "input: {input:?}");
+            assert_relative_eq!(std.get(2).unwrap() / third, 1.0, epsilon = 1e-15);
+        }
+    }
+
+    #[test]
+    fn test_expanding_std_keeps_nulls_and_propagates_infinity() {
+        let frame =
+            df!("x" => [Some(f64::MAX), None, Some(-f64::MAX), Some(f64::INFINITY), Some(1.0)])
+                .unwrap();
+        let mut aggregator = ExpandingAggregator::new(&["x"], ExpandingFn::Std).min_periods(2);
+        aggregator.fit(frame.clone()).unwrap();
+        let output = aggregator.transform(frame).unwrap();
+        let std = output.column("x_expanding_std").unwrap().f64().unwrap();
+        assert_eq!(std.get(0), None);
+        assert_eq!(std.get(1), None);
+        assert_eq!(std.get(2), Some(f64::MAX));
+        assert!(std.get(3).unwrap().is_nan());
+        assert!(std.get(4).unwrap().is_nan());
+    }
+
+    #[test]
     fn test_expanding_mean() {
         let df = make_df(&[1.0, 2.0, 3.0, 4.0, 5.0]);
         let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
@@ -343,6 +402,24 @@ mod tests {
         assert!(expanded.get(0).is_none());
         assert_relative_eq!(expanded.get(1).unwrap(), 1.5, epsilon = 1e-9);
         assert_relative_eq!(expanded.get(2).unwrap(), 2.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_builder_changes_require_refit() {
+        let df = make_df(&[1.0, 2.0]);
+        let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
+        e.fit(df.clone()).unwrap();
+
+        let mut e = e.min_periods(0);
+        assert!(matches!(e.transform(df.clone()), Err(Error::NotFitted(_))));
+        assert!(matches!(e.fit(df.clone()), Err(Error::InvalidInput(_))));
+
+        let mut e = e.min_periods(2);
+        e.fit(df.clone()).unwrap();
+        let result = e.transform(df).unwrap();
+        let values = result.column("x_expanding_mean").unwrap().f64().unwrap();
+        assert_eq!(values.get(0), None);
+        assert_eq!(values.get(1), Some(1.5));
     }
 
     #[test]
