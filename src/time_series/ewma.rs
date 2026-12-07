@@ -235,8 +235,8 @@ impl ExponentiallyWeightedMovingAverage {
 
         // Unadjusted mean state.
         let mut prev: Option<f64> = None;
-        // Adjusted mean state (running weighted sum and normalizer).
-        let mut wsum = 0.0_f64;
+        // Adjusted mean state (running weighted mean and normalizer).
+        let mut wmean = 0.0_f64;
         let mut wnorm = 0.0_f64;
         // Variance state (running EWMA mean and second moment).
         let mut emean = 0.0_f64;
@@ -261,9 +261,13 @@ impl ExponentiallyWeightedMovingAverage {
                     let value = match self.statistic {
                         EWMAStatistic::Mean => {
                             if self.adjust {
-                                wsum = x + (1.0 - alpha) * wsum;
+                                // Update the normalized mean itself: the new row's share
+                                // of the weight is 1 / wnorm, and a convex combination
+                                // of finite values cannot overflow as the raw sum can.
                                 wnorm = 1.0 + (1.0 - alpha) * wnorm;
-                                wsum / wnorm
+                                let share = 1.0 / wnorm;
+                                wmean = (1.0 - share) * wmean + share * x;
+                                wmean
                             } else {
                                 let y = match prev {
                                     Some(p) => alpha * x + (1.0 - alpha) * p,
@@ -480,6 +484,42 @@ mod tests {
         assert_relative_eq!(got[0].unwrap(), 1.0, epsilon = 1e-9);
         assert_relative_eq!(got[1].unwrap(), 1.5, epsilon = 1e-9);
         assert_relative_eq!(got[2].unwrap(), 2.25, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_adjusted_mean_of_large_finite_values_does_not_overflow() {
+        let adjusted = |vals: &[f64]| {
+            let df = make_df(vals);
+            let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(0.5));
+            e.fit(df.clone()).unwrap();
+            output(&e.transform(df).unwrap(), "x_ewm_mean_0.5")
+        };
+        // Issue #421: a constant series keeps its value.
+        let constant = adjusted(&[1.3e308, 1.3e308, 1.3e308]);
+        for v in constant {
+            assert_relative_eq!(
+                v.unwrap(),
+                1.3e308,
+                epsilon = 0.0,
+                max_relative = 2.0 * f64::EPSILON
+            );
+        }
+        // Weights 0.5 and 1: (0.5 * 1.3e308 - 1.3e308) / 1.5.
+        let mixed = adjusted(&[1.3e308, -1.3e308]);
+        assert_relative_eq!(
+            mixed[1].unwrap(),
+            -1.3e308 / 3.0,
+            epsilon = 0.0,
+            max_relative = 2.0 * f64::EPSILON
+        );
+        // Ordinary input: weights 0.25, 0.5, 1.
+        let ordinary = adjusted(&[1.0, 2.0, 3.0]);
+        assert_relative_eq!(
+            ordinary[2].unwrap(),
+            4.25 / 1.75,
+            epsilon = 0.0,
+            max_relative = 2.0 * f64::EPSILON
+        );
     }
 
     #[test]
