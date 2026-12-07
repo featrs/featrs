@@ -104,6 +104,8 @@ pub enum MITask {
 /// The estimator is brute force with no spatial index: each feature costs
 /// `O(rows²)` time, so fitting is roughly `O(rows² × columns)`.
 ///
+/// Changing a setting after fitting requires a new fit.
+///
 /// # Example
 ///
 /// ```rust
@@ -140,6 +142,12 @@ pub struct MutualInformationSelector {
 }
 
 impl MutualInformationSelector {
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.selected_columns = None;
+        self.scores = None;
+    }
+
     /// Create a new `MutualInformationSelector`.
     ///
     /// Defaults to `k = 10`, [`MITask::Classification`] and
@@ -161,6 +169,7 @@ impl MutualInformationSelector {
     /// scored columns keeps every scored column.
     pub fn k(mut self, k: usize) -> Self {
         self.k = k;
+        self.reset_fit();
         self
     }
 
@@ -168,12 +177,14 @@ impl MutualInformationSelector {
     /// or a continuous value ([`MITask::Regression`]).
     pub fn task(mut self, t: MITask) -> Self {
         self.task = t;
+        self.reset_fit();
         self
     }
 
     /// Set the number of neighbors `k` used by the Kraskov estimator.
     pub fn n_neighbors(mut self, n: usize) -> Self {
         self.n_neighbors = n;
+        self.reset_fit();
         self
     }
 
@@ -196,10 +207,7 @@ impl FitSupervised<DataFrame, DataFrame> for MutualInformationSelector {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
-        // A failed fit must not leave a stale selection behind.
-        self.fitted = false;
-        self.selected_columns = None;
-        self.scores = None;
+        self.reset_fit();
 
         if x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -642,6 +650,42 @@ mod tests {
             .iter()
             .map(|n| n.to_string())
             .collect()
+    }
+
+    #[test]
+    fn test_reconfiguration_requires_refit() {
+        let (features, target) = classification_features(32);
+        let names = features
+            .get_column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        let assert_refit =
+            |reconfigure: fn(MutualInformationSelector) -> MutualInformationSelector, width| {
+                let mut selector = MutualInformationSelector::new().k(1);
+                selector.fit(features.clone(), target.clone()).unwrap();
+                assert_eq!(selector.transform(features.clone()).unwrap().width(), 1);
+                assert!(selector.scores().is_some());
+
+                let mut selector = reconfigure(selector);
+                assert!(matches!(
+                    selector.transform(features.clone()),
+                    Err(Error::NotFitted(_))
+                ));
+                assert!(matches!(
+                    selector.feature_names_out(&names),
+                    Err(Error::NotFitted(_))
+                ));
+                assert!(selector.scores().is_none());
+
+                selector.fit(features.clone(), target.clone()).unwrap();
+                assert_eq!(selector.transform(features.clone()).unwrap().width(), width);
+                assert_eq!(selector.feature_names_out(&names).unwrap().len(), width);
+                assert!(selector.scores().is_some());
+            };
+        assert_refit(|selector| selector.k(2), 2);
+        assert_refit(|selector| selector.task(MITask::Regression), 1);
+        assert_refit(|selector| selector.n_neighbors(2), 1);
     }
 
     #[test]
