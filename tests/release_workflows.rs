@@ -114,7 +114,7 @@ mod shell {
         let dir = std::env::temp_dir().join(format!("featrs-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let setup = "g() { git -c commit.gpgsign=false -c tag.gpgsign=false \"$@\"; } \
+        let setup = "g() { git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false \"$@\"; } \
             && g init -q \
             && g -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init \
             && g tag v0.6.0 && g tag v0.5.9 && g tag 'v0.6.1#\";id;\"' \
