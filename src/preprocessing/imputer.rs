@@ -206,9 +206,13 @@ impl Fit<DataFrame> for SimpleImputer {
                         )));
                     }
                     let mut freq: HashMap<u64, usize> = HashMap::new();
+                    let mut has_pos_zero = false;
                     for &v in &all_vals {
                         // -0.0 and +0.0 are numerically equal, so they share
                         // one frequency count (issue #438).
+                        if v == 0.0 && v.is_sign_positive() {
+                            has_pos_zero = true;
+                        }
                         let key = if v == 0.0 { 0.0f64 } else { v };
                         *freq.entry(key.to_bits()).or_default() += 1;
                     }
@@ -226,7 +230,15 @@ impl Fit<DataFrame> for SimpleImputer {
                                 name
                             ))
                         })?;
-                    f64::from_bits(max_key)
+                    // The count merges both signs, but the fill keeps the
+                    // observed sign: when every observed zero is -0.0, the
+                    // fill stays -0.0 so sign-sensitive consumers see the
+                    // same result as before the merge.
+                    if max_key == 0.0f64.to_bits() && !has_pos_zero {
+                        -0.0f64
+                    } else {
+                        f64::from_bits(max_key)
+                    }
                 }
                 Strategy::Constant(v) => v,
             };
@@ -539,6 +551,31 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(vals[4], 0.0);
+    }
+
+    #[test]
+    fn test_imputer_most_frequent_all_negative_zero() {
+        // When every observed zero is -0.0, the fill must stay -0.0:
+        // the count merges the signs, but the fill keeps the observed
+        // sign so sign-sensitive consumers see the same result as before.
+        let x = Column::from(Series::new(
+            "x".into(),
+            &[Some(-0.0f64), Some(-0.0), Some(-0.0), None],
+        ));
+        let df = DataFrame::new(4, vec![x]).unwrap();
+        let mut imp = SimpleImputer::most_frequent();
+        imp.fit(df.clone()).unwrap();
+        let result = imp.transform(df).unwrap();
+        let vals: Vec<f64> = result
+            .column("x")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(vals[3], 0.0);
+        assert!(vals[3].is_sign_negative(), "got {:e}", vals[3]);
     }
 
     #[test]
