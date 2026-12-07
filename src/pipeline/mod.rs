@@ -304,9 +304,10 @@ mod tests {
 
     #[test]
     fn test_pipeline_rejects_step_that_drops_rows() {
+        // Single step: the last step is not transformed during fit, so fit
+        // succeeds and the row-count check is exercised by transform.
         let mut pipeline = Pipeline::new(vec![
             ("first".into(), Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>),
-            ("binarizer".into(), Box::new(Binarizer::new(2.0))),
         ])
         .unwrap();
         let df = make_test_df();
@@ -317,6 +318,24 @@ mod tests {
             matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("step 0")),
             "expected InvalidInput naming step 0, got {:?}",
             result.as_ref().map(|out| out.shape()),
+        );
+    }
+
+    #[test]
+    fn test_pipeline_fit_rejects_intermediate_step_that_drops_rows() {
+        // An intermediate step is transformed during fit, so fit must reject it.
+        let mut pipeline = Pipeline::new(vec![
+            ("first".into(), Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>),
+            ("binarizer".into(), Box::new(Binarizer::new(2.0))),
+        ])
+        .unwrap();
+        let df = make_test_df();
+
+        let result = pipeline.fit(df);
+        assert!(
+            matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("step 0")),
+            "expected InvalidInput naming step 0, got {:?}",
+            result.as_ref().map(|_| ()),
         );
     }
 
