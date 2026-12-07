@@ -79,17 +79,17 @@ pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
         return sum / count;
     }
 
-    let magnitude = window.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
-    if !magnitude.is_finite() {
-        // NaN and infinities propagate exactly as a plain sum would.
-        return sum / count;
-    }
-
-    // Zero and subnormal windows need no rescaling.
-    let scale = if magnitude.is_normal() {
-        power_of_two_scale(magnitude)
-    } else {
+    // A finite plain sum has finite partial sums, so compensation needs no rescaling, and
+    // rescaling would flush tiny terms next to huge ones to zero.
+    let scale = if sum.is_finite() {
         1.0
+    } else {
+        let magnitude = window.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
+        if !magnitude.is_finite() {
+            // NaN and infinities propagate exactly as a plain sum would.
+            return sum / count;
+        }
+        power_of_two_scale(magnitude)
     };
     let mut sum = 0.0_f64;
     let mut correction = 0.0_f64;

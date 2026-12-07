@@ -273,7 +273,7 @@ mod tests {
         ] {
             let vals: Vec<Option<f64>> = order.iter().copied().map(Some).collect();
             let mean = rolling_mean(&vals, 3)[2].unwrap();
-            assert_relative_eq!(mean, 1.0 / 3.0, max_relative = f64::EPSILON);
+            assert_relative_eq!(mean, 1.0 / 3.0, epsilon = 0.0, max_relative = f64::EPSILON);
         }
     }
 
@@ -283,6 +283,19 @@ mod tests {
         let tiny = f64::from_bits(1); // smallest subnormal
         assert_eq!(rolling_mean(&[Some(tiny), Some(tiny)], 2)[1], Some(tiny));
         assert_eq!(rolling_mean(&[Some(tiny), Some(-tiny)], 2)[1], Some(0.0));
+    }
+
+    #[test]
+    fn test_rolling_mean_keeps_a_tiny_residual_next_to_extreme_values() {
+        // The plain sum is exact here; the window's large magnitude must not scale it away.
+        let vals = vec![Some(1e308), Some(-1e308), Some(1e-16)];
+        let mean = rolling_mean(&vals, 3)[2].unwrap();
+        assert_relative_eq!(
+            mean,
+            1e-16 / 3.0,
+            epsilon = 0.0,
+            max_relative = f64::EPSILON
+        );
     }
 
     #[test]
