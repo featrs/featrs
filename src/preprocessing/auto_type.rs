@@ -276,6 +276,13 @@ impl Fit<DataFrame> for AutoTypeDetector {
                     .into(),
             ));
         }
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "AutoTypeDetector.fit received a DataFrame with 0 rows. \
+                 Provide at least one row to detect."
+                    .into(),
+            ));
+        }
 
         let mut types = Vec::new();
         let mut encoders: Vec<(String, Box<dyn DataFrameTransformer>)> = Vec::new();
@@ -726,6 +733,21 @@ mod tests {
         let err = atd.fit(DataFrame::empty()).unwrap_err();
         assert!(
             matches!(err, Error::InvalidInput(ref msg) if msg.contains("0 columns")),
+            "got {err:?}"
+        );
+        assert!(atd.column_types().is_none());
+    }
+
+    #[test]
+    fn test_zero_row_frame_is_rejected_at_fit() {
+        // Passthrough (numeric) columns need no sub-encoder, so without an
+        // explicit row check a zero-row frame would be accepted.
+        let x = Column::from(Series::new("x".into(), Vec::<f64>::new()));
+        let df = DataFrame::new(0, vec![x]).unwrap();
+        let mut atd = AutoTypeDetector::new();
+        let err = atd.fit(df).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(ref msg) if msg.contains("0 rows")),
             "got {err:?}"
         );
         assert!(atd.column_types().is_none());
