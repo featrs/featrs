@@ -1,3 +1,4 @@
+use featrs::pipeline::DataFrameTransformer;
 use featrs::time_series::cyclical::CyclicalEncoder;
 use featrs::time_series::diff::Difference;
 use featrs::time_series::expanding::{ExpandingAggregator, ExpandingFn};
@@ -59,6 +60,47 @@ fn test_difference_integration() {
     assert!(
         names.iter().any(|n| n.contains("diff")),
         "expected a diff column, got {names:?}"
+    );
+}
+
+fn assert_empty_fit_rejected(transformer: &mut dyn DataFrameTransformer, name: &str) {
+    let data = sales_df();
+    let empty = data.head(Some(0));
+
+    let error = transformer.fit(empty.clone()).unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidInput(ref message)
+            if message.contains(name) && message.contains("0 rows")),
+        "{error}"
+    );
+    transformer.fit(data.clone()).unwrap();
+    assert!(transformer.transform(data.clone()).is_ok());
+
+    assert!(matches!(
+        transformer.fit(empty),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        transformer.transform(data),
+        Err(Error::NotFitted(_))
+    ));
+}
+
+#[test]
+fn lagger_rejects_zero_row_fit() {
+    assert_empty_fit_rejected(&mut Lagger::new(&["sales"], &[1]), "Lagger.fit");
+}
+
+#[test]
+fn difference_rejects_zero_row_fit() {
+    assert_empty_fit_rejected(&mut Difference::diff(&["sales"], 1), "Difference.fit");
+}
+
+#[test]
+fn rolling_rejects_zero_row_fit() {
+    assert_empty_fit_rejected(
+        &mut RollingAggregator::new(&["sales"], 2, RollingFn::Mean),
+        "RollingAggregator.fit",
     );
 }
 
