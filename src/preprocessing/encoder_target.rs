@@ -112,6 +112,97 @@ impl Default for TargetEncoder {
     }
 }
 
+#[derive(Default)]
+struct TargetStats {
+    count: usize,
+    sum: f64,
+    correction: f64,
+    tiny_sum: f64,
+    scaled: bool,
+}
+
+impl TargetStats {
+    fn push(&mut self, value: f64, scale: f64) {
+        self.count += 1;
+        if scale == 1.0 {
+            self.sum += value;
+            return;
+        }
+        if !self.scaled && value.abs() >= f64::MAX / scale {
+            self.sum = scale_target(self.sum, scale, &mut self.tiny_sum);
+            self.correction = scale_target(self.correction, scale, &mut self.tiny_sum);
+            self.scaled = true;
+        }
+        let value = if self.scaled {
+            scale_target(value, scale, &mut self.tiny_sum)
+        } else {
+            value
+        };
+        let next = self.sum + value;
+        // Retain small terms from before and after the switch to scaled units.
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    fn total(&self, scale: f64) -> f64 {
+        if self.scaled {
+            (self.sum + self.correction) * scale + self.tiny_sum
+        } else {
+            self.sum
+        }
+    }
+
+    fn mean(&self, scale: f64) -> f64 {
+        let count = self.count as f64;
+        let total = self.total(scale);
+        if total.is_finite() {
+            return total / count;
+        }
+        let mean = ((self.sum + self.correction) / count) * scale;
+        mean.clamp(-f64::MAX, f64::MAX)
+    }
+
+    fn smoothed_mean(&self, scale: f64, alpha: f64, global_mean: f64) -> f64 {
+        if alpha == 0.0 {
+            return self.mean(scale);
+        }
+        let count = self.count as f64;
+        let weight = count + alpha;
+        let numerator = self.total(scale) + alpha * global_mean;
+        if numerator.is_finite() {
+            return numerator / weight;
+        }
+        // Apply each weight separately so neither the raw products nor their
+        // sum need to be representable.
+        let category = weighted_part(self.mean(scale), count, weight);
+        let global = weighted_part(global_mean, alpha, weight);
+        (category + global).clamp(-f64::MAX, f64::MAX)
+    }
+}
+
+fn scale_target(value: f64, scale: f64, tiny_sum: &mut f64) -> f64 {
+    // Keep values that would round in scaled units in their original units.
+    if value.abs() < f64::MIN_POSITIVE * scale {
+        *tiny_sum += value;
+        0.0
+    } else {
+        value / scale
+    }
+}
+
+fn weighted_part(mean: f64, weight: f64, total_weight: f64) -> f64 {
+    let numerator = mean * weight;
+    if numerator.is_finite() {
+        numerator / total_weight
+    } else {
+        mean * (weight / total_weight)
+    }
+}
+
 impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
     type Output = ();
 
@@ -165,31 +256,30 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
             ))
         })?;
 
-        // Global target mean over all usable (non-null, finite) rows.
-        let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
-        let mut global_sum = 0.0;
-        let mut global_n = 0u64;
-        for opt in &y_vals {
-            if let Some(v) = opt.filter(|v| v.is_finite()) {
-                global_sum += v;
-                global_n += 1;
-            }
+        // Leave headroom for at most one term per row. Power-of-two scaling
+        // preserves the significand when the result stays normal.
+        let scale = 2.0 * y_ca.len().next_power_of_two() as f64;
+        let large_target = f64::MAX / scale;
+        let mut has_large_target = false;
+        let y_vals: Vec<_> = y_ca
+            .iter()
+            .map(|value| value.filter(|v| v.is_finite()))
+            .inspect(|value| has_large_target |= value.is_some_and(|v| v.abs() >= large_target))
+            .collect();
+        let scale = if has_large_target { scale } else { 1.0 };
+
+        let mut global = TargetStats::default();
+        for &value in y_vals.iter().flatten() {
+            global.push(value, scale);
         }
-        if global_n == 0 {
+        if global.count == 0 {
             return Err(Error::InvalidInput(
                 "TargetEncoder.fit: target column contains no non-null, non-NaN values. \
                  Provide a target with at least one usable value."
                     .into(),
             ));
         }
-        let global_mean = global_sum / global_n as f64;
-        if !global_mean.is_finite() {
-            return Err(Error::InvalidInput(
-                "TargetEncoder.fit: target values overflow to a non-finite global mean. \
-                 Scale the target values before fitting."
-                    .into(),
-            ));
-        }
+        let global_mean = global.mean(scale);
 
         let mut names = Vec::new();
         let mut encodings = Vec::new();
@@ -209,17 +299,12 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
                 ))
             })?;
 
-            let mut stats: HashMap<String, (f64, u64)> = HashMap::new();
+            let mut stats: HashMap<String, TargetStats> = HashMap::new();
             for (opt_cat, opt_y) in ca.iter().zip(y_vals.iter()) {
                 let (Some(cat), Some(v)) = (opt_cat, opt_y) else {
                     continue;
                 };
-                if !v.is_finite() {
-                    continue;
-                }
-                let (sum, n) = stats.entry(cat.to_string()).or_insert((0.0, 0u64));
-                *sum += *v;
-                *n += 1;
+                stats.entry(cat.to_string()).or_default().push(*v, scale);
             }
 
             // Skip columns with no observed (non-null, usable-target) category.
@@ -227,23 +312,15 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
                 continue;
             }
 
-            // encoded = (n * cat_mean + alpha * global_mean) / (n + alpha)
-            //         = (sum + alpha * global_mean) / (n + alpha)
-            let mapping: HashMap<String, f64> = stats
+            let mapping = stats
                 .into_iter()
-                .map(|(c, (sum, n))| {
-                    let encoded = (sum + self.alpha * global_mean) / (n as f64 + self.alpha);
-                    if encoded.is_finite() {
-                        Ok((c, encoded))
-                    } else {
-                        Err(Error::InvalidInput(format!(
-                            "TargetEncoder.fit: column '{name}' would encode to a \
-                             non-finite value (sum = {sum}, n = {n}). Target values \
-                             or alpha are too large; scale the target or reduce alpha."
-                        )))
-                    }
+                .map(|(category, stats)| {
+                    (
+                        category,
+                        stats.smoothed_mean(scale, self.alpha, global_mean),
+                    )
                 })
-                .collect::<Result<HashMap<String, f64>>>()?;
+                .collect();
 
             names.push(name);
             encodings.push(mapping);
@@ -731,36 +808,125 @@ mod tests {
     }
 
     #[test]
-    fn test_overflowing_category_sums_rejected() {
-        // alpha * global_mean overflows; the per-category encoded value would
-        // be non-finite, which must be reported instead of silently emitted.
+    fn test_large_finite_alpha() {
         let cat = Column::from(Series::new("cat".into(), &["a", "b", "a"]));
         let x = DataFrame::new(3, vec![cat]).unwrap();
         let target = Column::from(Series::new("y".into(), &[1e200_f64, 0.0, 1e200]));
         let y = DataFrame::new(3, vec![target]).unwrap();
 
         let mut enc = TargetEncoder::new().alpha(f64::MAX);
-        let err = enc.fit(x, y).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(_)),
-            "expected InvalidInput, got {err:?}"
+        enc.fit(x.clone(), y).unwrap();
+        let result = enc.transform(x).unwrap();
+        let ca = result.column("cat").unwrap().f64().unwrap();
+
+        for value in ca.iter().flatten() {
+            assert_relative_eq!(value, 2e200 / 3.0);
+        }
+    }
+
+    #[test]
+    fn test_large_finite_global_mean() {
+        let x = DataFrame::new(
+            2,
+            vec![Column::from(Series::new("cat".into(), &["a", "b"]))],
+        )
+        .unwrap();
+        let target = Column::from(Series::new("y".into(), &[f64::MAX, f64::MAX]));
+        let y = DataFrame::new(2, vec![target]).unwrap();
+        let unseen = DataFrame::new(
+            2,
+            vec![Column::from(Series::new("cat".into(), &["a", "unseen"]))],
+        )
+        .unwrap();
+
+        let mut enc = TargetEncoder::new();
+        enc.fit(x, y).unwrap();
+        let result = enc.transform(unseen).unwrap();
+        let ca = result.column("cat").unwrap().f64().unwrap();
+        assert_eq!(ca.get(0), Some(f64::MAX));
+        assert_eq!(ca.get(1), Some(f64::MAX));
+    }
+
+    #[test]
+    fn test_large_finite_category_means_with_finite_global_sum() {
+        let cat = Column::from(Series::new("cat".into(), &["a", "b", "a", "b"]));
+        let x = DataFrame::new(4, vec![cat]).unwrap();
+        let target = Column::from(Series::new(
+            "y".into(),
+            &[f64::MAX, -f64::MAX, f64::MAX, -f64::MAX],
+        ));
+        let y = DataFrame::new(4, vec![target]).unwrap();
+
+        let mut enc = TargetEncoder::new().alpha(0.0);
+        enc.fit(x.clone(), y).unwrap();
+        let result = enc.transform(x).unwrap();
+        let ca = result.column("cat").unwrap().f64().unwrap();
+        assert_eq!(ca.get(0), Some(f64::MAX));
+        assert_eq!(ca.get(1), Some(-f64::MAX));
+    }
+
+    #[test]
+    fn test_large_finite_targets_with_cancellation() {
+        let cat = Column::from(Series::new("cat".into(), &["a"; 5]));
+        let x = DataFrame::new(5, vec![cat]).unwrap();
+        let max = f64::MAX;
+
+        let residual = 1e-100;
+        for values in [
+            [max, max, residual, -max, -max],
+            [max, -max, max, residual, -max],
+            [1e300, residual, -1e300, max, -max],
+        ] {
+            let target = Column::from(Series::new("y".into(), &values));
+            let y = DataFrame::new(5, vec![target]).unwrap();
+            let mut enc = TargetEncoder::new();
+            enc.fit(x.clone(), y).unwrap();
+            let result = enc.transform(x.clone()).unwrap();
+            let ca = result.column("cat").unwrap().f64().unwrap();
+            assert_relative_eq!(ca.get(0).unwrap(), residual / 5.0, epsilon = 0.0);
+        }
+    }
+
+    #[test]
+    fn test_large_finite_targets_with_subnormal_residual() {
+        let cat = Column::from(Series::new("cat".into(), &["a"; 5]));
+        let x = DataFrame::new(5, vec![cat]).unwrap();
+        let max = f64::MAX;
+        let tiny = f64::from_bits(1);
+        let target = Column::from(Series::new("y".into(), &[max, -max, tiny, tiny, tiny]));
+        let y = DataFrame::new(5, vec![target]).unwrap();
+
+        let mut enc = TargetEncoder::new().alpha(5.0);
+        enc.fit(x.clone(), y).unwrap();
+        let result = enc.transform(x).unwrap();
+        assert_eq!(
+            result.column("cat").unwrap().f64().unwrap().get(0),
+            Some(tiny)
         );
     }
 
     #[test]
-    fn test_overflowing_global_mean_rejected() {
-        // The summed targets overflow to infinity; the global mean would be
-        // non-finite and poison every encoding.
-        let cat = Column::from(Series::new("cat".into(), &["a", "b"]));
-        let x = DataFrame::new(2, vec![cat]).unwrap();
-        let target = Column::from(Series::new("y".into(), &[f64::MAX, f64::MAX]));
-        let y = DataFrame::new(2, vec![target]).unwrap();
+    fn test_large_finite_target_preserves_small_categories_and_alpha() {
+        let cat = Column::from(Series::new("cat".into(), &["a", "a", "b"]));
+        let x = DataFrame::new(3, vec![cat]).unwrap();
+        let tiny = f64::from_bits(1);
+        let target = Column::from(Series::new("y".into(), &[tiny, tiny, f64::MAX]));
+        let y = DataFrame::new(3, vec![target]).unwrap();
 
-        let mut enc = TargetEncoder::new();
-        let err = enc.fit(x, y).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(_)),
-            "expected InvalidInput, got {err:?}"
+        let mut enc = TargetEncoder::new().alpha(0.0);
+        enc.fit(x.clone(), y.clone()).unwrap();
+        let result = enc.transform(x.clone()).unwrap();
+        let ca = result.column("cat").unwrap().f64().unwrap();
+        assert_eq!(ca.get(0), Some(tiny));
+
+        let mut enc = TargetEncoder::new().alpha(tiny);
+        enc.fit(x.clone(), y).unwrap();
+        let result = enc.transform(x).unwrap();
+        let ca = result.column("cat").unwrap().f64().unwrap();
+        assert_relative_eq!(
+            ca.get(0).unwrap(),
+            (tiny * (f64::MAX / 3.0)) / 2.0,
+            epsilon = 0.0
         );
     }
 }
