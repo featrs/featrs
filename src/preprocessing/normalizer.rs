@@ -243,6 +243,21 @@ impl FeatureNamesOut for Normalizer {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        #[test]
+        fn prop_l2_unit_norm(values in proptest::collection::vec(-100.0f64..100.0, 1..30), scale in proptest::sample::select(vec![1e-160, 1e-100, 1.0, 1e100, 1e150])) {
+            let values: Vec<f64> = values.into_iter().map(|v| v * scale).collect();
+            proptest::prop_assume!(values.iter().any(|v| *v != 0.0));
+            let cols = values.iter().enumerate().map(|(i, v)| Column::from(Series::new(format!("x{i}").into(), &[*v]))).collect();
+            let df = DataFrame::new(1, cols).unwrap();
+            let mut n = Normalizer::l2();
+            n.fit(df.clone()).unwrap();
+            let out = n.transform(df).unwrap();
+            let norm = out.columns().iter().map(|c| c.f64().unwrap().get(0).unwrap().powi(2)).sum::<f64>().sqrt();
+            proptest::prop_assert!((norm - 1.0).abs() < 1e-10);
+        }
+    }
+
     use super::*;
     use approx::assert_relative_eq;
 
