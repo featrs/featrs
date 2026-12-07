@@ -163,3 +163,6 @@ pub mod prelude {
 // `featrs::StandardScaler` and `featrs::prelude::StandardScaler` both work.
 // Add new public types to `prelude` only.
 pub use crate::prelude::*;
+
+#[cfg(test)]
+mod property_test_support;
