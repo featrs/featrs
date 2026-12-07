@@ -16,7 +16,7 @@
 //! - [`CachedPipeline::cache_size`] and [`CachedPipeline::clear_cache`] —
 //!   inspect and drop the cache.
 
-use crate::pipeline::{Pipeline, ensure_non_empty_rows};
+use crate::pipeline::{Pipeline, ensure_non_empty_rows, ensure_step_output};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -178,9 +178,11 @@ impl CachedPipeline {
         let mut outputs = Vec::with_capacity(steps.len());
         let mut current = x;
         for (i, (name, step)) in steps.iter().enumerate() {
+            let in_rows = current.height();
             current = step
                 .transform(current)
                 .map_err(|e| wrap_step_error(e, i, name))?;
+            ensure_step_output(in_rows, &current, i, name, "transform")?;
             outputs.push(current.clone());
         }
         Ok(outputs)
