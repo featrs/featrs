@@ -318,8 +318,11 @@ fn ranks_of(values: &[f64]) -> Vec<f64> {
     let mut i = 0;
     while i < present.len() {
         let mut j = i;
-        while j + 1 < present.len() && present[j + 1].1.total_cmp(&present[i].1) == Ordering::Equal
-        {
+        // `==` ties -0.0 with 0.0 (adjacent after the sort); total_cmp keeps NaNs grouped.
+        while j + 1 < present.len() && {
+            let (next, first) = (present[j + 1].1, present[i].1);
+            next == first || next.total_cmp(&first) == Ordering::Equal
+        } {
             j += 1;
         }
         let avg = (i + j) as f64 / 2.0 + 1.0;
@@ -537,6 +540,21 @@ mod tests {
             .method(CorrelationMethod::Spearman);
         ct.fit(df.clone()).unwrap();
         assert_eq!(ct.transform(df).unwrap().width(), 1);
+    }
+
+    #[test]
+    fn test_spearman_ranks_signed_zeros_as_ties() {
+        assert_eq!(ranks_of(&[-0.0, 0.0, 1.0, -0.0]), vec![2.0, 2.0, 4.0, 2.0]);
+        // Issue #426: `a` is numerically constant, so its correlation is undefined
+        // and both columns are kept.
+        let df = frame(vec![
+            f64_col("a", &[-0.0, 0.0, -0.0, 0.0]),
+            f64_col("b", &[1.0, 2.0, 1.0, 2.0]),
+        ]);
+        let mut ct = CorrelationThreshold::new().method(CorrelationMethod::Spearman);
+        ct.fit(df.clone()).unwrap();
+        let out = ct.transform(df).unwrap();
+        assert_eq!(out.get_column_names(), vec!["a", "b"]);
     }
 
     #[test]
