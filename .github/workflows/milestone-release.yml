@@ -32,7 +32,6 @@ jobs:
       branch: ${{ steps.meta.outputs.branch }}
       title: ${{ steps.meta.outputs.title }}
       url: ${{ steps.meta.outputs.url }}
-      description: ${{ steps.meta.outputs.description }}
 
     steps:
       - name: Checkout main
@@ -56,7 +55,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           EVENT_TITLE: ${{ github.event.milestone.title }}
           EVENT_URL: ${{ github.event.milestone.html_url }}
-          EVENT_DESCRIPTION: ${{ github.event.milestone.description }}
           EVENT_NUMBER: ${{ github.event.milestone.number }}
           INPUT_NUMBER: ${{ inputs.milestone_number }}
         run: |
@@ -66,15 +64,22 @@ jobs:
           if [ -n "${EVENT_TITLE:-}" ]; then
             title="$EVENT_TITLE"
             url="$EVENT_URL"
-            description="$EVENT_DESCRIPTION"
             number="$EVENT_NUMBER"
           else
             number="$INPUT_NUMBER"
             data=$(gh api "repos/$GITHUB_REPOSITORY/milestones/$number")
             title=$(jq -r '.title' <<< "$data")
             url=$(jq -r '.html_url' <<< "$data")
-            description=$(jq -r '.description // ""' <<< "$data")
           fi
+
+          # Each value below becomes one line of $GITHUB_OUTPUT. A line break
+          # would let the milestone text add or override outputs.
+          case "$title$url" in
+            *$'\n'* | *$'\r'*)
+              echo "Milestone title and URL must be a single line." >&2
+              exit 1
+              ;;
+          esac
 
           version=$(printf '%s\n' "$title" | sed -nE 's/^v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
           if [ -z "$version" ]; then
@@ -148,7 +153,9 @@ jobs:
 
           if [ "$bump" = true ]; then
             # The previous milestone's metadata must be on main, otherwise this
-            # release would duplicate its changelog entries.
+            # release would duplicate its changelog entries. Only
+            # vMAJOR.MINOR.PATCH tags count, so a crafted tag name never
+            # replaces the real last milestone or reaches the grep pattern.
             last_milestone=""
             while IFS= read -r t; do
               [ -z "$t" ] && continue
@@ -157,7 +164,7 @@ jobs:
                 last_milestone="$t"
                 break
               fi
-            done < <(git tag --sort=-v:refname)
+            done < <(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
 
             if [ -n "$last_milestone" ]; then
               last_version=${last_milestone#v}
@@ -178,9 +185,6 @@ jobs:
             echo "title=$title"
             echo "url=$url"
             echo "lts=$lts"
-            echo "description<<RELEASE_DESCRIPTION"
-            printf '%s\n' "$description"
-            echo "RELEASE_DESCRIPTION"
           } >> "$GITHUB_OUTPUT"
 
       - name: Tag existing release commit
@@ -325,9 +329,11 @@ jobs:
 
       - name: Approve and watch PR checks
         id: ci
+        env:
+          PR: ${{ steps.pr.outputs.pr }}
         run: |
           set -euo pipefail
-          pr="${{ steps.pr.outputs.pr }}"
+          pr="$PR"
 
           # `main` may have moved while the release was publishing. Bring the
           # metadata branch up to date before running the required checks.
@@ -394,9 +400,11 @@ jobs:
           gh run watch "$run_id" --exit-status
 
       - name: Merge metadata PR
+        env:
+          PR: ${{ steps.pr.outputs.pr }}
         run: |
           set -euo pipefail
-          pr="${{ steps.pr.outputs.pr }}"
+          pr="$PR"
           for attempt in $(seq 1 6); do
             if merge_output=$(gh pr merge "$pr" --squash --delete-branch 2>&1); then
               echo "Merged release metadata PR #$pr"
