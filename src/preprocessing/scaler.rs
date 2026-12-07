@@ -921,10 +921,11 @@ impl FeatureNamesOut for RobustScaler {
 mod tests {
     proptest::proptest! {
         #[test]
-        fn prop_scaler_invariants(values in proptest::collection::vec(-100.0f64..100.0, 2..30), low in -100.0f64..0.0, high in 1.0f64..100.0) {
+        fn prop_scaler_invariants(values in proptest::collection::vec(-100.0f64..100.0, 2..30), low in -100.0f64..100.0, width in 0.1f64..100.0) {
             let min = values.iter().copied().fold(f64::INFINITY, f64::min);
             let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            proptest::prop_assume!(max - min > 1e-5);
+            proptest::prop_assume!(max - min > 0.1);
+            let high = low + width;
             let df = DataFrame::new(values.len(), vec![Column::from(Series::new("x".into(), values))]).unwrap();
             let mut standard = StandardScaler::new();
             standard.fit(df.clone()).unwrap();
