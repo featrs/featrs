@@ -127,7 +127,14 @@ impl Transform<DataFrame> for Difference {
                     (Some(va), Some(vb)) => {
                         if self.pct_change {
                             if vb.abs() > f64::EPSILON {
-                                Some((va - vb) / vb)
+                                let diff = va - vb;
+                                // Finite values of opposite sign can overflow the difference;
+                                // their ratio cannot cancel, so a / b - 1 is accurate there.
+                                if diff.is_infinite() && va.is_finite() && vb.is_finite() {
+                                    Some(va / vb - 1.0)
+                                } else {
+                                    Some(diff / vb)
+                                }
                             } else {
                                 None
                             }
@@ -202,6 +209,31 @@ mod tests {
         let pct = result.column("x_pct_1").unwrap().f64().unwrap();
         assert!(pct.get(0).is_none());
         assert_relative_eq!(pct.get(1).unwrap(), 0.1, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_pct_change_of_large_opposite_sign_values_does_not_overflow() {
+        let pct = |vals: &[f64]| {
+            let df = DataFrame::new(
+                vals.len(),
+                vec![Column::from(Series::new("x".into(), vals))],
+            )
+            .unwrap();
+            let mut d = Difference::pct_change(&["x"], 1);
+            d.fit(df.clone()).unwrap();
+            let out = d.transform(df).unwrap();
+            out.column("x_pct_1").unwrap().f64().unwrap().get(1)
+        };
+        // Issue #432: (1e308 - (-1e308)) / -1e308 = -2.
+        assert_eq!(pct(&[-1e308, 1e308]), Some(-2.0));
+        assert_eq!(pct(&[1e308, -1e308]), Some(-2.0));
+        assert_eq!(pct(&[-f64::MAX, f64::MAX]), Some(-2.0));
+        // Ordinary and mixed-sign values keep the exact difference.
+        assert_eq!(pct(&[4.0, 5.0]), Some(0.25));
+        assert_eq!(pct(&[-4.0, 2.0]), Some(-1.5));
+        // The zero-denominator and non-finite policies are unchanged.
+        assert_eq!(pct(&[0.0, 1.0]), None);
+        assert_eq!(pct(&[1.0, f64::INFINITY]), Some(f64::INFINITY));
     }
 
     #[test]
