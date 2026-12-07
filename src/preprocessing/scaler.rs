@@ -919,6 +919,29 @@ impl FeatureNamesOut for RobustScaler {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        #[test]
+        fn prop_scaler_invariants(values in proptest::collection::vec(-100.0f64..100.0, 2..30), low in -100.0f64..0.0, high in 1.0f64..100.0) {
+            let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            proptest::prop_assume!(max - min > 1e-5);
+            let df = DataFrame::new(values.len(), vec![Column::from(Series::new("x".into(), values))]).unwrap();
+            let mut standard = StandardScaler::new();
+            standard.fit(df.clone()).unwrap();
+            let out = standard.transform(df.clone()).unwrap();
+            let vals: Vec<f64> = out.column("x").unwrap().f64().unwrap().iter().flatten().collect();
+            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+            let std = (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64).sqrt();
+            proptest::prop_assert!(mean.abs() < 1e-9 && (std - 1.0).abs() < 1e-9);
+            let mut scaler = MinMaxScaler::new().feature_range((low, high));
+            scaler.fit(df.clone()).unwrap();
+            let scaled = scaler.transform(df).unwrap();
+            for v in scaled.column("x").unwrap().f64().unwrap().iter().flatten() {
+                proptest::prop_assert!(v >= low - 1e-9 && v <= high + 1e-9);
+            }
+        }
+    }
+
     use super::*;
     use approx::assert_relative_eq;
 

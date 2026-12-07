@@ -629,6 +629,18 @@ impl FeatureNamesOut for PolynomialFeatures {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        #[test]
+        fn prop_polynomial_column_count(df in crate::property_test_support::any_dataframe(1usize..5, 1usize..5), degree in 1usize..3) {
+            let n = df.width();
+            let mut poly = PolynomialFeatures::new(degree).unwrap();
+            poly.fit(df.clone()).unwrap();
+            let out = poly.transform(df).unwrap();
+            let expected = (1..=degree).fold(1usize, |acc, i| acc * (n + i) / i);
+            proptest::prop_assert_eq!(out.width(), expected);
+        }
+    }
+
     use super::*;
 
     fn make_test_df() -> DataFrame {

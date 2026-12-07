@@ -1438,6 +1438,29 @@ impl FeatureNamesOut for BinaryEncoder {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        #[test]
+        fn prop_one_hot_row_sum(values in proptest::collection::vec(("[a-z]{1,4}", "[a-z]{1,4}"), 1..30)) {
+            let first: Vec<&str> = values.iter().map(|v| v.0.as_str()).collect();
+            let second: Vec<&str> = values.iter().map(|v| v.1.as_str()).collect();
+            let df = DataFrame::new(values.len(), vec![
+                Column::from(Series::new("first".into(), first)),
+                Column::from(Series::new("second".into(), second)),
+            ]).unwrap();
+            let mut enc = OneHotEncoder::new();
+            enc.fit(df.clone()).unwrap();
+            let out = enc.transform(df).unwrap();
+            for row in 0..out.height() {
+                for prefix in ["first_", "second_"] {
+                    let group: Vec<f64> = out.columns().iter().filter(|c| c.name().starts_with(prefix))
+                        .map(|c| c.f64().unwrap().get(row).unwrap()).collect();
+                    proptest::prop_assert!(group.iter().all(|v| *v == 0.0 || *v == 1.0));
+                    proptest::prop_assert_eq!(group.iter().filter(|v| **v == 1.0).count(), 1);
+                }
+            }
+        }
+    }
+
     use super::*;
     use approx::assert_relative_eq;
 

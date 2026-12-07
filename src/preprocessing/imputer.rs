@@ -323,6 +323,18 @@ impl FeatureNamesOut for SimpleImputer {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        #[test]
+        fn prop_no_nulls_after_imputation(df in crate::property_test_support::any_dataframe(1usize..5, 1usize..30)) {
+            let mut imputer = SimpleImputer::constant(0.0);
+            imputer.fit(df.clone()).unwrap();
+            let out = imputer.transform(df).unwrap();
+            for col in out.columns() {
+                proptest::prop_assert_eq!(col.null_count(), 0);
+            }
+        }
+    }
+
     use super::*;
     use approx::assert_relative_eq;
 
