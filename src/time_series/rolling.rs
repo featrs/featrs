@@ -263,6 +263,38 @@ mod tests {
     }
 
     #[test]
+    fn test_rolling_mean_keeps_the_residual_when_large_values_cancel() {
+        // The exact sum of each window is 1.0, whatever the order (issue #419).
+        for order in [
+            [1e16, 1.0, -1e16],
+            [1e16, -1e16, 1.0],
+            [1.0, 1e16, -1e16],
+            [-1e16, 1.0, 1e16],
+        ] {
+            let vals: Vec<Option<f64>> = order.iter().copied().map(Some).collect();
+            let mean = rolling_mean(&vals, 3)[2].unwrap();
+            assert_relative_eq!(mean, 1.0 / 3.0, max_relative = f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn test_rolling_mean_at_zero_and_subnormal_scales() {
+        assert_eq!(rolling_mean(&[Some(0.0); 3], 3)[2], Some(0.0));
+        let tiny = f64::from_bits(1); // smallest subnormal
+        assert_eq!(rolling_mean(&[Some(tiny), Some(tiny)], 2)[1], Some(tiny));
+        assert_eq!(rolling_mean(&[Some(tiny), Some(-tiny)], 2)[1], Some(0.0));
+    }
+
+    #[test]
+    fn test_rolling_mean_propagates_nonfinite_values() {
+        let mean = |a: f64, b: f64| rolling_mean(&[Some(a), Some(b)], 2)[1].unwrap();
+        assert!(mean(f64::NAN, 1.0).is_nan());
+        assert_eq!(mean(f64::INFINITY, 1.0), f64::INFINITY);
+        assert_eq!(mean(f64::NEG_INFINITY, 1e300), f64::NEG_INFINITY);
+        assert!(mean(f64::INFINITY, f64::NEG_INFINITY).is_nan());
+    }
+
+    #[test]
     fn test_finite_rolling_std_at_extreme_scales() {
         let max = f64::MAX;
         let below_max = f64::from_bits(max.to_bits() - 1);
