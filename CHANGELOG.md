@@ -43,6 +43,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the default budget and expose no setting to raise it, so a one-hot
   expansion over 100 million cells in either one now fails with no workaround
   short of encoding those columns with your own `OneHotEncoder` (#392).
+- `PolynomialFeatures`, `InteractionFeatures`, and `RatioFeatures` reject a
+  configuration that generates more than `max_terms` terms with
+  `Error::InvalidInput` before generating any of them, instead of building a
+  term table or pair list of any size. The default budget is
+  `util::DEFAULT_MAX_TERMS` (one million terms), and the count uses checked
+  arithmetic, so a count that overflows `usize` is rejected too.
+  `PolynomialFeatures` also generates its power vectors one at a time instead
+  of storing one per term, so a configuration within the budget no longer
+  allocates a term table that grows as terms times input columns. Output names
+  and values within the budget are unchanged. **Migration:** call
+  `.max_terms(n)` (on `InteractionFeatures::builder()` for
+  `InteractionFeatures`) with a larger `n` when the memory is available (#391).
 
 ### Fixed
 

@@ -41,7 +41,9 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{numeric_f64_columns, series_mul};
+use crate::util::{
+    DEFAULT_MAX_TERMS, check_term_count, numeric_f64_columns, pair_count, series_mul,
+};
 use polars::prelude::*;
 
 /// Suffix inserted between the names of the two factor columns to form an
@@ -59,6 +61,11 @@ const NAME_SEP: &str = "_x_";
 /// Stateful only in the sense that it remembers which columns to operate
 /// on; no numeric parameters are learned. Implements [`Fit`] and
 /// [`Transform`] on [`DataFrame`].
+///
+/// `n` fitted columns generate `n * (n - 1) / 2` interactions (`n * (n + 1) / 2`
+/// with self products). `fit` rejects more than
+/// [`max_terms`](InteractionFeaturesBuilder::max_terms) of them with
+/// [`Error::InvalidInput`] before any is generated.
 ///
 /// # Example
 ///
@@ -87,6 +94,7 @@ pub struct InteractionFeatures {
     /// Columns actually used by the last successful fit.
     fitted_columns: Vec<String>,
     include_self_products: bool,
+    max_terms: usize,
 }
 
 impl InteractionFeatures {
@@ -101,6 +109,7 @@ impl InteractionFeatures {
             columns: None,
             fitted_columns: vec![],
             include_self_products: false,
+            max_terms: DEFAULT_MAX_TERMS,
         }
     }
 
@@ -118,6 +127,16 @@ impl InteractionFeatures {
     /// ```
     pub fn builder() -> InteractionFeaturesBuilder {
         InteractionFeaturesBuilder::default()
+    }
+
+    /// The `(i, j)` index pairs into the fitted column list, in output order:
+    /// `j > i`, or `j >= i` with self products.
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let n = self.fitted_columns.len();
+        (0..n).flat_map(move |i| {
+            let start = if self.include_self_products { i } else { i + 1 };
+            (start..n).map(move |j| (i, j))
+        })
     }
 }
 
@@ -137,6 +156,7 @@ impl Default for InteractionFeatures {
 pub struct InteractionFeaturesBuilder {
     columns: Option<Vec<String>>,
     include_self_products: bool,
+    max_terms: Option<usize>,
 }
 
 impl InteractionFeaturesBuilder {
@@ -163,6 +183,17 @@ impl InteractionFeaturesBuilder {
         self
     }
 
+    /// The largest number of interaction columns that `fit` will accept
+    /// (default [`DEFAULT_MAX_TERMS`]).
+    ///
+    /// A column selection that generates more is rejected with
+    /// [`Error::InvalidInput`] before any interaction is generated. Raise the
+    /// budget when the memory is available.
+    pub fn max_terms(mut self, n: usize) -> Self {
+        self.max_terms = Some(n);
+        self
+    }
+
     /// Build the [`InteractionFeatures`] instance.
     ///
     /// This never fails: invalid column selections surface at [`Fit`] time.
@@ -172,6 +203,7 @@ impl InteractionFeaturesBuilder {
             columns: self.columns,
             fitted_columns: vec![],
             include_self_products: self.include_self_products,
+            max_terms: self.max_terms.unwrap_or(DEFAULT_MAX_TERMS),
         }
     }
 }
@@ -234,6 +266,12 @@ impl Fit<DataFrame> for InteractionFeatures {
             }
         };
 
+        check_term_count(
+            "InteractionFeatures",
+            pair_count(resolved.len(), self.include_self_products),
+            self.max_terms,
+        )?;
+
         self.fitted_columns = resolved;
         self.fitted = true;
         Ok(())
@@ -254,17 +292,6 @@ impl Transform<DataFrame> for InteractionFeatures {
 
         let mut out = x.clone();
         let who = "InteractionFeatures";
-        let n = self.fitted_columns.len();
-
-        // (i, j) index pairs into the fitted column list.
-        // - default (no self products): j strictly greater than i
-        // - include_self_products: j >= i  (covers i==j squares)
-        let pairs: Vec<(usize, usize)> = (0..n)
-            .flat_map(|i| {
-                let start = if self.include_self_products { i } else { i + 1 };
-                (start..n).map(move |j| (i, j))
-            })
-            .collect();
 
         // Reject name collisions up front: `DataFrame::with_column` silently
         // REPLACES an existing column with the same name, so without this
@@ -277,10 +304,10 @@ impl Transform<DataFrame> for InteractionFeatures {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        for (i, j) in &pairs {
+        for (i, j) in self.pairs() {
             let out_name = format!(
                 "{}{}{}",
-                self.fitted_columns[*i], NAME_SEP, self.fitted_columns[*j]
+                self.fitted_columns[i], NAME_SEP, self.fitted_columns[j]
             );
             if !used.insert(out_name.clone()) {
                 return Err(Error::InvalidInput(format!(
@@ -291,7 +318,7 @@ impl Transform<DataFrame> for InteractionFeatures {
             }
         }
 
-        for (i, j) in pairs {
+        for (i, j) in self.pairs() {
             let name_i = &self.fitted_columns[i];
             let name_j = &self.fitted_columns[j];
 
@@ -337,16 +364,13 @@ impl FeatureNamesOut for InteractionFeatures {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "InteractionFeatures")?;
         ensure_required_present(input_columns, &self.fitted_columns, "InteractionFeatures")?;
-        let n = self.fitted_columns.len();
-        let generated: Vec<String> = (0..n)
-            .flat_map(|i| {
-                let start = if self.include_self_products { i } else { i + 1 };
-                (start..n).map(move |j| {
-                    format!(
-                        "{}{}{}",
-                        self.fitted_columns[i], NAME_SEP, self.fitted_columns[j]
-                    )
-                })
+        let generated: Vec<String> = self
+            .pairs()
+            .map(|(i, j)| {
+                format!(
+                    "{}{}{}",
+                    self.fitted_columns[i], NAME_SEP, self.fitted_columns[j]
+                )
             })
             .collect();
         ensure_generated_fresh(input_columns, &generated, "InteractionFeatures")?;
@@ -686,5 +710,61 @@ mod tests {
         let err = xf.fit(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
         assert!(err.to_string().contains("empty column selection"));
+    }
+
+    /// #391: `fit` rejects a column selection that generates more than
+    /// `max_terms` interactions before generating any, and one exactly at the
+    /// budget is unchanged.
+    #[test]
+    fn test_fit_rejects_pairs_over_max_terms() {
+        let df = make_three_col_df();
+        // a_x_b, a_x_c, b_x_c: 3 pairs.
+        let mut over = InteractionFeatures::builder().max_terms(2).build();
+        let err = over.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("InteractionFeatures: "), "{msg}");
+        assert!(msg.contains("3 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 2"), "{msg}");
+        assert!(!over.fitted && over.fitted_columns.is_empty());
+
+        // Self products add a_x_a, b_x_b, c_x_c: 6 pairs.
+        let mut over = InteractionFeatures::builder()
+            .include_self_products(true)
+            .max_terms(5)
+            .build();
+        let err = over.fit(df.clone()).unwrap_err().to_string();
+        assert!(err.contains("6 terms"), "{err}");
+
+        let mut exact = InteractionFeatures::builder()
+            .include_self_products(true)
+            .max_terms(6)
+            .build();
+        exact.fit(df.clone()).unwrap();
+        let mut default = InteractionFeatures::builder()
+            .include_self_products(true)
+            .build();
+        default.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            default.transform(df).unwrap()
+        );
+    }
+
+    /// #391: a wide frame of a single row is rejected at the default budget
+    /// when `fit` resolves its columns, before any pair is generated.
+    /// 1,415 columns make 1,000,405 pairs, just over one million.
+    #[test]
+    fn test_fit_rejects_wide_frame_at_default_budget() {
+        let columns = (0..1_415)
+            .map(|i| Column::from(Series::new(format!("c{i}").into(), &[1.0_f64])))
+            .collect();
+        let df = DataFrame::new(1, columns).unwrap();
+        let mut tf = InteractionFeatures::new();
+        let err = tf.fit(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("1000405 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 1000000"), "{msg}");
     }
 }
