@@ -18,6 +18,8 @@ use polars::prelude::*;
 /// scored; columns of other dtypes are silently skipped. The target `y` must be
 /// a single column.
 ///
+/// Changing a setting after fitting requires a new fit.
+///
 /// # Example
 ///
 /// ```rust
@@ -50,6 +52,12 @@ pub struct SelectPercentile {
 }
 
 impl SelectPercentile {
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.selected_columns = None;
+        self.scores = None;
+    }
+
     /// Create a new `SelectPercentile` transformer.
     ///
     /// Defaults to `percentile = 10.0` and the [`FClassif`] scorer.
@@ -69,12 +77,14 @@ impl SelectPercentile {
     /// scored, rounded up, and clamped to at least one column.
     pub fn percentile(mut self, p: f32) -> Self {
         self.percentile = p;
+        self.reset_fit();
         self
     }
 
     /// Set the scoring function (e.g. `Box::new(FRegression)`).
     pub fn score_func(mut self, f: Box<dyn ScoreFunction>) -> Self {
         self.score_fn = f;
+        self.reset_fit();
         self
     }
 
@@ -97,10 +107,7 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
-        // A failed fit must not leave a stale selection behind.
-        self.fitted = false;
-        self.selected_columns = None;
-        self.scores = None;
+        self.reset_fit();
 
         if x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -248,6 +255,42 @@ mod tests {
             &[0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0],
         ));
         DataFrame::new(6, vec![y]).unwrap()
+    }
+
+    #[test]
+    fn test_reconfiguration_requires_refit() {
+        use crate::feature_selection::select_kbest::FRegression;
+
+        let features = make_features();
+        let names = features
+            .get_column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        let assert_refit = |reconfigure: fn(SelectPercentile) -> SelectPercentile, width| {
+            let mut selector = SelectPercentile::new().percentile(50.0);
+            selector.fit(features.clone(), make_target()).unwrap();
+            assert_eq!(selector.transform(features.clone()).unwrap().width(), 2);
+            assert!(selector.scores().is_some());
+
+            let mut selector = reconfigure(selector);
+            assert!(matches!(
+                selector.transform(features.clone()),
+                Err(Error::NotFitted(_))
+            ));
+            assert!(matches!(
+                selector.feature_names_out(&names),
+                Err(Error::NotFitted(_))
+            ));
+            assert!(selector.scores().is_none());
+
+            selector.fit(features.clone(), make_target()).unwrap();
+            assert_eq!(selector.transform(features.clone()).unwrap().width(), width);
+            assert_eq!(selector.feature_names_out(&names).unwrap().len(), width);
+            assert!(selector.scores().is_some());
+        };
+        assert_refit(|selector| selector.percentile(100.0), 4);
+        assert_refit(|selector| selector.score_func(Box::new(FRegression)), 2);
     }
 
     #[test]
