@@ -62,6 +62,39 @@ class UnpinnedRefsTest(unittest.TestCase):
         )
         self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])
 
+    def test_flow_mapping_over_several_lines(self):
+        # The `uses` line of the first step has no `{` of its own.
+        workflow = (
+            "steps:\n"
+            "  - { name: Check out,\n"
+            "      id: checkout, uses: actions/checkout@v4 }\n"
+            "  - { name: Check out,\n"
+            f"      id: pinned, uses: actions/checkout@{SHA} }}\n"
+        )
+        self.assertEqual(problems(workflow), [(3, TAG_PROBLEM)])
+
+    def test_flow_sequence(self):
+        workflow = (
+            "steps: [ uses: actions/checkout@v4,\n"
+            f"  {{ name: Pinned, uses: actions/checkout@{SHA} }},\n"
+            "  { name: Check out, id: checkout,\n"
+            "    if: true, uses: actions/checkout@v4 } ]\n"
+        )
+        self.assertEqual(
+            problems(workflow), [(1, TAG_PROBLEM), (4, TAG_PROBLEM)]
+        )
+
+    def test_expression_over_several_lines(self):
+        # The braces of a `${{ }}` expression close on a later line; the
+        # key after it is still read.
+        workflow = (
+            "steps:\n"
+            "  - if: ${{ github.event_name == 'push' &&\n"
+            "      github.ref == 'refs/heads/main' }}\n"
+            "    uses: actions/checkout@v4\n"
+        )
+        self.assertEqual(problems(workflow), [(4, TAG_PROBLEM)])
+
     def test_quoted_key_and_reference(self):
         workflow = 'steps:\n  - "uses": "actions/checkout@v4"\n'
         self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])
