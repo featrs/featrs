@@ -331,6 +331,16 @@ fh.fit(df.clone())?;
 let hashed = fh.transform(df)?;  // 100 hashed columns
 ```
 
+By default only the value is hashed, so the same string in `user_id` and
+`category` lands in the same bucket. `.field_aware(true)` hashes the column
+name with the value, so the two columns are hashed as separate features
+(hash collisions remain possible). The hash input changes for every value,
+so refit downstream models after switching it.
+
+```rust
+let mut fh = FeatureHasher::new(&["user_id", "category"], 100).field_aware(true);
+```
+
 ### Target encoding (leave-one-out)
 
 ```rust

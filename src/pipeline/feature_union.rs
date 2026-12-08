@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 /// `fit` rejects a frame with 0 rows or 0 columns with
 /// [`Error::InvalidInput`], matching `ColumnTransformer`. A successful fit
 /// freezes the input column names; `transform` and `feature_names_out` reject
-/// missing or unexpected columns. `transform` does not check the input row
+/// missing, unexpected, or reordered columns. `transform` does not check the input row
 /// count; each transformer output must keep the input height.
 ///
 /// # Example
@@ -139,6 +139,20 @@ impl FeatureUnion {
         {
             return Err(Error::InvalidInput(format!(
                 "FeatureUnion.{phase}: unexpected column '{name}'. The input schema was frozen at fit time."
+            )));
+        }
+        // The sets match and the input has no duplicates, so both lists have
+        // the same length and zip covers every position. The comparison finds
+        // the first column whose order differs from the fitted layout.
+        if let Some((position, (actual_name, fitted_name))) = input_columns
+            .iter()
+            .zip(&self.fitted_columns)
+            .enumerate()
+            .find(|(_, (actual_name, fitted_name))| actual_name != fitted_name)
+        {
+            return Err(Error::InvalidInput(format!(
+                "FeatureUnion.{phase}: column order differs from the fitted order. \
+                 Position {position} is '{actual_name}' but was '{fitted_name}' at fit time."
             )));
         }
         Ok(())

@@ -29,17 +29,26 @@ use polars::prelude::*;
 /// Trait alias for [`Box<dyn ...>`](Box) type erasure in [`Pipeline`],
 /// [`ColumnTransformer`] and [`FeatureUnion`].
 ///
-/// Automatically implemented for any type that satisfies both
-/// [`Fit<DataFrame, Output = ()>`](crate::traits::Fit) and
-/// [`Transform<DataFrame, Output = DataFrame>`](crate::traits::Transform).
+/// Automatically implemented for any type that satisfies
+/// [`Fit<DataFrame, Output = ()>`](crate::traits::Fit),
+/// [`Transform<DataFrame, Output = DataFrame>`](crate::traits::Transform),
+/// [`FeatureNamesOut`], [`Send`], and [`Sync`].
 /// [`FeatureNamesOut`] is a supertrait, so every pipeline step can also report
 /// its output schema before transforming data.
 pub trait DataFrameTransformer:
-    Fit<DataFrame, Output = ()> + Transform<DataFrame, Output = DataFrame> + FeatureNamesOut
+    Fit<DataFrame, Output = ()>
+    + Transform<DataFrame, Output = DataFrame>
+    + FeatureNamesOut
+    + Send
+    + Sync
 {
 }
 impl<T> DataFrameTransformer for T where
-    T: Fit<DataFrame, Output = ()> + Transform<DataFrame, Output = DataFrame> + FeatureNamesOut
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FeatureNamesOut
+        + Send
+        + Sync
 {
 }
 
