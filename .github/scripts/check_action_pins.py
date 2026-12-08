@@ -11,33 +11,88 @@ Usage: python3 .github/scripts/check_action_pins.py [PATH ...]
 
 Each PATH is a YAML file or a directory searched recursively for `*.yml` and
 `*.yaml` files. The default is `.github`.
+
+The files are read line by line, so the check needs only the runner's
+python3. It finds `uses` keys in block style and in flow mappings
+(`- { uses: ... }`), quoted or not, and it ignores the text of block scalars
+such as `run: |` and of quoted strings, where `uses:` is not a key. The
+reference must be on the same line as its key.
 """
 
 import pathlib
 import re
 import sys
 
-# A `uses:` key, as a list item or a mapping entry, and its unquoted value.
-USES = re.compile(r"""^\s*(?:-\s+)?uses\s*:\s*["']?([^\s"'#]+)""")
+# A double- or single-quoted string.
+QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'""")
+# Quoted text that holds no YAML structure, such as a quoted key or reference.
+WORD = re.compile(r"""[^\s{}\[\],#"']*""")
+# A comment: `#` at the start of a line or after whitespace.
+COMMENT = re.compile(r"(?:^|\s)#.*")
+# A `uses` key in block style, after any list dashes, and its value.
+BLOCK_USES = re.compile(r"^\s*(?:-\s+)*uses\s*:\s*([^\s,}\]#]+)")
+# A `uses` key inside a flow mapping, after its `{` or a `,`.
+FLOW_USES = re.compile(r"[{,]\s*uses\s*:\s*([^\s,}\]#]+)")
+# A line whose value starts a block scalar: `key: |`, `key: >-`, `- |`.
+BLOCK_SCALAR = re.compile(r"(?::|(?:^|\s)-)\s+[|>][-+1-9]*$")
+# The indentation and the list dashes before a key.
+PREFIX = re.compile(r"^( *)((?:-\s+)*)")
 COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 
+def unquote(line):
+    """Replace each quoted string with its text if that is a single word, such
+    as a quoted key or reference, and with "" otherwise, so that `uses:`, `{`
+    or `#` inside a string is not taken for YAML."""
+
+    def replace(match):
+        text = match.group(0)[1:-1]
+        return text if WORD.fullmatch(text) else '""'
+
+    return QUOTED.sub(replace, line)
+
+
+def block_scalar_column(code):
+    """Return the column that the text of a block scalar started on this line
+    is indented beyond, or None if the line starts no block scalar."""
+    if not BLOCK_SCALAR.search(code):
+        return None
+    indent, dashes = PREFIX.match(code).groups()
+    if code[len(indent) + len(dashes) :].startswith(("|", ">")):
+        # `- |`: the list item is the scalar, so its text is indented beyond
+        # the item's dash.
+        return len(indent) + dashes.rstrip().rfind("-")
+    # `key: |` or `- key: |`: the text is indented beyond the key.
+    return len(indent) + len(dashes)
+
+
 def unpinned_refs(path):
-    """Yield (line number, reference, expected pin) for each mutable `uses:`."""
+    """Yield (line number, reference, expected pin) for each mutable `uses`."""
     lines = path.read_text(encoding="utf-8").splitlines()
+    block_column = None
     for number, line in enumerate(lines, start=1):
-        match = USES.match(line)
-        if match is None:
-            continue
-        ref = match.group(1)
-        if ref.startswith("./"):
-            continue
-        if ref.startswith("docker://"):
-            if not IMAGE_DIGEST.search(ref):
-                yield number, ref, "a sha256 image digest"
-        elif not COMMIT_SHA.search(ref):
-            yield number, ref, "a full-length commit SHA"
+        if block_column is not None:
+            text = line.lstrip(" ")
+            if not text.strip() or len(line) - len(text) > block_column:
+                continue
+            block_column = None
+        code = COMMENT.sub("", unquote(line)).rstrip()
+        refs = []
+        match = BLOCK_USES.match(code)
+        if match:
+            refs.append(match.group(1))
+        if "{" in code:
+            refs.extend(flow.group(1) for flow in FLOW_USES.finditer(code))
+        for ref in refs:
+            if ref.startswith("./"):
+                continue
+            if ref.startswith("docker://"):
+                if not IMAGE_DIGEST.search(ref):
+                    yield number, ref, "a sha256 image digest"
+            elif not COMMIT_SHA.search(ref):
+                yield number, ref, "a full-length commit SHA"
+        block_column = block_scalar_column(code)
 
 
 def yaml_files(paths):
