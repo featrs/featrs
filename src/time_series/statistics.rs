@@ -105,7 +105,10 @@ pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
         sum = next;
     }
     let total = sum + correction;
-    let mean = if total.abs() < 1.0 {
+    let mean = if !total.is_finite() {
+        // The parts are finite but their total overflows: divide them before combining.
+        (sum / count + correction / count) * scale
+    } else if total.abs() < 1.0 {
         // Rescale a small residual before dividing it into the subnormal range.
         (total * scale) / count
     } else {

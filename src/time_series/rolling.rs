@@ -299,6 +299,24 @@ mod tests {
     }
 
     #[test]
+    fn test_rolling_mean_divides_a_compensated_total_that_would_overflow() {
+        // The plain sum rounds to f64::MAX; adding the correction before dividing overflows.
+        let max = f64::MAX;
+        let small = 2.0_f64.powi(969);
+        let vals: Vec<Option<f64>> = [max, -max, max, small, small, small]
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mean = rolling_mean(&vals, 6)[5].unwrap();
+        assert_relative_eq!(
+            mean,
+            max / 6.0 + small / 2.0,
+            epsilon = 0.0,
+            max_relative = f64::EPSILON
+        );
+    }
+
+    #[test]
     fn test_rolling_mean_propagates_nonfinite_values() {
         let mean = |a: f64, b: f64| rolling_mean(&[Some(a), Some(b)], 2)[1].unwrap();
         assert!(mean(f64::NAN, 1.0).is_nan());
