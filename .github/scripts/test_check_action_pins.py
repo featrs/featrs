@@ -18,6 +18,10 @@ NOT_ON_LINE = (
     "uses has no reference on its own line; write the pinned reference on "
     "the same line as the key"
 )
+UNREADABLE = (
+    "the key is an alias or a `?` key, which the check cannot read; write "
+    "it as a plain key"
+)
 
 
 def problems(workflow):
@@ -133,6 +137,48 @@ class UnpinnedRefsTest(unittest.TestCase):
             "    uses: actions/checkout@v4\n"
         )
         self.assertEqual(problems(workflow), [(3, TAG_PROBLEM)])
+
+    def test_escaped_key_and_reference(self):
+        workflow = (
+            "steps:\n"
+            '  - "\\x75ses": actions/checkout@v4\n'
+            '  - { "use\\u0073": actions/checkout@v4 }\n'
+            '  - uses: "\\x61ctions/checkout@v4"\n'
+            f'  - "\\x75ses": "actions\\x2fcheckout@{SHA}"\n'
+        )
+        self.assertEqual(
+            problems(workflow),
+            [(2, TAG_PROBLEM), (3, TAG_PROBLEM), (4, TAG_PROBLEM)],
+        )
+
+    def test_anchors_and_tags(self):
+        workflow = (
+            "steps:\n"
+            "  - !!str uses: actions/checkout@v4\n"
+            "  - &step uses: !!str actions/checkout@v4\n"
+            "  - { &key uses: &ref actions/checkout@v4 }\n"
+            f"  - !!str uses: !!str actions/checkout@{SHA}\n"
+        )
+        self.assertEqual(
+            problems(workflow),
+            [(2, TAG_PROBLEM), (3, TAG_PROBLEM), (4, TAG_PROBLEM)],
+        )
+
+    def test_alias_and_explicit_keys_fail(self):
+        # An alias step (`- *step`) is checked where its anchor is.
+        workflow = (
+            "keys: [&key uses, &step { uses: ./local }]\n"
+            "steps:\n"
+            "  - *key : actions/checkout@v4\n"
+            "  - ? uses\n"
+            "    : actions/checkout@v4\n"
+            "  - { ? uses : actions/checkout@v4 }\n"
+            "  - *step\n"
+        )
+        self.assertEqual(
+            problems(workflow),
+            [(3, UNREADABLE), (4, UNREADABLE), (6, UNREADABLE)],
+        )
 
     def test_quoted_key_and_reference(self):
         workflow = 'steps:\n  - "uses": "actions/checkout@v4"\n'

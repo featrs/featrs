@@ -1,4 +1,4 @@
-"""Reject GitHub Actions references that a moved tag or branch could change.
+r"""Reject GitHub Actions references that a moved tag or branch could change.
 
 Every external action and reusable workflow must be pinned to a full-length
 commit SHA, and every `docker://` image to a sha256 digest. Local references
@@ -17,10 +17,13 @@ python3. It finds `uses` keys in block style and in flow collections
 (`- { uses: ... }`), quoted or not, also on the later lines of a flow
 collection that spans several lines, and it ignores the text of block scalars
 such as `run: |` and of quoted strings, where `uses:` is not a key. A quoted
-string can continue on later lines that are indented beyond its key. The
-reference must be on the same line as its key: a `uses` key whose value
-starts on a later line, or is a block scalar, fails the check, because the
-line-by-line scan cannot read that value.
+string can continue on later lines that are indented beyond its key.
+Escapes in double-quoted keys and references are decoded (`"\x75ses"` is
+`uses`), and anchors and tags before them are skipped. The reference must be
+on the same line as its key: a `uses` key whose value starts on a later line,
+or is a block scalar, fails the check, because the line-by-line scan cannot
+read that value. So does an alias key (`*name : ...`) or an explicit key
+(`? ...`), because the scan cannot tell which key it is.
 """
 
 import pathlib
@@ -34,16 +37,33 @@ STRING_END = {
     '"': re.compile(r'(?:[^"\\]|\\.)*"'),
     "'": re.compile(r"(?:[^']|'')*'(?!')"),
 }
+# An escape in a double-quoted string, and what the one-letter escapes that
+# do not stand for their own letter (as `\"` does) stand for.
+ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)")
+ESCAPED = dict(
+    zip("0abtnvfreN_LP", "\0\a\b\t\n\v\f\r\x1b\x85\xa0\u2028\u2029")
+)
 # Quoted text that holds no YAML structure, such as a quoted key or reference.
 WORD = re.compile(r"""[^\s{}\[\],#"']*""")
 # A comment: `#` at the start of a line or after whitespace.
 COMMENT = re.compile(r"(?:^|\s)#.*")
-# A `uses` key in block style, after any list dashes, and its value, which is
-# empty when the value does not start on the key's line.
-BLOCK_USES = re.compile(r"^\s*(?:-\s+)*uses\s*:\s*([^\s,}\]#]*)")
+# Anchors (`&name`) and tags (`!!str`) before a key or a value.
+PROPERTIES = r"(?:[&!]\S*(?:\s+|$))*"
+# The reference after a `uses` key, which is empty when the value does not
+# start on the key's line.
+REFERENCE = PROPERTIES + r"([^\s,}\]#]*)"
+# A `uses` key in block style, after any list dashes, and its reference.
+BLOCK_USES = re.compile(
+    r"^\s*(?:-\s+)*" + PROPERTIES + r"uses\s*:\s*" + REFERENCE
+)
 # A `uses` key inside a flow collection, after its `{` or `[` or a `,`, and
-# its value.
-FLOW_USES = re.compile(r"[\[{,]\s*uses\s*:\s*([^\s,}\]#]*)")
+# its reference.
+FLOW_USES = re.compile(r"[\[{,]\s*" + PROPERTIES + r"uses\s*:\s*" + REFERENCE)
+# A key that the check cannot read: an alias (`*name :`) or an explicit key
+# (`? ...`), in block style or inside a flow collection.
+UNREADABLE = r"(?:\*[^\s,\[\]{}]+\s*:(?:\s|$)|\?(?:\s|$))"
+BLOCK_UNREADABLE = re.compile(r"^\s*(?:-\s+)*" + UNREADABLE)
+FLOW_UNREADABLE = re.compile(r"[\[{,]\s*" + UNREADABLE)
 # A line whose value starts a block scalar: `key: |`, `key: >-`, `- |`.
 BLOCK_SCALAR = re.compile(r"(?::|(?:^|\s)-)\s+[|>][-+1-9]*$")
 # The indentation and the list dashes before a key.
@@ -60,21 +80,49 @@ COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 
+def decode(text):
+    r"""Decode the escapes of a double-quoted string: `"\x75ses"` is `uses`."""
+
+    def replace(match):
+        escape = match.group(1)
+        if len(escape) == 1:
+            return ESCAPED.get(escape, escape)
+        value = int(escape[1:], 16)
+        return chr(value) if value <= sys.maxunicode else "\ufffd"
+
+    return ESCAPE.sub(replace, text)
+
+
 def unquote(line):
     """Replace each quoted string with its text if that is a single word, such
     as a quoted key or reference, and with "" otherwise, so that `uses:`, `{`
     or `#` inside a string is not taken for YAML."""
 
     def replace(match):
-        text = match.group(0)[1:-1]
+        text = match.group(0)
+        if text.startswith('"'):
+            text = decode(text[1:-1])
+        else:
+            text = text[1:-1].replace("''", "'")
         return text if WORD.fullmatch(text) else '""'
 
     return QUOTED.sub(replace, line)
 
 
-def opening_quote(code, in_flow):
+def flow_start(code, in_flow):
+    """Return where the part of `code` inside a flow collection starts: 0 if
+    the line starts inside one, the start of a value that opens one, or -1.
+    A `{` or `[` inside a plain value, as in `run: echo ${{ x }}`, is text."""
+    if in_flow:
+        return 0
+    start = BLOCK_VALUE.match(code).end()
+    return start if code[start : start + 1] in ("{", "[") else -1
+
+
+def opening_quote(code, flow):
     """Return the index of a quote in `code` that opens a string the line
-    does not close, or -1.
+    does not close, or -1. `flow` is where the part of `code` inside a flow
+    collection starts, or -1.
 
     unquote() has already replaced the strings that the line closes, so a
     quote left at the start of a value opens a string that continues on the
@@ -84,9 +132,9 @@ def opening_quote(code, in_flow):
     first = code[start : start + 1]
     if first in ('"', "'") and not code.startswith('""', start):
         return start
-    if not in_flow and first not in ("{", "["):
+    if flow < 0:
         return -1
-    match = FLOW_QUOTE.search(code, 0 if in_flow else start)
+    match = FLOW_QUOTE.search(code, flow)
     return match.end() if match else -1
 
 
@@ -106,7 +154,8 @@ def block_scalar_column(code):
 
 def unpinned_refs(path):
     """Yield (line number, problem) for each `uses` whose reference can move
-    or is not on the same line as its key."""
+    or is not on the same line as its key, and for each key the check cannot
+    read."""
     lines = path.read_text(encoding="utf-8").splitlines()
     block_column = None
     # The number of flow collections (`{ ... }`, `[ ... ]`) still open at the
@@ -138,7 +187,8 @@ def unpinned_refs(path):
                 line = "_" + line[end.end() :]
                 open_quote = None
         code = COMMENT.sub("", unquote(line)).rstrip()
-        quote = opening_quote(code, flow_depth > 0)
+        flow = flow_start(code, flow_depth > 0)
+        quote = opening_quote(code, flow)
         if quote >= 0:
             open_quote = code[quote]
             # After a key, the string continues on lines indented beyond
@@ -147,15 +197,23 @@ def unpinned_refs(path):
             column = len(indent) + len(dashes)
             string_column = column - 1 if quote == column else column
             code = code[:quote].rstrip()
+        if BLOCK_UNREADABLE.match(code) or (
+            flow >= 0 and FLOW_UNREADABLE.search(code, flow)
+        ):
+            yield number, (
+                "the key is an alias or a `?` key, which the check cannot "
+                "read; write it as a plain key"
+            )
         refs = []
         match = BLOCK_USES.match(code)
         if match:
             refs.append(match.group(1))
-        if flow_depth or "{" in code or "[" in code:
-            refs.extend(flow.group(1) for flow in FLOW_USES.finditer(code))
-        opened = code.count("{") + code.count("[")
-        closed = code.count("}") + code.count("]")
-        flow_depth = max(0, flow_depth + opened - closed)
+        if flow >= 0:
+            refs.extend(m.group(1) for m in FLOW_USES.finditer(code, flow))
+            part = code[flow:]
+            opened = part.count("{") + part.count("[")
+            closed = part.count("}") + part.count("]")
+            flow_depth = max(0, flow_depth + opened - closed)
         for ref in refs:
             if not ref or ref.startswith(("|", ">")):
                 yield number, (
@@ -195,9 +253,9 @@ def main(args):
             failures += 1
     if failures:
         print(
-            f"{failures} reference(s) are not pinned on their line. Pin each "
-            "one to a full-length commit SHA on the same line as its `uses` "
-            "key and keep the release in a comment, for example: "
+            f"{failures} problem(s). Pin each reference to a full-length "
+            "commit SHA on the same line as its plain `uses` key and keep "
+            "the release in a comment, for example: "
             "uses: actions/checkout@<sha> # v4.4.0"
         )
         return 1
