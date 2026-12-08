@@ -15,12 +15,9 @@ use polars::prelude::{DataFrame, LazyFrame};
 
 /// Trait alias for `Box<dyn ...>` type erasure in [`LazyPipeline`].
 ///
-/// Automatically implemented for any type that is a [`DataFrameTransformer`]
-/// (fit on and transform a `DataFrame`) and also implements
-/// [`TransformLazy<Output = LazyFrame>`](TransformLazy). [`FeatureNamesOut`] is
-/// a supertrait, so every step can report its output schema.
-///
-/// [`DataFrameTransformer`]: crate::pipeline::DataFrameTransformer
+/// Automatically implemented for any type that can fit and transform a
+/// `DataFrame`, implements [`TransformLazy<Output = LazyFrame>`](TransformLazy),
+/// and implements [`FeatureNamesOut`] to report its output schema.
 pub trait LazyTransformer:
     Fit<DataFrame, Output = ()>
     + Transform<DataFrame, Output = DataFrame>
