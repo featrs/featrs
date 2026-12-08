@@ -101,6 +101,24 @@ fn binarizer_lazy_matches_eager_with_nulls_and_nan() {
 }
 
 #[test]
+fn log_transformer_lazy_transforms_duplicate_columns_once() {
+    let input = 2.0_f64.exp();
+    let df = frame(vec![Series::new("x".into(), &[input]).into()]);
+    let mut transformer = LogTransformer::new()
+        .method(LogMethod::Ln)
+        .columns(&["x", "x"]);
+
+    transformer.fit_lazy(df.clone().lazy()).unwrap();
+    let transformed = transformer
+        .transform_lazy(df.lazy())
+        .unwrap()
+        .collect()
+        .unwrap();
+    let expected = frame(vec![Series::new("x".into(), &[2.0_f64]).into()]);
+    assert_frames_close(&transformed, &expected, TOL);
+}
+
+#[test]
 fn log_transformer_lazy_matches_eager_all_methods() {
     let df = frame(vec![
         Column::from(Series::new("a".into(), &[0.5_f64, 1.0, 2.0, 10.0, 100.0])),

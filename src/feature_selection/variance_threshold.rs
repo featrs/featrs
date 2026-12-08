@@ -9,7 +9,7 @@
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::subset_names;
-use crate::traits::schema::{RequiresSchema, SchemaSpec};
+use crate::traits::schema::{RequiresSchema, SchemaSpec, validate_schema};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::finite_f64_values;
 use polars::prelude::*;
@@ -24,8 +24,8 @@ use polars::prelude::*;
 /// from the selection (it cannot have a meaningful finite variance). This matches
 /// the finite-values-only convention the crate uses elsewhere.
 ///
-/// Only `Float64` columns are considered; columns of other dtypes are silently
-/// dropped from the output.
+/// Fit considers only `Float64` columns. Transform requires every selected
+/// column to be present with dtype `Float64` and drops unselected columns.
 ///
 /// # Example
 ///
@@ -155,6 +155,7 @@ impl Transform<DataFrame> for VarianceThreshold {
                     .into(),
             )
         })?;
+        validate_schema(&self.required_schema(), &x)?;
         let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
         x.select(refs)
             .map_err(|e| Error::Computation(e.to_string()))
@@ -310,8 +311,6 @@ mod tests {
 
     #[test]
     fn test_variance_threshold_requires_float64_columns() {
-        use crate::traits::schema::validate_schema;
-
         let spec = VarianceThreshold::new(0.5).required_schema();
         assert_eq!(spec, SchemaSpec::f64_columns(1));
 
@@ -339,5 +338,26 @@ mod tests {
         .unwrap();
         let msg = validate_schema(&fitted, &only_low).unwrap_err().to_string();
         assert!(msg.contains("Missing column 'high_var'"), "message: {msg}");
+    }
+
+    #[test]
+    fn test_transform_enforces_fitted_schema() {
+        let mut vt = VarianceThreshold::new(0.1);
+        vt.fit(make_test_df()).unwrap();
+
+        let changed_dtype = DataFrame::new(
+            3,
+            vec![Series::new("high_var".into(), &["a", "b", "c"]).into()],
+        )
+        .unwrap();
+        let missing_column = make_test_df().select(["low_var"]).unwrap();
+        for invalid in [changed_dtype, missing_column] {
+            let expected = validate_schema(&vt.required_schema(), &invalid).unwrap_err();
+            let actual = vt.transform(invalid).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
+
+        let valid = make_test_df().select(["high_var"]).unwrap();
+        assert_eq!(vt.transform(valid.clone()).unwrap(), valid);
     }
 }

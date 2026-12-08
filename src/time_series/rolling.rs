@@ -212,6 +212,17 @@ impl FeatureNamesOut for RollingAggregator {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        #[test]
+        fn prop_initial_window_is_null(df in crate::property_test_support::any_dataframe(1usize..2, 1usize..30), window in 2usize..30) {
+            let mut rolling = RollingAggregator::new(&["x0"], window, RollingFn::Mean);
+            rolling.fit(df.clone()).unwrap();
+            let out = rolling.transform(df).unwrap();
+            let col = out.column(&format!("x0_mean_{window}")).unwrap().f64().unwrap();
+            proptest::prop_assert!(col.iter().take(window - 1).all(|v| v.is_none()));
+        }
+    }
+
     use super::*;
     use approx::assert_relative_eq;
 
