@@ -261,34 +261,22 @@ fn correlation(a: &[Option<f64>], b: &[Option<f64>], method: CorrelationMethod) 
 ///
 /// Both inputs must be the same length and contain only finite values.
 ///
-/// The computation is overflow-safe: each raw vector is first scaled by its
-/// maximum absolute value (keeping every element in `[-1, 1]`), and its mean
-/// is then computed from the scaled values. Pearson correlation is invariant
-/// to independently and positively scaling each variable, so this does not
-/// change the result, but it keeps all intermediate sums bounded and avoids
-/// centering overflow (e.g. `1e308 - (-1e308)` would be `inf`) even for
-/// `1e308`-scale inputs, where the naive formula would yield `NaN` and wrongly
-/// retain a perfectly correlated column. Returns `0.0` when either vector is
-/// constant (zero variance).
+/// The computation is centered before it is scaled: each vector is shifted by
+/// its first element and its deviations are divided by their maximum absolute
+/// value (see `centered_scaled`). Scaling the raw values first would round
+/// away small differences between large values (e.g. `1e16 + 2` vs `1e16`),
+/// so a perfectly correlated pair could measure below the threshold. Pearson
+/// correlation is invariant to shifting and positive scaling of each variable,
+/// so the result is unchanged, and the intermediate values stay bounded, so
+/// extreme finite inputs (e.g. `1e308`) do not overflow to `NaN`. Returns `0.0`
+/// when either vector is constant (zero variance).
 fn pearson_values(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len();
-    let scale_a = a.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
-    let scale_b = b.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
-    if scale_a == 0.0 || scale_b == 0.0 {
+    let (Some(ca), Some(cb)) = (centered_scaled(a), centered_scaled(b)) else {
         return 0.0;
-    }
-    let mean_a = a.iter().map(|x| x / scale_a).sum::<f64>() / n as f64;
-    let mean_b = b.iter().map(|y| y / scale_b).sum::<f64>() / n as f64;
-    let mut cov = 0.0;
-    let mut var_a = 0.0;
-    let mut var_b = 0.0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let x = x / scale_a;
-        let y = y / scale_b;
-        cov += (x - mean_a) * (y - mean_b);
-        var_a += (x - mean_a).powi(2);
-        var_b += (y - mean_b).powi(2);
-    }
+    };
+    let cov: f64 = ca.iter().zip(cb.iter()).map(|(x, y)| x * y).sum();
+    let var_a: f64 = ca.iter().map(|x| x * x).sum();
+    let var_b: f64 = cb.iter().map(|y| y * y).sum();
     let denom = var_a.sqrt() * var_b.sqrt();
     if denom == 0.0 {
         return 0.0;
@@ -304,6 +292,36 @@ fn pearson_values(a: &[f64], b: &[f64]) -> f64 {
     } else {
         r
     }
+}
+
+/// Center a non-empty vector on its first element and scale it to `[-1, 1]`.
+///
+/// Values larger than `1` in magnitude are first multiplied by a power of two
+/// that brings them into `[-1, 1]`, so the differences cannot overflow even for
+/// values near `f64::MAX`. Power-of-two scaling is exact, so it does not round
+/// away small differences, and values at or below `1` are left unscaled so that
+/// tiny subnormal inputs do not underflow. The result has mean zero, which is
+/// what Pearson needs. Returns `None` for a constant vector.
+fn centered_scaled(v: &[f64]) -> Option<Vec<f64>> {
+    let max_abs = v.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+    // Split the power of two in half: `2f64.powi(-1024)` alone would overflow
+    // to `inf` and reciprocate to 0.
+    let (f1, f2) = if max_abs > 1.0 {
+        let k = max_abs.log2().ceil() as i32;
+        (2f64.powi(-(k / 2)), 2f64.powi(-(k - k / 2)))
+    } else {
+        (1.0, 1.0)
+    };
+    let scale = |x: f64| x * f1 * f2;
+    let origin = scale(v[0]);
+    let dev: Vec<f64> = v.iter().map(|&x| scale(x) - origin).collect();
+    let scale = dev.iter().fold(0.0_f64, |m, &d| m.max(d.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = dev.iter().map(|d| d / scale).collect();
+    let mean = scaled.iter().sum::<f64>() / scaled.len() as f64;
+    Some(scaled.iter().map(|s| s - mean).collect())
 }
 
 /// Rank-transform a value vector using average ranks for ties.
