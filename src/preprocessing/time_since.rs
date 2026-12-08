@@ -91,7 +91,7 @@ enum ReferenceValue {
     /// Nanoseconds since the Unix epoch (`Datetime` columns). Nanoseconds are
     /// the finest polars time unit, so a learned reference round-trips exactly
     /// for `Nanoseconds`, `Microseconds`, and `Milliseconds` columns.
-    Nanos(i64),
+    Nanos(i128),
 }
 
 /// Compute the elapsed time from a reference timestamp for date/datetime columns.
@@ -234,8 +234,10 @@ fn nanos_per_native_unit(tu: PolarsTimeUnit) -> f64 {
     }
 }
 
-/// Convert a native `Datetime` value to nanoseconds since the Unix epoch.
-fn native_to_nanos(native: i64, tu: PolarsTimeUnit) -> i64 {
+/// Convert a native `Datetime` value to nanoseconds since the Unix epoch. `i128` holds
+/// every valid microsecond and millisecond value, which `i64` nanoseconds do not past 2262.
+fn native_to_nanos(native: i64, tu: PolarsTimeUnit) -> i128 {
+    let native = i128::from(native);
     match tu {
         PolarsTimeUnit::Nanoseconds => native,
         PolarsTimeUnit::Microseconds => native * 1_000,
@@ -244,7 +246,7 @@ fn native_to_nanos(native: i64, tu: PolarsTimeUnit) -> i64 {
 }
 
 /// Convert nanoseconds since the Unix epoch to a native `Datetime` value.
-fn nanos_to_native(nanos: i64, tu: PolarsTimeUnit) -> i64 {
+fn nanos_to_native(nanos: i128, tu: PolarsTimeUnit) -> i128 {
     match tu {
         PolarsTimeUnit::Nanoseconds => nanos,
         PolarsTimeUnit::Microseconds => nanos.div_euclid(1_000),
@@ -275,7 +277,7 @@ fn learn_reference(s: &Series, reference: ReferenceTime, col: &str) -> Result<Re
         }
         DataType::Datetime(tu, _) => {
             let nanos = match reference {
-                ReferenceTime::Fixed(epoch_us) => epoch_us * 1_000,
+                ReferenceTime::Fixed(epoch_us) => i128::from(epoch_us) * 1_000,
                 ReferenceTime::Min => {
                     let v = s.to_physical_repr().min::<i64>().map_err(|e| {
                         Error::Computation(format!("TimeSince.fit: column '{col}': {e}"))
@@ -331,8 +333,7 @@ fn elapsed_series(
                     opt.map(|v| {
                         // i128 keeps the subtraction exact even for extreme
                         // i64 timestamps near their range limits.
-                        let delta_nanos =
-                            (i128::from(v) - i128::from(ref_native)) as f64 * nanos_per_native;
+                        let delta_nanos = (i128::from(v) - ref_native) as f64 * nanos_per_native;
                         unit.convert_days(delta_nanos / NANOS_PER_DAY)
                     })
                 })
@@ -981,6 +982,59 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(max_days.get(1), Some(0.0));
+    }
+
+    #[test]
+    fn test_references_past_2262_are_learned_exactly() {
+        // Issue #261: these microsecond and millisecond values overflow i64 nanoseconds.
+        let elapsed = |tu: PolarsTimeUnit, vals: [i64; 2], reference: ReferenceTime| {
+            let col = Column::from(
+                Series::new("t".into(), &vals)
+                    .cast(&DataType::Datetime(tu, None))
+                    .unwrap(),
+            );
+            let df = DataFrame::new(2, vec![col]).unwrap();
+            let mut xf = TimeSince::new()
+                .columns(&["t"])
+                .reference(reference)
+                .unit(TimeUnit::Seconds);
+            xf.fit(df.clone()).unwrap();
+            let out = xf.transform(df).unwrap();
+            let secs = out
+                .column("t_since_seconds")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .clone();
+            [secs.get(0).unwrap(), secs.get(1).unwrap()]
+        };
+        let us = [10_000_000_000_000_000, 10_000_000_001_000_000];
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Microseconds, us, ReferenceTime::Min),
+            [0.0, 1.0]
+        );
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Microseconds, us, ReferenceTime::Max),
+            [-1.0, 0.0]
+        );
+        assert_eq!(
+            elapsed(
+                PolarsTimeUnit::Microseconds,
+                us,
+                ReferenceTime::Fixed(us[0])
+            ),
+            [0.0, 1.0]
+        );
+        let ms = [i64::MIN, i64::MIN + 1_000];
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Milliseconds, ms, ReferenceTime::Min),
+            [0.0, 1.0]
+        );
+        let ms = [i64::MAX - 1_000, i64::MAX];
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Milliseconds, ms, ReferenceTime::Max),
+            [-1.0, 0.0]
+        );
     }
 
     #[test]
