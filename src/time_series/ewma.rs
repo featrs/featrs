@@ -264,6 +264,7 @@ impl ExponentiallyWeightedMovingAverage {
         let mut evar = 0.0_f64;
         let mut esd: Option<f64> = None;
         let (sqrt_alpha, sqrt_keep) = (alpha.sqrt(), (1.0 - alpha).sqrt());
+        let sqrt_keep_alpha = sqrt_keep * sqrt_alpha;
 
         for &v in vals {
             match v {
@@ -316,13 +317,17 @@ impl ExponentiallyWeightedMovingAverage {
                                     }
                                 }
                                 if let Some(sd) = esd {
-                                    // sqrt of (1-α) * (var + α * d^2), without forming d^2.
-                                    esd = Some(if d.is_finite() {
-                                        sqrt_keep * sd.hypot(sqrt_alpha * d)
+                                    // sqrt of (1-α) * (var + α * d^2), without forming d^2;
+                                    // both terms are scaled first so hypot itself cannot overflow.
+                                    esd = Some(if d.is_nan() {
+                                        // hypot(inf, NaN) is inf; NaN must propagate.
+                                        f64::NAN
+                                    } else if d.is_finite() {
+                                        (sqrt_keep * sd).hypot(sqrt_keep_alpha * d)
                                     } else {
                                         // The deviation itself overflowed: work in halves.
                                         let half = x / 2.0 - emean / 2.0;
-                                        (sqrt_keep * (sd / 2.0).hypot(sqrt_alpha * half)) * 2.0
+                                        (sqrt_keep * (sd / 2.0)).hypot(sqrt_keep_alpha * half) * 2.0
                                     });
                                 }
                                 emean = new_mean;
@@ -721,6 +726,21 @@ mod tests {
         let var = ewm_stat(&[0.0, 4.0, 6.0], 0.5, EWMAStatistic::Var);
         close(var[1], 4.0);
         close(var[2], 0.5 * (4.0 + 0.5 * 16.0));
+        // Past the first fallback step: std2 = 1.7e308 and mean2 = 0, so
+        // std3 = sqrt(0.5 * (1 + 0.5)) * 1.7e308 and, with mean3 = 0.85e308,
+        // std4 = sqrt(0.5 * (0.75 + 0.5 * 0.25)) * 1.7e308.
+        let std = ewm_stat(&[-1.7e308, 1.7e308, 1.7e308, 0.0], 0.5, EWMAStatistic::Std);
+        close(std[2], 0.75_f64.sqrt() * 1.7e308);
+        close(std[3], 0.4375_f64.sqrt() * 1.7e308);
+    }
+
+    #[test]
+    fn test_nan_after_an_infinite_std_propagates() {
+        for stat in [EWMAStatistic::Var, EWMAStatistic::Std] {
+            let out = ewm_stat(&[0.0, f64::INFINITY, f64::NAN, 1.0], 0.5, stat);
+            assert_eq!(out[1], Some(f64::INFINITY));
+            assert!(out[2].unwrap().is_nan() && out[3].unwrap().is_nan());
+        }
     }
 
     #[test]
