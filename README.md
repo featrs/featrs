@@ -356,7 +356,7 @@ let y = df!("revenue" => &[100.0_f64, 120.0, 200.0, 220.0, 240.0])?;
 let mut enc = LeaveOneOutEncoder::new().alpha(1.0);
 enc.fit(x.clone(), y)?;
 
-// Training rows: each row's category mean excludes its own target; the smoothing prior is the global mean over all training targets.
+// Training rows: each row's category mean and smoothing prior both exclude its own target.
 let encoded = enc.transform(x)?;
 
 // Unseen rows: full-sample category means smoothed with alpha; unseen categories get the global mean.

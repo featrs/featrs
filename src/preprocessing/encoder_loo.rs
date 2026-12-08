@@ -25,17 +25,20 @@ use std::collections::HashMap;
 /// loo = (category_sum - y_i) / (category_n - 1)
 /// ```
 ///
-/// optionally smoothed toward the global target mean:
+/// optionally smoothed toward a prior, the mean of the usable targets of every
+/// **other** training row:
 ///
 /// ```text
-/// loo = ((category_sum - y_i) + alpha * global_mean) / ((category_n - 1) + alpha)
+/// prior_i = (global_sum - y_i) / (global_n - 1)
+/// loo = ((category_sum - y_i) + alpha * prior_i) / ((category_n - 1) + alpha)
 /// ```
 ///
 /// A row whose own target is null or non-finite never contributed to
 /// `category_sum`/`category_n` in the first place (such rows are skipped when
 /// the category statistics are accumulated), so there is no own value to
 /// subtract and the denominator is not decremented. Its leave-one-out set is
-/// exactly the `category_n` **other** usable rows and the smoothed encoding is:
+/// exactly the `category_n` **other** usable rows, its prior is the full
+/// `global_mean`, and the smoothed encoding is:
 ///
 /// ```text
 /// loo = (category_sum + alpha * global_mean) / (category_n + alpha)
@@ -44,8 +47,10 @@ use std::collections::HashMap;
 /// In every formula `category_sum` and `category_n` count only *usable*
 /// target rows (non-null and finite) within the row's category.
 ///
-/// Because the row's own target is excluded from its own statistic, LOO
-/// encoding does **not** leak the target into the training features (unlike
+/// Because the row's own target is excluded from both its category statistic
+/// and its prior, a training row's encoding does not depend on its own target
+/// at all, so LOO encoding does **not** leak the target into the training
+/// features (unlike
 /// [`TargetEncoder`](crate::preprocessing::encoder_target::TargetEncoder)).
 ///
 /// # Behaviour
@@ -53,7 +58,7 @@ use std::collections::HashMap;
 /// - [`fit`](FitSupervised::fit) is supervised: it takes the feature data and
 ///   a single-column `Float64` target. Every `String` column is encoded in
 ///   place as `Float64` (even a column with no usable target rows — its
-///   non-null values become the global mean); non-string columns pass through
+///   non-null values become their prior); non-string columns pass through
 ///   unchanged at their original position/dtype.
 /// - [`transform`](Transform::transform) accepts only the **exact training
 ///   frame** (the frame passed to [`fit`](FitSupervised::fit), or that frame
@@ -68,11 +73,14 @@ use std::collections::HashMap;
 ///   the full-sample per-category means explicitly.
 /// - A category with exactly one usable training row is a *singleton*: leaving
 ///   its single row out leaves `0 / 0`. In the training (leave-one-out) path
-///   that row is therefore encoded as the global target mean; in the
+///   that row is therefore encoded as its prior, the mean of the other usable
+///   targets. If the row holds the **only** usable target in the frame, every
+///   prior would be its own label, so its training encoding is null; in the
 ///   unseen-data path ([`transform_unseen`](LeaveOneOutEncoder::transform_unseen))
 ///   it is encoded with the smoothed full-sample mean (see `alpha`).
-/// - Categories seen at [`transform_unseen`](LeaveOneOutEncoder::transform_unseen)
-///   time but not during fit are encoded as the global target mean.
+/// - [`transform_unseen`](LeaveOneOutEncoder::transform_unseen) smooths toward
+///   the full-sample global target mean, and categories seen there but not
+///   during fit are encoded as that mean.
 /// - Null category values are preserved as null. Rows whose target value is
 ///   null or non-finite are excluded from the category statistics and from the
 ///   global mean; such a row is encoded from the remaining usable rows of its
@@ -147,7 +155,7 @@ impl LeaveOneOutEncoder {
     /// Set the smoothing strength (default: `0.0`).
     ///
     /// `alpha` must be finite and non-negative. Larger values pull every
-    /// encoding closer to the global target mean; `0.0` disables smoothing
+    /// encoding closer to the prior (see the type docs); `0.0` disables smoothing
     /// (pure per-category leave-one-out means). Invalid values are rejected at
     /// [`fit`](FitSupervised::fit) time with [`Error::InvalidInput`].
     pub fn alpha(mut self, a: f64) -> Self {
@@ -280,6 +288,42 @@ fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
     }
 }
 
+/// For each row, the mean and count of the usable (finite, non-null) targets of
+/// the OTHER rows with the same key. Running means of the rows before and after
+/// the row are combined, so the row's own target never enters the result:
+/// subtracting it from a full mean would let an extreme own value cancel the
+/// others away. Rows with a null key get `(0.0, 0)`.
+fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)> {
+    let running = |order: &mut dyn Iterator<Item = usize>| {
+        let mut state: HashMap<&str, (f64, u64)> = HashMap::new();
+        let mut out = vec![(0.0_f64, 0u64); ys.len()];
+        for i in order {
+            let Some(key) = keys[i] else { continue };
+            let entry = state.entry(key).or_insert((0.0, 0));
+            out[i] = *entry;
+            if let Some(v) = ys[i].filter(|v| v.is_finite()) {
+                entry.1 += 1;
+                entry.0 += scaled_difference(v, entry.0, entry.1 as f64);
+            }
+        }
+        out
+    };
+    let before = running(&mut (0..ys.len()));
+    let after = running(&mut (0..ys.len()).rev());
+    before
+        .into_iter()
+        .zip(after)
+        .map(|((m_b, n_b), (m_a, n_a))| match (n_b, n_a) {
+            (_, 0) => (m_b, n_b),
+            (0, _) => (m_a, n_a),
+            _ => {
+                let w = n_b as f64 / (n_b + n_a) as f64;
+                (w * m_b + (1.0 - w) * m_a, n_b + n_a)
+            }
+        })
+        .collect()
+}
+
 impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
     type Output = ();
 
@@ -364,6 +408,18 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             ));
         }
 
+        // Per-row prior for the training encodings: the mean of the OTHER usable
+        // targets. `None` marks the only usable target, for which no prior free
+        // of it exists. Rows without a usable target keep the full global mean.
+        let priors: Vec<Option<f64>> = means_of_others(&vec![Some(""); y_vals.len()], &y_vals)
+            .into_iter()
+            .zip(y_vals.iter())
+            .map(|((mean, n), opt)| match opt.filter(|v| v.is_finite()) {
+                None => Some(global_mean),
+                Some(_) => (n > 0).then_some(mean),
+            })
+            .collect();
+
         let mut names = Vec::new();
         let mut encodings = Vec::new();
         let mut loo_columns = Vec::new();
@@ -427,45 +483,43 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
 
             // Per-row leave-one-out encodings for the training data: exclude
             // each row's own target value (if usable) from its category's
-            // statistic. A singleton category (n == 1) leaves 0 / 0, so the
-            // row falls back to the global target mean.
+            // statistic AND from the global prior it is smoothed toward or
+            // falls back to. A singleton category (n == 1) leaves 0 / 0, so the
+            // row falls back to that leave-one-out global prior.
+            let keys: Vec<Option<&str>> = ca.iter().collect();
+            let others = means_of_others(&keys, &y_vals);
             let loo: ChunkedArray<Float64Type> = ca
                 .iter()
-                .zip(y_vals.iter())
-                .map(|(opt_cat, opt_y)| {
+                .zip(y_vals.iter().zip(priors.iter().zip(others.iter())))
+                .map(|(opt_cat, (opt_y, (prior, other)))| {
                     let cat = opt_cat?;
-                    let (mean, n) = stats.get(cat).copied().unwrap_or((global_mean, 0u64));
-                    // Number of usable rows left after excluding this row's own
-                    // target (rows with a null/non-finite target never counted).
-                    let n_excl = match opt_y.filter(|v| v.is_finite()) {
-                        Some(_) => n.saturating_sub(1),
-                        None => n,
+                    let own = opt_y.filter(|v| v.is_finite());
+                    // When this row holds the only usable target, no prior free of
+                    // it exists: the training encoding is null.
+                    let prior = (*prior)?;
+                    // Mean and count of the other usable rows of this category. A
+                    // row without a usable target never counted, so for it that is
+                    // the full category statistic.
+                    let (base, n_excl) = match own {
+                        Some(_) => *other,
+                        None => stats.get(cat).copied().unwrap_or((global_mean, 0u64)),
                     };
                     if n_excl >= 1 {
-                        // Mean of the leave-one-out set, computed without
-                        // forming an overflowing category sum or an
-                        // overflowing `mean - v` difference.
-                        let base = match opt_y.filter(|v| v.is_finite()) {
-                            Some(v) => (mean + scaled_difference(mean, v, n_excl as f64))
-                                .clamp(-f64::MAX, f64::MAX),
-                            None => mean,
-                        };
-                        // Smooth toward the global mean via a convex
-                        // combination (see the mapping above).
+                        // Smooth toward the prior via a convex combination (see
+                        // the mapping above).
                         let w = n_excl as f64 / (n_excl as f64 + self.alpha);
-                        let loo = w * base + (1.0 - w) * global_mean;
+                        let loo = w * base + (1.0 - w) * prior;
                         // The true leave-one-out mean of finite targets lies
                         // within [-f64::MAX, f64::MAX]. A non-finite result
                         // can only come from rounding past that bound, so
-                        // clamp it instead of collapsing the row to the
-                        // global mean.
+                        // clamp it instead of collapsing the row to the prior.
                         if loo.is_nan() {
-                            Some(global_mean)
+                            Some(prior)
                         } else {
                             Some(loo.clamp(-f64::MAX, f64::MAX))
                         }
                     } else {
-                        Some(global_mean)
+                        Some(prior)
                     }
                 })
                 .collect();
@@ -697,13 +751,52 @@ mod tests {
             .iter()
             .flatten()
             .collect();
-        // global = 5; row0: (10 - 0 + 2*5) / (1 + 2) = 20/3; row1: (10 - 10 + 10)/3 = 10/3
-        assert_relative_eq!(vals[0], 20.0 / 3.0, epsilon = 1e-12);
-        assert_relative_eq!(vals[1], 10.0 / 3.0, epsilon = 1e-12);
+        // The prior leaves the row out too: row0's prior is 10 and row1's is 0.
+        // row0: (10 - 0 + 2*10) / (1 + 2) = 10; row1: (10 - 10 + 2*0) / 3 = 0.
+        assert_relative_eq!(vals[0], 10.0, epsilon = 1e-12);
+        assert_relative_eq!(vals[1], 0.0, epsilon = 1e-12);
     }
 
     #[test]
-    fn test_singleton_category_falls_back_to_global_mean() {
+    fn test_a_row_encoding_ignores_its_own_target() {
+        // Issue #430: changing only row i's target, to another finite value, NaN
+        // or null, must not change row i's training encoding, singleton or not.
+        let encode = |cats: &[&str], ys: &[Option<f64>], alpha: f64| -> Vec<Option<f64>> {
+            let n = cats.len();
+            let x = DataFrame::new(n, vec![Column::from(Series::new("cat".into(), cats))]).unwrap();
+            let y = DataFrame::new(n, vec![Column::from(Series::new("y".into(), ys))]).unwrap();
+            let mut enc = LeaveOneOutEncoder::new().alpha(alpha);
+            enc.fit(x.clone(), y).unwrap();
+            let out = enc.transform(x).unwrap();
+            out.column("cat").unwrap().f64().unwrap().iter().collect()
+        };
+        let cases: [(&[&str], [f64; 4], f64); 3] = [
+            (&["a", "b", "b", "c"], [0.0, 10.0, 20.0, 40.0], 0.0),
+            (&["a", "a", "b", "b"], [0.0, 10.0, 20.0, 30.0], 2.0),
+            (&["a", "a", "a", "b"], [1e308, -1e308, 5.0, 7.0], 1.5),
+        ];
+        for (cats, base, alpha) in cases {
+            let ys: Vec<Option<f64>> = base.iter().copied().map(Some).collect();
+            let reference = encode(cats, &ys, alpha);
+            for i in 0..cats.len() {
+                for own in [Some(100.0), Some(-1e300), Some(f64::NAN), None] {
+                    let mut changed = ys.clone();
+                    changed[i] = own;
+                    let got = encode(cats, &changed, alpha)[i].unwrap();
+                    assert_relative_eq!(got, reference[i].unwrap(), max_relative = 1e-12);
+                }
+            }
+        }
+        // The issue's examples, now independent of the first row's target.
+        let ab = |y0| encode(&["a", "b"], &[Some(y0), Some(10.0)], 0.0)[0];
+        assert_eq!((ab(0.0), ab(100.0)), (Some(10.0), Some(10.0)));
+        let aab = |y0| encode(&["a", "a", "b"], &[Some(y0), Some(10.0), Some(20.0)], 2.0)[0];
+        assert_relative_eq!(aab(0.0).unwrap(), 40.0 / 3.0, epsilon = 1e-12);
+        assert_relative_eq!(aab(100.0).unwrap(), 40.0 / 3.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn test_only_usable_target_has_no_leave_one_out_prior() {
         let cat = Column::from(Series::new("cat".into(), &["a"]));
         let x = DataFrame::new(1, vec![cat]).unwrap();
         let target = Column::from(Series::new("y".into(), &[5.0_f64]));
@@ -711,18 +804,16 @@ mod tests {
 
         let mut enc = LeaveOneOutEncoder::new();
         enc.fit(x.clone(), y).unwrap();
-        let result = enc.transform(x).unwrap();
+        let result = enc.transform(x.clone()).unwrap();
 
-        let vals: Vec<f64> = result
-            .column("cat")
-            .unwrap()
-            .f64()
-            .unwrap()
-            .iter()
-            .flatten()
-            .collect();
-        // global_mean = 5; singleton row cannot leave out a usable row -> global_mean.
-        assert_relative_eq!(vals[0], 5.0, epsilon = 1e-12);
+        // The row holds the only usable target, so every prior would be its own
+        // label: the training encoding is null. Unseen data still gets the mean.
+        assert_eq!(result.column("cat").unwrap().f64().unwrap().get(0), None);
+        let unseen = enc.transform_unseen(x).unwrap();
+        assert_eq!(
+            unseen.column("cat").unwrap().f64().unwrap().get(0),
+            Some(5.0)
+        );
     }
 
     #[test]
@@ -825,13 +916,13 @@ mod tests {
             .iter()
             .flatten()
             .collect();
-        // global over usable (1, 0) = 0.5.
-        // "a": only row0 usable -> row0 singleton -> global = 0.5.
+        // Usable targets (1, 0). "a": only row0 usable -> singleton -> the mean
+        // of the other usable targets, 0.0.
         // row1 (null target, "a") not counted -> encoded from row0 -> 1.0.
-        // "b": singleton -> global = 0.5.
-        assert_relative_eq!(vals[0], 0.5, epsilon = 1e-12);
+        // "b": singleton -> the other usable target, 1.0.
+        assert_relative_eq!(vals[0], 0.0, epsilon = 1e-12);
         assert_relative_eq!(vals[1], 1.0, epsilon = 1e-12);
-        assert_relative_eq!(vals[2], 0.5, epsilon = 1e-12);
+        assert_relative_eq!(vals[2], 1.0, epsilon = 1e-12);
     }
 
     #[test]
@@ -869,12 +960,12 @@ mod tests {
         assert_relative_eq!(vals[1], 19.0 / 8.0, epsilon = 1e-12);
         // The usable-target rows still follow the classic (n-1+alpha) form.
         // row0: ((3-1) + 2*3.25) / (1+2) = 8.5/3 = 17/6.
-        assert_relative_eq!(vals[0], 17.0 / 6.0, epsilon = 1e-12);
-        // row2: ((3-2) + 2*3.25) / (1+2) = 7.5/3 = 2.5.
-        assert_relative_eq!(vals[2], 2.5, epsilon = 1e-12);
-        // rows 3,4: ((10-5) + 2*3.25) / (1+2) = 11.5/3 = 23/6.
-        assert_relative_eq!(vals[3], 23.0 / 6.0, epsilon = 1e-12);
-        assert_relative_eq!(vals[4], 23.0 / 6.0, epsilon = 1e-12);
+        assert_relative_eq!(vals[0], 10.0 / 3.0, epsilon = 1e-12);
+        // row2: prior (1+5+5)/3 = 11/3; ((3-2) + 2*11/3) / (1+2) = 25/9.
+        assert_relative_eq!(vals[2], 25.0 / 9.0, epsilon = 1e-12);
+        // rows 3,4: prior (1+2+5)/3 = 8/3; ((10-5) + 2*8/3) / (1+2) = 31/9.
+        assert_relative_eq!(vals[3], 31.0 / 9.0, epsilon = 1e-12);
+        assert_relative_eq!(vals[4], 31.0 / 9.0, epsilon = 1e-12);
     }
 
     #[test]
@@ -906,12 +997,12 @@ mod tests {
         // rows 2,3 ("q", null target): n=0 -> global-mean fallback (no panic).
         assert_relative_eq!(vals[2], 4.0, epsilon = 1e-12);
         assert_relative_eq!(vals[3], 4.0, epsilon = 1e-12);
-        // row0 ("a", target 1): ((4-1) + 1*4) / (1+1) = 7/2 = 3.5.
-        assert_relative_eq!(vals[0], 3.5, epsilon = 1e-12);
-        // row1 ("a", target 3): ((4-3) + 1*4) / (1+1) = 5/2 = 2.5.
-        assert_relative_eq!(vals[1], 2.5, epsilon = 1e-12);
-        // row4 ("b", singleton): n-1 = 0 -> global-mean fallback.
-        assert_relative_eq!(vals[4], 4.0, epsilon = 1e-12);
+        // row0 ("a", target 1): prior (3+8)/2 = 5.5; ((4-1) + 1*5.5) / (1+1) = 4.25.
+        assert_relative_eq!(vals[0], 4.25, epsilon = 1e-12);
+        // row1 ("a", target 3): prior (1+8)/2 = 4.5; ((4-3) + 1*4.5) / (1+1) = 2.75.
+        assert_relative_eq!(vals[1], 2.75, epsilon = 1e-12);
+        // row4 ("b", singleton): n-1 = 0 -> the prior without row4, (1+3)/2 = 2.
+        assert_relative_eq!(vals[4], 2.0, epsilon = 1e-12);
     }
 
     #[test]
@@ -975,15 +1066,16 @@ mod tests {
             .iter()
             .flatten()
             .collect();
-        // global = 2/3.
-        // c1 "a": sum=2,n=2. row0(1)-> (2-1)/1=1; row2(1)->1. c1 "b": singleton -> g.
-        // c2 "x": sum=1,n=2. row0(1)->(1-1)/1=0; row1(0)->(1-0)/1=1. c2 "y": singleton -> g.
+        // c1 "a": sum=2,n=2. row0(1)-> (2-1)/1=1; row2(1)->1.
+        // c1 "b": singleton -> mean of the other targets (1, 1) = 1.
+        // c2 "x": sum=1,n=2. row0(1)->(1-1)/1=0; row1(0)->(1-0)/1=1.
+        // c2 "y": singleton -> mean of the other targets (1, 0) = 0.5.
         assert_relative_eq!(c1_vals[0], 1.0, epsilon = 1e-12);
-        assert_relative_eq!(c1_vals[1], 2.0 / 3.0, epsilon = 1e-12);
+        assert_relative_eq!(c1_vals[1], 1.0, epsilon = 1e-12);
         assert_relative_eq!(c1_vals[2], 1.0, epsilon = 1e-12);
         assert_relative_eq!(c2_vals[0], 0.0, epsilon = 1e-12);
         assert_relative_eq!(c2_vals[1], 1.0, epsilon = 1e-12);
-        assert_relative_eq!(c2_vals[2], 2.0 / 3.0, epsilon = 1e-12);
+        assert_relative_eq!(c2_vals[2], 0.5, epsilon = 1e-12);
     }
 
     #[test]
@@ -1109,7 +1201,8 @@ mod tests {
 
         assert_eq!(result.column("cat_a").unwrap().dtype(), &DataType::Float64);
         assert_eq!(result.column("cat_b").unwrap().dtype(), &DataType::Float64);
-        // global = 5. cat_b has no usable stats -> all rows global mean; nulls preserved.
+        // Row 0 holds the only usable target, so it has no leave-one-out prior and
+        // is null in both columns. Row 1 (null target) gets the full mean, 5.
         let b_vals: Vec<Option<f64>> = result
             .column("cat_b")
             .unwrap()
@@ -1117,7 +1210,7 @@ mod tests {
             .unwrap()
             .iter()
             .collect();
-        assert_relative_eq!(b_vals[0].unwrap(), 5.0, epsilon = 1e-12);
+        assert_eq!(b_vals[0], None);
         assert_relative_eq!(b_vals[1].unwrap(), 5.0, epsilon = 1e-12);
     }
 
@@ -1269,15 +1362,16 @@ mod tests {
     #[test]
     fn test_same_sign_extreme_base_clamps_before_smoothing() {
         // With alpha = 1 the convex weight is 2/3. Clamping the base before
-        // smoothing keeps the global-mean term; clamping only the smoothed
-        // result would return MAX and discard it.
-        let cat = Column::from(Series::new("cat".into(), &["a", "a", "a"]));
-        let x = DataFrame::new(3, vec![cat]).unwrap();
+        // smoothing keeps the prior term; clamping only the smoothed result
+        // would return MAX and discard it. Row 2's prior is the mean of the
+        // other targets, (MAX + MAX + 0) / 3.
+        let cat = Column::from(Series::new("cat".into(), &["a", "a", "a", "b"]));
+        let x = DataFrame::new(4, vec![cat]).unwrap();
         let target = Column::from(Series::new(
             "y".into(),
-            &[f64::MAX, f64::MAX, 0.02 * f64::MAX],
+            &[f64::MAX, f64::MAX, 0.02 * f64::MAX, 0.0],
         ));
-        let y = DataFrame::new(3, vec![target]).unwrap();
+        let y = DataFrame::new(4, vec![target]).unwrap();
 
         let mut enc = LeaveOneOutEncoder::new().alpha(1.0);
         enc.fit(x.clone(), y).unwrap();
@@ -1290,7 +1384,7 @@ mod tests {
             .iter()
             .flatten()
             .collect();
-        let expected = (2.0 / 3.0) * f64::MAX + (1.0 / 3.0) * (f64::MAX / 3.0 * 2.02);
+        let expected = (2.0 / 3.0) * f64::MAX + (1.0 / 3.0) * (f64::MAX / 3.0 * 2.0);
         assert_relative_eq!(vals[2], expected, epsilon = f64::MAX * 1e-12);
     }
 

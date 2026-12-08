@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `LeaveOneOutEncoder` training encodings no longer depend on the row's own
+  target. The smoothing prior and the singleton fallback are now the mean of
+  the other rows' usable targets instead of the global mean over every row,
+  and both the prior and the category statistic are built from running means
+  of the other rows, so an extreme own value cannot cancel them away. A row
+  holding the only usable target in the frame is encoded as null.
+  `transform_unseen` is unchanged (#430).
 - `DataFrameTransformer` now requires `Send + Sync`. Custom pipeline steps
   using thread-local or otherwise non-thread-safe state must replace that state
   with thread-safe equivalents before they can be used as pipeline steps (#23).
