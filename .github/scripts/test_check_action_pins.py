@@ -95,6 +95,45 @@ class UnpinnedRefsTest(unittest.TestCase):
         )
         self.assertEqual(problems(workflow), [(4, TAG_PROBLEM)])
 
+    def test_quoted_string_over_several_lines(self):
+        workflow = (
+            "steps:\n"
+            '  - name: "Check the\n'
+            '      uses: example"\n'
+            "    run: echo ok\n"
+            "  - name: 'It''s\n"
+            "      { uses: example'\n"
+            "    uses: actions/checkout@v4\n"
+        )
+        self.assertEqual(problems(workflow), [(7, TAG_PROBLEM)])
+
+    def test_quoted_string_in_a_flow_mapping_over_several_lines(self):
+        workflow = (
+            "steps:\n"
+            '  - { name: "Check the\n'
+            '      uses: example", uses: actions/checkout@v4 }\n'
+        )
+        self.assertEqual(problems(workflow), [(3, TAG_PROBLEM)])
+
+    def test_quote_inside_a_plain_value(self):
+        # The quotes of `echo "it's` are text and open no string.
+        workflow = (
+            "steps:\n"
+            "  - run: echo \"it's\n"
+            "    uses: actions/checkout@v4\n"
+        )
+        self.assertEqual(problems(workflow), [(3, TAG_PROBLEM)])
+
+    def test_unclosed_quote_does_not_hide_later_keys(self):
+        # A missing closing quote: a line indented no further than the key
+        # cannot continue the string, so it is read as YAML.
+        workflow = (
+            "steps:\n"
+            '  - name: "Check out\n'
+            "    uses: actions/checkout@v4\n"
+        )
+        self.assertEqual(problems(workflow), [(3, TAG_PROBLEM)])
+
     def test_quoted_key_and_reference(self):
         workflow = 'steps:\n  - "uses": "actions/checkout@v4"\n'
         self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])

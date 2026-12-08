@@ -16,7 +16,8 @@ The files are read line by line, so the check needs only the runner's
 python3. It finds `uses` keys in block style and in flow collections
 (`- { uses: ... }`), quoted or not, also on the later lines of a flow
 collection that spans several lines, and it ignores the text of block scalars
-such as `run: |` and of quoted strings, where `uses:` is not a key. The
+such as `run: |` and of quoted strings, where `uses:` is not a key. A quoted
+string can continue on later lines that are indented beyond its key. The
 reference must be on the same line as its key: a `uses` key whose value
 starts on a later line, or is a block scalar, fails the check, because the
 line-by-line scan cannot read that value.
@@ -26,8 +27,13 @@ import pathlib
 import re
 import sys
 
-# A double- or single-quoted string.
-QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'""")
+# A double- or single-quoted string. In a single-quoted one, `''` is a quote.
+QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'(?!')""")
+# The rest of a string that an earlier line opened, up to its closing quote.
+STRING_END = {
+    '"': re.compile(r'(?:[^"\\]|\\.)*"'),
+    "'": re.compile(r"(?:[^']|'')*'(?!')"),
+}
 # Quoted text that holds no YAML structure, such as a quoted key or reference.
 WORD = re.compile(r"""[^\s{}\[\],#"']*""")
 # A comment: `#` at the start of a line or after whitespace.
@@ -42,6 +48,14 @@ FLOW_USES = re.compile(r"[\[{,]\s*uses\s*:\s*([^\s,}\]#]*)")
 BLOCK_SCALAR = re.compile(r"(?::|(?:^|\s)-)\s+[|>][-+1-9]*$")
 # The indentation and the list dashes before a key.
 PREFIX = re.compile(r"^( *)((?:-\s+)*)")
+# The start of a value in block style: after the indentation, any list dashes,
+# a key and its `:`, and properties such as an anchor or a tag.
+BLOCK_VALUE = re.compile(
+    r"""^ *(?:-\s+)*(?:(?:""|[^\s:#{\[\]"'][^:#]*?)\s*:\s+)?(?:[&!]\S*\s+)*"""
+)
+# A quote that starts a value inside a flow collection: after its `[` or `{`,
+# a `,`, or a `:` and a space. `""` is what unquote() leaves of a string.
+FLOW_QUOTE = re.compile(r"""(?:[\[{,]|:\s)\s*(?:[&!]\S*\s+)*(?=["'])(?!"")""")
 COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
@@ -56,6 +70,24 @@ def unquote(line):
         return text if WORD.fullmatch(text) else '""'
 
     return QUOTED.sub(replace, line)
+
+
+def opening_quote(code, in_flow):
+    """Return the index of a quote in `code` that opens a string the line
+    does not close, or -1.
+
+    unquote() has already replaced the strings that the line closes, so a
+    quote left at the start of a value opens a string that continues on the
+    next lines. A quote inside a plain value, as in `run: echo "it's`, is
+    text."""
+    start = BLOCK_VALUE.match(code).end()
+    first = code[start : start + 1]
+    if first in ('"', "'") and not code.startswith('""', start):
+        return start
+    if not in_flow and first not in ("{", "["):
+        return -1
+    match = FLOW_QUOTE.search(code, 0 if in_flow else start)
+    return match.end() if match else -1
 
 
 def block_scalar_column(code):
@@ -80,13 +112,41 @@ def unpinned_refs(path):
     # The number of flow collections (`{ ... }`, `[ ... ]`) still open at the
     # start of the line, so that keys on their continuation lines are found.
     flow_depth = 0
+    # The quote of a string that an earlier line opened and has not closed,
+    # and the column that the later lines of that string are indented beyond.
+    open_quote = None
+    string_column = 0
     for number, line in enumerate(lines, start=1):
         if block_column is not None:
             text = line.lstrip(" ")
             if not text.strip() or len(line) - len(text) > block_column:
                 continue
             block_column = None
+        indent, dashes = PREFIX.match(line).groups()
+        if open_quote:
+            text = line.lstrip(" ")
+            if text.strip() and len(line) - len(text) <= string_column:
+                # The string cannot continue on a line indented no further
+                # than its key, so a quote that was not closed does not hide
+                # the keys after it: read the line as YAML.
+                open_quote = None
+            else:
+                end = STRING_END[open_quote].match(line)
+                if not end:
+                    continue
+                # Read what follows the string, such as `, key: value }`.
+                line = "_" + line[end.end() :]
+                open_quote = None
         code = COMMENT.sub("", unquote(line)).rstrip()
+        quote = opening_quote(code, flow_depth > 0)
+        if quote >= 0:
+            open_quote = code[quote]
+            # After a key, the string continues on lines indented beyond
+            # the key; a string that starts the line, as in `- "text`,
+            # continues on lines indented as far as its quote.
+            column = len(indent) + len(dashes)
+            string_column = column - 1 if quote == column else column
+            code = code[:quote].rstrip()
         refs = []
         match = BLOCK_USES.match(code)
         if match:
