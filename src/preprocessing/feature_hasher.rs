@@ -10,7 +10,7 @@
 //! By default only the cell value is hashed, so the same value in two
 //! selected columns lands in the same bucket with the same sign. Call
 //! [`FeatureHasher::field_aware`] to hash the source column name together
-//! with the value and keep the columns apart.
+//! with the value, so the columns are hashed as separate features.
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
@@ -34,10 +34,12 @@ use std::hash::{Hash, Hasher};
 /// same output as a row with `color = "blue", size = "red"`, for any number of
 /// buckets. [`field_aware(true)`](Self::field_aware) adds the source column
 /// name to the hash key so equal values in different columns are separate
-/// features.
+/// features. They can still collide by chance, as any two features can, and
+/// always do when `n_features` is `1`.
 ///
-/// Field-aware hashing is opt-in because it changes the bucket and sign of
-/// every value, also when a single column is selected. Output produced with
+/// Field-aware hashing is opt-in because it changes the hash input of every
+/// value, and so can change its bucket and sign, also when a single column is
+/// selected. Output produced with
 /// and without it is not comparable, so a model trained on one must not be fed
 /// the other; refit downstream steps after switching the mode.
 ///
@@ -103,9 +105,10 @@ impl FeatureHasher {
     /// different features. When `false`, only the value is hashed and the
     /// column it came from is ignored.
     ///
-    /// Turning this on changes the bucket and sign of every value, so the
-    /// output is not comparable with output produced without it. Calling this
-    /// on a fitted hasher resets it; call `fit` again before `transform`.
+    /// Turning this on changes the hash input of every value, which can
+    /// change its bucket and sign, so the output is not comparable with
+    /// output produced without it. Calling this on a fitted hasher resets it;
+    /// call `fit` again before `transform`.
     pub fn field_aware(mut self, value: bool) -> Self {
         self.field_aware = value;
         self.fitted = false;
@@ -115,8 +118,8 @@ impl FeatureHasher {
     /// Map `s` to a `(bucket, sign)` pair. Two independent `DefaultHasher`
     /// instances (seeded differently) produce the index and the sign bit, so
     /// collisions across the two are uncorrelated. A `field` is hashed ahead
-    /// of the value in both, so the same value under two fields gives two
-    /// unrelated pairs.
+    /// of the value in both, so the same value under two fields is hashed
+    /// independently.
     fn hash_to_bucket(field: Option<&str>, s: &str, n: usize) -> (usize, f64) {
         let mut h_idx = DefaultHasher::new();
         0u8.hash(&mut h_idx);
