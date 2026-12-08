@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `DataFrameTransformer` now requires `Send + Sync`. Custom pipeline steps
+  using thread-local or otherwise non-thread-safe state must replace that state
+  with thread-safe equivalents before they can be used as pipeline steps (#23).
 - `util::replace_f64_column` and `util::replace_f64_column_opt` take an `op`
   argument after `who` and before the mapping closure, so their column errors
   can name the method that ran. **Migration:** pass `"transform"` from a forward
