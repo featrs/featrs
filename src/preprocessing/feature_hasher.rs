@@ -6,6 +6,11 @@
 //! (Weinberger et al. 2009): a second independent hash determines the sign
 //! (`+1.0` / `-1.0`) of each addition, so the expected value of every bucket
 //! is zero and collisions do not bias the mean.
+//!
+//! By default only the cell value is hashed, so the same value in two
+//! selected columns lands in the same bucket with the same sign. Call
+//! [`FeatureHasher::field_aware`] to hash the source column name together
+//! with the value and keep the columns apart.
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
@@ -20,6 +25,21 @@ use std::hash::{Hash, Hasher};
 /// hashes; the bucket is incremented by `sign` (`+1.0` or `-1.0`). This avoids
 /// storing a category mapping, works with unseen categories at transform time,
 /// and (unlike an unsigned trick) preserves a zero mean in expectation.
+///
+/// # Multiple columns
+///
+/// By default the hash key is the cell value alone. With several selected
+/// columns, the same value therefore maps to the same bucket and sign whichever
+/// column it comes from: a row with `color = "red", size = "blue"` gets the
+/// same output as a row with `color = "blue", size = "red"`, for any number of
+/// buckets. [`field_aware(true)`](Self::field_aware) adds the source column
+/// name to the hash key so equal values in different columns are separate
+/// features.
+///
+/// Field-aware hashing is opt-in because it changes the bucket and sign of
+/// every value, also when a single column is selected. Output produced with
+/// and without it is not comparable, so a model trained on one must not be fed
+/// the other; refit downstream steps after switching the mode.
 ///
 /// # Example
 ///
@@ -37,10 +57,29 @@ use std::hash::{Hash, Hasher};
 /// assert_eq!(hashed.width(), 10);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// Keeping two columns apart:
+///
+/// ```rust
+/// use featrs::preprocessing::feature_hasher::FeatureHasher;
+/// use featrs::traits::{Fit, Transform};
+/// use polars::prelude::{Column, DataFrame, NamedFrom, Series};
+///
+/// let color = Column::from(Series::new("color".into(), &["red", "blue"]));
+/// let size = Column::from(Series::new("size".into(), &["blue", "red"]));
+/// let df = DataFrame::new(2, vec![color, size])?;
+///
+/// let mut fh = FeatureHasher::new(&["color", "size"], 1024).field_aware(true);
+/// fh.fit(df.clone())?;
+/// let hashed = fh.transform(df)?;
+/// assert_eq!(hashed.width(), 1024);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct FeatureHasher {
     fitted: bool,
     columns: Vec<String>,
     n_features: usize,
+    field_aware: bool,
 }
 
 impl FeatureHasher {
@@ -54,20 +93,44 @@ impl FeatureHasher {
             fitted: false,
             columns: columns.iter().map(|s| s.to_string()).collect(),
             n_features,
+            field_aware: false,
         }
+    }
+
+    /// Hash the source column name together with each value (default `false`).
+    ///
+    /// When `true`, the same value in two selected columns is hashed as two
+    /// different features. When `false`, only the value is hashed and the
+    /// column it came from is ignored.
+    ///
+    /// Turning this on changes the bucket and sign of every value, so the
+    /// output is not comparable with output produced without it. Calling this
+    /// on a fitted hasher resets it; call `fit` again before `transform`.
+    pub fn field_aware(mut self, value: bool) -> Self {
+        self.field_aware = value;
+        self.fitted = false;
+        self
     }
 
     /// Map `s` to a `(bucket, sign)` pair. Two independent `DefaultHasher`
     /// instances (seeded differently) produce the index and the sign bit, so
-    /// collisions across the two are uncorrelated.
-    fn hash_to_bucket(s: &str, n: usize) -> (usize, f64) {
+    /// collisions across the two are uncorrelated. A `field` is hashed ahead
+    /// of the value in both, so the same value under two fields gives two
+    /// unrelated pairs.
+    fn hash_to_bucket(field: Option<&str>, s: &str, n: usize) -> (usize, f64) {
         let mut h_idx = DefaultHasher::new();
         0u8.hash(&mut h_idx);
+        if let Some(field) = field {
+            field.hash(&mut h_idx);
+        }
         s.hash(&mut h_idx);
         let idx = (h_idx.finish() as usize) % n;
 
         let mut h_sign = DefaultHasher::new();
         1u8.hash(&mut h_sign);
+        if let Some(field) = field {
+            field.hash(&mut h_sign);
+        }
         s.hash(&mut h_sign);
         let sign = if h_sign.finish() & 1 == 1 { 1.0 } else { -1.0 };
 
@@ -147,9 +210,10 @@ impl Transform<DataFrame> for FeatureHasher {
                     e
                 ))
             })?;
+            let field = self.field_aware.then_some(col.as_str());
             for (i, opt) in ca.iter().enumerate() {
                 if let Some(val) = opt {
-                    let (idx, sign) = Self::hash_to_bucket(val, self.n_features);
+                    let (idx, sign) = Self::hash_to_bucket(field, val, self.n_features);
                     buckets[idx][i] += sign;
                 }
             }
@@ -198,11 +262,11 @@ mod tests {
     #[test]
     fn test_hash_to_bucket_signed_and_deterministic() {
         for s in &["red", "blue", "green", "x", "y", "a very long category"] {
-            let (idx, sign) = FeatureHasher::hash_to_bucket(s, 64);
+            let (idx, sign) = FeatureHasher::hash_to_bucket(None, s, 64);
             assert!(idx < 64, "index out of range for '{s}'");
             assert!(sign == 1.0 || sign == -1.0, "sign must be ±1 for '{s}'");
             // Determinism: same input, same output.
-            let (idx2, sign2) = FeatureHasher::hash_to_bucket(s, 64);
+            let (idx2, sign2) = FeatureHasher::hash_to_bucket(None, s, 64);
             assert_eq!((idx, sign), (idx2, sign2));
         }
     }
@@ -285,6 +349,93 @@ mod tests {
             err.to_string().contains("empty DataFrame"),
             "error should mention the empty DataFrame, got: {err}"
         );
+        assert!(matches!(fh.transform(df), Err(Error::NotFitted(_))));
+    }
+
+    fn swapped_df() -> DataFrame {
+        let color = Column::from(Series::new("color".into(), &["red", "blue"]));
+        let size = Column::from(Series::new("size".into(), &["blue", "red"]));
+        DataFrame::new(2, vec![color, size]).unwrap()
+    }
+
+    /// Bucket values of one output row.
+    fn row(df: &DataFrame, i: usize) -> Vec<f64> {
+        df.columns()
+            .iter()
+            .map(|c| c.as_materialized_series().f64().unwrap().get(i).unwrap())
+            .collect()
+    }
+
+    /// Field-aware hashing tells apart two rows that hold the same values in
+    /// swapped columns (regression test for issue #428).
+    #[test]
+    fn test_field_aware_distinguishes_swapped_columns() {
+        let df = swapped_df();
+        let mut fh = FeatureHasher::new(&["color", "size"], 1024).field_aware(true);
+        fh.fit(df.clone()).unwrap();
+        let result = fh.transform(df).unwrap();
+
+        assert_eq!(result.width(), 1024);
+        assert_ne!(row(&result, 0), row(&result, 1));
+        // Four (column, value) pairs, each contributing one signed unit per row.
+        for i in 0..2 {
+            let weight: f64 = row(&result, i).iter().map(|v| v.abs()).sum();
+            assert_eq!(weight, 2.0, "row {i}");
+        }
+
+        // Deterministic across hashers.
+        let mut again = FeatureHasher::new(&["color", "size"], 1024).field_aware(true);
+        again.fit(swapped_df()).unwrap();
+        let repeated = again.transform(swapped_df()).unwrap();
+        assert_eq!(row(&result, 0), row(&repeated, 0));
+        assert_eq!(row(&result, 1), row(&repeated, 1));
+    }
+
+    /// The default stays value-only: the column a value comes from does not
+    /// change its bucket, so swapped rows hash identically.
+    #[test]
+    fn test_default_hashes_value_only_across_columns() {
+        let df = swapped_df();
+        let mut fh = FeatureHasher::new(&["color", "size"], 1024);
+        fh.fit(df.clone()).unwrap();
+        let result = fh.transform(df.clone()).unwrap();
+        assert_eq!(row(&result, 0), row(&result, 1));
+
+        let mut explicit = FeatureHasher::new(&["color", "size"], 1024).field_aware(false);
+        explicit.fit(df.clone()).unwrap();
+        let same = explicit.transform(df).unwrap();
+        assert_eq!(row(&result, 0), row(&same, 0));
+    }
+
+    /// With one column, the default output does not depend on the column name,
+    /// while the field-aware output does.
+    #[test]
+    fn test_single_column_field_aware_depends_on_column_name() {
+        let values = ["red", "blue", "green", "red"];
+        let hash = |name: &str, field_aware: bool| {
+            let c = Column::from(Series::new(name.into(), &values));
+            let df = DataFrame::new(4, vec![c]).unwrap();
+            let mut fh = FeatureHasher::new(&[name], 1024).field_aware(field_aware);
+            fh.fit(df.clone()).unwrap();
+            let out = fh.transform(df).unwrap();
+            (0..4).map(|i| row(&out, i)).collect::<Vec<_>>()
+        };
+
+        assert_eq!(hash("color", false), hash("size", false));
+        assert_ne!(hash("color", true), hash("size", true));
+        // Equal values in one column still share a bucket.
+        let aware = hash("color", true);
+        assert_eq!(aware[0], aware[3]);
+    }
+
+    /// `field_aware` on a fitted hasher resets it, so the mode cannot change
+    /// between `fit` and `transform`.
+    #[test]
+    fn test_field_aware_after_fit_requires_refit() {
+        let df = swapped_df();
+        let mut fh = FeatureHasher::new(&["color", "size"], 8);
+        fh.fit(df.clone()).unwrap();
+        let fh = fh.field_aware(true);
         assert!(matches!(fh.transform(df), Err(Error::NotFitted(_))));
     }
 }

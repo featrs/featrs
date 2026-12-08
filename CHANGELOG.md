@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aggregation, and the statistics kernels the scalers rely on, with hand loops
   and Polars kernels measured side by side (#21). The default profile divides
   every row count by ten; `FEATRS_BENCH_PROFILE=full` runs the larger sizes.
+- `FeatureHasher::field_aware(true)` hashes the source column name together
+  with each value, so the same value in two selected columns no longer shares
+  a bucket and sign, and rows with values swapped between columns get
+  different output. The default is unchanged (value-only hashing), so existing
+  hashes and fitted pipelines are not affected; field-aware output is not
+  comparable with the default output (#428).
 
 ### Changed
 
