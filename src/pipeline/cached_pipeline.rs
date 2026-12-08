@@ -21,10 +21,10 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
-use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
 
 /// Number of cached inputs a [`CachedPipeline`] starts with.
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 16;
@@ -101,12 +101,9 @@ pub struct CachedPipeline {
     /// Per-input cache: key → the output of every step, in step order.
     ///
     /// [`Transform::transform`] takes `&self`, so recording an entry needs
-    /// interior mutability. Borrows are confined to a single look-up or insert
-    /// and no transformer runs while the cache is borrowed, so the `RefCell`
-    /// cannot panic. Sharing one cache across threads is out of scope, and the
-    /// wrapper is neither `Send` nor `Sync` anyway: the boxes in the wrapped
-    /// [`Pipeline`] carry no `Send` bound.
-    cache: RefCell<Cache>,
+    /// interior mutability. The lock is held only for cache operations, never
+    /// while a transformer runs.
+    cache: Mutex<Cache>,
     /// Upper bound on cached inputs; `0` disables caching.
     max_cache_entries: usize,
     /// Whether the wrapped pipeline has been fitted.
@@ -118,7 +115,7 @@ impl CachedPipeline {
     pub fn new(inner: Pipeline) -> Self {
         Self {
             inner: Some(inner),
-            cache: RefCell::new(Cache::default()),
+            cache: Mutex::new(Cache::default()),
             max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
             fitted: false,
         }
@@ -130,13 +127,13 @@ impl CachedPipeline {
     /// dropped.
     pub fn max_cache_entries(mut self, n: usize) -> Self {
         self.max_cache_entries = n;
-        self.cache.borrow_mut().truncate_to(n);
+        self.cache.lock().unwrap().truncate_to(n);
         self
     }
 
     /// Number of inputs currently cached.
     pub fn cache_size(&self) -> usize {
-        self.cache.borrow().entries.len()
+        self.cache.lock().unwrap().entries.len()
     }
 
     /// Drop every cached entry.
@@ -146,7 +143,7 @@ impl CachedPipeline {
     /// produced by an in-place edit or is simply another frame of that shape:
     /// the key cannot see value changes, so the old entry would keep answering.
     pub fn clear_cache(&mut self) {
-        self.cache.borrow_mut().clear();
+        self.cache.lock().unwrap().clear();
     }
 
     /// The wrapped pipeline, or [`Error::InvalidInput`] for a [`Default`] value.
@@ -198,7 +195,7 @@ impl Default for CachedPipeline {
     fn default() -> Self {
         Self {
             inner: None,
-            cache: RefCell::new(Cache::default()),
+            cache: Mutex::new(Cache::default()),
             max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
             fitted: false,
         }
@@ -256,7 +253,7 @@ impl Fit<DataFrame> for CachedPipeline {
         // Reset first: a failed re-fit must leave neither a stale fitted flag
         // nor entries computed by the previous fit.
         self.fitted = false;
-        self.cache.borrow_mut().clear();
+        self.cache.lock().unwrap().clear();
         // The missing pipeline is reported before the frame is validated, so a
         // `Default` value reports what is actually wrong with it.
         let inner = self.inner.as_mut().ok_or_else(no_pipeline_error)?;
@@ -273,7 +270,7 @@ impl Transform<DataFrame> for CachedPipeline {
     /// Transform `x`, replaying a cached input when one matches its key.
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
         let key = self.prepare(&x)?;
-        if let Some(final_output) = self.cache.borrow().final_output(key) {
+        if let Some(final_output) = self.cache.lock().unwrap().final_output(key) {
             return Ok(final_output);
         }
 
@@ -288,7 +285,8 @@ impl Transform<DataFrame> for CachedPipeline {
             }
         };
         self.cache
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert(key, outputs, self.max_cache_entries);
         Ok(output)
     }
@@ -466,6 +464,22 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_transforms_share_the_cache() {
+        let (mut cp, _) = counting_pipeline();
+        cp.fit(f64_frame(&[1.0])).unwrap();
+        std::thread::scope(|scope| {
+            for size in 1..=8 {
+                let cp = &cp;
+                scope.spawn(move || {
+                    let input = f64_frame(&vec![1.0; size]);
+                    assert_frames_equal(&cp.transform(input.clone()).unwrap(), &input);
+                });
+            }
+        });
+        assert_eq!(cp.cache_size(), 8);
+    }
+
+    #[test]
     fn test_different_row_count_misses() {
         let (mut cp, runs) = counting_pipeline();
         let df = f64_frame(&[1.0, 2.0, 3.0]);
@@ -612,7 +626,7 @@ mod tests {
         cp.fit(df.clone()).unwrap();
         let result = cp.transform(df.clone()).unwrap();
 
-        let cache = cp.cache.borrow();
+        let cache = cp.cache.lock().unwrap();
         let steps = cache.entries.values().next().unwrap();
         assert_eq!(steps.len(), 2, "one cached frame per step");
         assert!(
