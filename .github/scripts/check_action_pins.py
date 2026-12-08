@@ -16,7 +16,9 @@ The files are read line by line, so the check needs only the runner's
 python3. It finds `uses` keys in block style and in flow mappings
 (`- { uses: ... }`), quoted or not, and it ignores the text of block scalars
 such as `run: |` and of quoted strings, where `uses:` is not a key. The
-reference must be on the same line as its key.
+reference must be on the same line as its key: a `uses` key whose value
+starts on a later line, or is a block scalar, fails the check, because the
+line-by-line scan cannot read that value.
 """
 
 import pathlib
@@ -29,10 +31,11 @@ QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'""")
 WORD = re.compile(r"""[^\s{}\[\],#"']*""")
 # A comment: `#` at the start of a line or after whitespace.
 COMMENT = re.compile(r"(?:^|\s)#.*")
-# A `uses` key in block style, after any list dashes, and its value.
-BLOCK_USES = re.compile(r"^\s*(?:-\s+)*uses\s*:\s*([^\s,}\]#]+)")
-# A `uses` key inside a flow mapping, after its `{` or a `,`.
-FLOW_USES = re.compile(r"[{,]\s*uses\s*:\s*([^\s,}\]#]+)")
+# A `uses` key in block style, after any list dashes, and its value, which is
+# empty when the value does not start on the key's line.
+BLOCK_USES = re.compile(r"^\s*(?:-\s+)*uses\s*:\s*([^\s,}\]#]*)")
+# A `uses` key inside a flow mapping, after its `{` or a `,`, and its value.
+FLOW_USES = re.compile(r"[{,]\s*uses\s*:\s*([^\s,}\]#]*)")
 # A line whose value starts a block scalar: `key: |`, `key: >-`, `- |`.
 BLOCK_SCALAR = re.compile(r"(?::|(?:^|\s)-)\s+[|>][-+1-9]*$")
 # The indentation and the list dashes before a key.
@@ -68,7 +71,8 @@ def block_scalar_column(code):
 
 
 def unpinned_refs(path):
-    """Yield (line number, reference, expected pin) for each mutable `uses`."""
+    """Yield (line number, problem) for each `uses` whose reference can move
+    or is not on the same line as its key."""
     lines = path.read_text(encoding="utf-8").splitlines()
     block_column = None
     for number, line in enumerate(lines, start=1):
@@ -85,13 +89,18 @@ def unpinned_refs(path):
         if "{" in code:
             refs.extend(flow.group(1) for flow in FLOW_USES.finditer(code))
         for ref in refs:
-            if ref.startswith("./"):
+            if not ref or ref.startswith(("|", ">")):
+                yield number, (
+                    "uses has no reference on its own line; write the pinned "
+                    "reference on the same line as the key"
+                )
+            elif ref.startswith("./"):
                 continue
-            if ref.startswith("docker://"):
+            elif ref.startswith("docker://"):
                 if not IMAGE_DIGEST.search(ref):
-                    yield number, ref, "a sha256 image digest"
+                    yield number, f"{ref} is not pinned to a sha256 image digest"
             elif not COMMIT_SHA.search(ref):
-                yield number, ref, "a full-length commit SHA"
+                yield number, f"{ref} is not pinned to a full-length commit SHA"
         block_column = block_scalar_column(code)
 
 
@@ -113,14 +122,15 @@ def main(args):
     files = list(yaml_files(paths))
     failures = 0
     for path in files:
-        for number, ref, pin in unpinned_refs(path):
-            print(f"{path}:{number}: {ref} is not pinned to {pin}")
+        for number, problem in unpinned_refs(path):
+            print(f"{path}:{number}: {problem}")
             failures += 1
     if failures:
         print(
-            f"{failures} reference(s) use a tag or branch that can move. Pin "
-            "each one to a full-length commit SHA and keep the release in a "
-            "comment, for example: uses: actions/checkout@<sha> # v4.4.0"
+            f"{failures} reference(s) are not pinned on their line. Pin each "
+            "one to a full-length commit SHA on the same line as its `uses` "
+            "key and keep the release in a comment, for example: "
+            "uses: actions/checkout@<sha> # v4.4.0"
         )
         return 1
     print(f"Checked {len(files)} file(s): every external reference is pinned.")

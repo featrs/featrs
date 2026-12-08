@@ -51,6 +51,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test the pin check
+        run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py"
+
       - name: Check action pins
         run: python3 .github/scripts/check_action_pins.py
 

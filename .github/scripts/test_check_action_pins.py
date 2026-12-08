@@ -1,0 +1,108 @@
+"""Tests for check_action_pins.py.
+
+Run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py"
+"""
+
+import contextlib
+import io
+import pathlib
+import tempfile
+import unittest
+
+import check_action_pins
+
+SHA = "11d5960a326750d5838078e36cf38b85af677262"
+DIGEST = "sha256:" + "0" * 64
+TAG_PROBLEM = "actions/checkout@v4 is not pinned to a full-length commit SHA"
+NOT_ON_LINE = (
+    "uses has no reference on its own line; write the pinned reference on "
+    "the same line as the key"
+)
+
+
+def problems(workflow):
+    """Return what the check reports for one workflow file."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory, "workflow.yml")
+        path.write_text(workflow, encoding="utf-8")
+        return list(check_action_pins.unpinned_refs(path))
+
+
+class UnpinnedRefsTest(unittest.TestCase):
+    def test_sha_on_the_key_line_passes(self):
+        workflow = f"steps:\n  - uses: actions/checkout@{SHA} # v4.4.0\n"
+        self.assertEqual(problems(workflow), [])
+
+    def test_tag_on_the_key_line_fails(self):
+        workflow = "steps:\n  - uses: actions/checkout@v4\n"
+        self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])
+
+    def test_tag_on_the_next_line_fails(self):
+        workflow = "steps:\n  - uses:\n      actions/checkout@v4\n"
+        self.assertEqual(problems(workflow), [(2, NOT_ON_LINE)])
+
+    def test_sha_on_the_next_line_fails_closed(self):
+        # Valid YAML, but the line-by-line scan cannot read the value.
+        workflow = f"steps:\n  - uses:\n      actions/checkout@{SHA}\n"
+        self.assertEqual(problems(workflow), [(2, NOT_ON_LINE)])
+
+    def test_block_scalar_value_fails_closed(self):
+        workflow = f"steps:\n  - uses: >-\n      actions/checkout@{SHA}\n"
+        self.assertEqual(problems(workflow), [(2, NOT_ON_LINE)])
+
+    def test_flow_mapping_value_on_the_next_line_fails(self):
+        workflow = "steps:\n  - { uses:\n      actions/checkout@v4 }\n"
+        self.assertEqual(problems(workflow), [(2, NOT_ON_LINE)])
+
+    def test_flow_mapping_on_one_line(self):
+        workflow = (
+            "steps:\n"
+            "  - { uses: actions/checkout@v4 }\n"
+            f"  - {{ name: Check out, uses: actions/checkout@{SHA} }}\n"
+        )
+        self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])
+
+    def test_quoted_key_and_reference(self):
+        workflow = 'steps:\n  - "uses": "actions/checkout@v4"\n'
+        self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])
+
+    def test_block_scalar_text_is_not_a_key(self):
+        workflow = (
+            "steps:\n"
+            "  - run: |\n"
+            "      uses:\n"
+            "      uses: actions/checkout@v4\n"
+        )
+        self.assertEqual(problems(workflow), [])
+
+    def test_local_and_docker_references(self):
+        workflow = (
+            "steps:\n"
+            "  - uses: ./.github/actions/setup\n"
+            f"  - uses: docker://alpine@{DIGEST}\n"
+            "  - uses: docker://alpine:3.20\n"
+        )
+        self.assertEqual(
+            problems(workflow),
+            [(4, "docker://alpine:3.20 is not pinned to a sha256 image digest")],
+        )
+
+
+class MainTest(unittest.TestCase):
+    def test_exit_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pinned = pathlib.Path(directory, "pinned.yml")
+            pinned.write_text(
+                f"steps:\n  - uses: actions/checkout@{SHA}\n", encoding="utf-8"
+            )
+            pathlib.Path(directory, "next-line.yml").write_text(
+                "steps:\n  - uses:\n      actions/checkout@v4\n", encoding="utf-8"
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(check_action_pins.main([str(pinned)]), 0)
+                self.assertEqual(check_action_pins.main([directory]), 1)
+            self.assertIn("next-line.yml:2: " + NOT_ON_LINE, output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
