@@ -247,6 +247,20 @@ impl FeatureNamesOut for Binarizer {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        #[test]
+        fn prop_binary_output(df in crate::property_test_support::any_dataframe(1usize..4, 1usize..30), threshold in -100.0f64..100.0) {
+            let mut b = Binarizer::new(threshold);
+            b.fit(df.clone()).unwrap();
+            let out = b.transform(df).unwrap();
+            for col in out.columns() {
+                for v in col.f64().unwrap().iter().flatten() {
+                    proptest::prop_assert!(v == 0.0 || v == 1.0);
+                }
+            }
+        }
+    }
+
     use super::*;
     use approx::assert_relative_eq;
     use polars::prelude::AnyValue;

@@ -21,6 +21,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use std::collections::HashSet;
+
 use polars::prelude::*;
 
 use crate::traits::FeatureNamesOut;
@@ -108,13 +110,22 @@ impl LogTransformer {
     /// When omitted, the transformer auto-discovers all `Float64` columns
     /// at [`fit`](Fit::fit) time.
     ///
+    /// Repeated names are treated as one selection, in first-occurrence order.
+    ///
     /// Each column must exist in the frame passed to `fit` and have dtype
     /// `Float64`; otherwise `fit` returns [`Error::InvalidInput`].
     ///
     /// Calling this after [`fit`](Fit::fit) clears the fitted state, so the
     /// transformer must be refit before use.
     pub fn columns(mut self, cols: &[&str]) -> Self {
-        self.columns = Some(cols.iter().map(|s| s.to_string()).collect());
+        let mut seen = HashSet::new();
+        self.columns = Some(
+            cols.iter()
+                .copied()
+                .filter(|name| seen.insert(*name))
+                .map(str::to_owned)
+                .collect(),
+        );
         self.reset_fit();
         self
     }
@@ -522,6 +533,22 @@ mod tests {
         let out: Vec<f64> = ca.iter().flatten().collect();
         assert_relative_eq!(out[0], 0.0, epsilon = 1e-12);
         assert_relative_eq!(out[1], 1.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn duplicate_columns_are_transformed_once() {
+        let input = E * E;
+        let df = DataFrame::new(1, vec![Series::new("x".into(), &[input]).into()]).unwrap();
+        let mut transformer = LogTransformer::new()
+            .method(LogMethod::Ln)
+            .columns(&["x", "x"]);
+
+        transformer.fit(df.clone()).unwrap();
+        let logged = transformer.transform(df).unwrap();
+        assert_relative_eq!(column_values(&logged, "x")[0], 2.0, epsilon = 1e-12);
+
+        let restored = transformer.inverse_transform(logged).unwrap();
+        assert_relative_eq!(column_values(&restored, "x")[0], input, epsilon = 1e-12);
     }
 
     #[test]
