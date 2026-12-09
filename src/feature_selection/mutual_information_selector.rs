@@ -12,6 +12,7 @@ use crate::traits::{Error, FitSupervised, Result, Transform};
 use crate::util::require_f64_columns;
 use polars::prelude::*;
 use statrs::function::gamma::digamma;
+use std::collections::HashMap;
 
 /// Whether the target of [`MutualInformationSelector`] is discrete or
 /// continuous.
@@ -343,7 +344,12 @@ impl Transform<DataFrame> for MutualInformationSelector {
 /// A feature or target that never changes, and a feature with fewer than two
 /// usable rows, is scored `0.0`.
 fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 {
-    // Singleton-label rows go first, so the range the feature is scaled by and
+    // A feature or target that never changes stays constant on any subset of
+    // its rows, so it is scored before singleton labels are counted.
+    if is_constant(pairs, |&(x, _)| x) || is_constant(pairs, |&(_, y)| y) {
+        return 0.0;
+    }
+    // Singleton-label rows go next, so the range the feature is scaled by and
     // every count in the estimate come from the same rows.
     let eligible;
     let pairs = match task {
@@ -384,11 +390,31 @@ fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 
     }
 }
 
+/// Whether one coordinate of `pairs` takes the same value in every row.
+fn is_constant(pairs: &[(f64, f64)], coordinate: fn(&(f64, f64)) -> f64) -> bool {
+    let mut values = pairs.iter().map(coordinate);
+    match values.next() {
+        Some(first) => values.all(|value| value == first),
+        None => true,
+    }
+}
+
+/// The key two labels share exactly when they compare equal: usable labels
+/// are finite, and adding `0.0` turns `-0.0` into `0.0`.
+fn label_key(label: f64) -> u64 {
+    (label + 0.0).to_bits()
+}
+
 /// The `(feature, label)` pairs whose label occurs at least twice, in order.
+/// Labels are counted once, so this is linear in the number of rows.
 fn without_singleton_labels(pairs: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for &(_, label) in pairs {
+        *counts.entry(label_key(label)).or_insert(0) += 1;
+    }
     pairs
         .iter()
-        .filter(|&&(_, label)| pairs.iter().filter(|&&(_, other)| other == label).count() >= 2)
+        .filter(|&&(_, label)| counts[&label_key(label)] >= 2)
         .copied()
         .collect()
 }
@@ -1324,6 +1350,49 @@ mod tests {
         );
 
         assert_eq!(score_of(&mi, "f"), 0.0);
+    }
+
+    #[test]
+    fn test_signed_zero_labels_are_one_label() {
+        // `-0.0 == 0.0`, so a `-0.0` row shares its label with the `0.0` rows
+        // and is scored rather than dropped as a singleton.
+        let feature = [1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 2.5];
+        let mixed = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -0.0];
+        let plain = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
+        let score = |labels: &[f64]| {
+            let features = DataFrame::new(7, vec![col("f", &feature)]).unwrap();
+            score_of(
+                &fitted(
+                    MutualInformationSelector::new(),
+                    features,
+                    target_of(labels),
+                ),
+                "f",
+            )
+        };
+
+        assert!(score(&plain) > 0.5);
+        assert_eq!(score(&mixed), score(&plain));
+        assert_eq!(
+            without_singleton_labels(&[(1.0, -0.0), (2.0, 0.0)]).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_constant_inputs_score_zero_on_many_unique_labels() {
+        // A constant feature, or a target with no repeated label, over many
+        // rows: both score zero, and before singleton labels are counted.
+        let n = 200_000;
+        let labels: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let pairs: Vec<(f64, f64)> = labels.iter().map(|&y| (5.0, y)).collect();
+        assert_eq!(score_feature(&pairs, MITask::Classification, 3), 0.0);
+
+        let one_label: Vec<(f64, f64)> = labels.iter().map(|&x| (x, 1.0)).collect();
+        assert_eq!(score_feature(&one_label, MITask::Classification, 3), 0.0);
+
+        let unique: Vec<(f64, f64)> = labels.iter().map(|&y| (y.sin(), y)).collect();
+        assert_eq!(score_feature(&unique, MITask::Classification, 3), 0.0);
     }
 
     #[test]
