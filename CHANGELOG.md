@@ -68,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `AutoPipeline::transform` rejects feature columns in a different order than
+  at fit instead of passing them through reordered, and
+  `AutoPipeline::feature_names_out` rejects missing, unexpected, duplicate, or
+  reordered feature columns the same way `transform` does instead of reporting
+  names for an input `transform` would refuse (#439).
 - `LazyPipeline::fit` and `fit_lazy` reject an intermediate step whose eager
   `transform` changes the row count or returns a `DataFrame` with 0 columns,
   matching `Pipeline::fit`. The error names the offending step, and a failed
