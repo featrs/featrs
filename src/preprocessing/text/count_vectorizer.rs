@@ -295,7 +295,9 @@ fn for_each_term(
             .filter(|token| !token.is_empty() && !stop_words.contains(*token))
             .collect(),
     };
+    // Whitespace tokens never contain a space, so only regex tokens are checked.
     if hi >= 2
+        && regex.is_some()
         && let Some(token) = tokens.iter().find(|token| token.contains(' '))
     {
         return Err(Error::InvalidInput(format!(
