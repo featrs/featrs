@@ -309,7 +309,8 @@ impl ExponentiallyWeightedMovingAverage {
                                 let new_mean = alpha * x + (1.0 - alpha) * emean;
                                 let d = x - emean;
                                 if esd.is_none() {
-                                    let next = (1.0 - alpha) * (evar + alpha * d * d);
+                                    // Same expression as before the fallback existed, bit for bit.
+                                    let next = (1.0 - alpha) * (evar + alpha * (d * d));
                                     if next.is_finite() {
                                         evar = next;
                                     } else {
@@ -732,6 +733,19 @@ mod tests {
         let std = ewm_stat(&[-1.7e308, 1.7e308, 1.7e308, 0.0], 0.5, EWMAStatistic::Std);
         close(std[2], 0.75_f64.sqrt() * 1.7e308);
         close(std[3], 0.4375_f64.sqrt() * 1.7e308);
+    }
+
+    #[test]
+    fn test_finite_variance_keeps_the_original_multiplication_order() {
+        // alpha * (d * d) and (alpha * d) * d differ in the last bit here.
+        assert_eq!(
+            ewm_stat(
+                &[0.0, 3.149450053145106],
+                0.4745706786885481,
+                EWMAStatistic::Var
+            )[1],
+            Some(2.473344761126443)
+        );
     }
 
     #[test]
