@@ -156,17 +156,118 @@ pub trait Transform<X> {
 
 /// Convenience trait for types that implement both [`Fit`] and [`Transform`].
 ///
-/// Automatically implemented for any type satisfying both bounds. Provides a
-/// default [`fit_transform`](FitTransform::fit_transform) equivalent to
-/// `fit(X)` followed by `transform(X)`; types may override it with an optimized
-/// single-pass implementation. Also enables type erasure via
-/// [`Box<dyn DataFrameTransformer>`](crate::pipeline::DataFrameTransformer).
+/// Implemented for every type that satisfies both bounds: the blanket impl
+/// below is the only implementation of this trait, so a type cannot provide its
+/// own. [`fit_transform`](FitTransform::fit_transform) is therefore always the
+/// default body below, `fit(X)` followed by `transform(X)`, and it needs
+/// `X: Clone` because the same input is handed to both calls.
+///
+/// # Single-pass implementations
+///
+/// The blanket impl covers every `T: Fit<X> + Transform<X>`, so a downstream
+/// `impl FitTransform<X> for MyType` is a conflicting implementation and does
+/// not compile:
+///
+/// ```rust,compile_fail
+/// use featrs::Result;
+/// use featrs::traits::{Fit, FitTransform, Transform};
+/// use polars::prelude::DataFrame;
+///
+/// struct MyType;
+///
+/// impl Fit<DataFrame> for MyType {
+///     type Output = ();
+///     fn fit(&mut self, _x: DataFrame) -> Result<()> {
+///         Ok(())
+///     }
+/// }
+///
+/// impl Transform<DataFrame> for MyType {
+///     type Output = DataFrame;
+///     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+///         Ok(x)
+///     }
+/// }
+///
+/// // error[E0119]: conflicting implementations of trait `FitTransform<DataFrame>`
+/// // for type `MyType`
+/// impl FitTransform<DataFrame> for MyType {
+///     fn fit_transform(&mut self, x: DataFrame) -> Result<DataFrame> {
+///         self.fit(x.clone())?;
+///         self.transform(x)
+///     }
+/// }
+/// ```
+///
+/// A type that needs a single pass over `x` defines an inherent method with the
+/// same name instead. Method-call syntax resolves to the inherent method, so
+/// `my_type.fit_transform(x)` skips the clone:
+///
+/// ```rust
+/// use featrs::Result;
+/// use featrs::traits::{Fit, FitTransform, Transform};
+/// use polars::prelude::{Column, DataFrame, NamedFrom, Series};
+///
+/// #[derive(Default)]
+/// struct PassThrough {
+///     fitted: bool,
+///     fits: usize,
+/// }
+///
+/// impl Fit<DataFrame> for PassThrough {
+///     type Output = ();
+///     fn fit(&mut self, _x: DataFrame) -> Result<()> {
+///         self.fitted = true;
+///         self.fits += 1;
+///         Ok(())
+///     }
+/// }
+///
+/// impl Transform<DataFrame> for PassThrough {
+///     type Output = DataFrame;
+///     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+///         if !self.fitted {
+///             return Err(featrs::Error::NotFitted("PassThrough".into()));
+///         }
+///         Ok(x)
+///     }
+/// }
+///
+/// impl PassThrough {
+///     // One pass: `x` is never cloned, `fit` is inlined here.
+///     fn fit_transform(&mut self, x: DataFrame) -> Result<DataFrame> {
+///         self.fitted = true;
+///         self.transform(x)
+///     }
+/// }
+///
+/// let col = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 3.0]));
+/// let df = DataFrame::new(3, vec![col])?;
+///
+/// let mut pass = PassThrough::default();
+/// let out = pass.fit_transform(df)?;
+/// assert_eq!(out.height(), 3);
+/// // 0 means the inherent method ran; the trait default would have called `fit`.
+/// assert_eq!(pass.fits, 0);
+///
+/// // The blanket impl still applies, so generic code keeps working unchanged.
+/// fn accepts<T: FitTransform<DataFrame>>() {}
+/// accepts::<PassThrough>();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// This is a workaround, not a specialization: code generic over
+/// `T: FitTransform<X>` still calls the trait default, and the inherent method
+/// is only reachable through a concrete receiver. Making the override part of
+/// the trait would mean dropping the blanket impl and giving each type its own
+/// `FitTransform` impl, by hand or through a macro — see issue #384.
 pub trait FitTransform<X>: Fit<X> + Transform<X> {
     /// Fit to `x`, then transform `x`, returning the transformed output.
     ///
-    /// Default implementation clones `x` so it can be both fit on and
-    /// transformed; override for a single-pass implementation when `X` need
-    /// not be cloned.
+    /// Clones `x` so it can be both fit on and transformed. This is the only
+    /// implementation: the blanket impl below covers every `T: Fit<X> +
+    /// Transform<X>`, so a type cannot override it. For a single-pass version,
+    /// define an inherent method on the type — see the [trait docs](FitTransform).
     fn fit_transform(&mut self, x: X) -> Result<<Self as Transform<X>>::Output>
     where
         X: Clone,
