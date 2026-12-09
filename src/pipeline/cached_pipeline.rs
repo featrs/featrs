@@ -38,6 +38,16 @@ const DEFAULT_MAX_CACHE_ENTRIES: usize = 16;
 /// output is always the one the wrapped pipeline would have produced for the
 /// input the key was computed from.
 ///
+/// # Inversion
+///
+/// `CachedPipeline` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform), because the
+/// [`Pipeline`] it wraps does not: the wrapped steps are
+/// `Box<dyn DataFrameTransformer>`, which carries no inverse method. A cache
+/// hit replays a stored forward output and has nothing to invert either. See
+/// the [module docs](crate::pipeline#inversion) for applying the per-step
+/// inverses in reverse order by hand.
+///
 /// # Cache key
 ///
 /// The key is a fingerprint of the input **schema** — its column names and
