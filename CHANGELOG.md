@@ -71,7 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DataQualityReport` no longer suggests a scaler that rejects the column it
   inspected. A zero-IQR column with outliers is no longer offered
   `RobustScaler`, and a skewed column the power transform collapses falls back
-  to `RobustScaler`, then `StandardScaler`, as `AutoScaler` does (#305).
+  to `RobustScaler`, then `StandardScaler`, as `AutoScaler` does. The report
+  now fits the scaler it suggests, so a skewed column costs one
+  `PowerTransformer` fit; a suggestion that already fitted is unchanged (#305).
 - `LazyPipeline::fit` and `fit_lazy` reject an intermediate step whose eager
   `transform` changes the row count or returns a `DataFrame` with 0 columns,
   matching `Pipeline::fit`. The error names the offending step, and a failed

@@ -309,6 +309,11 @@ impl DataQualityReport {
     ///
     /// Returns [`Error::InvalidInput`] for a frame with no rows or no columns:
     /// the report is not defined without at least one cell.
+    ///
+    /// Each [`Recommendation::ScaleColumn`] is checked by fitting the
+    /// suggested scaler on the column. For a skewed `Float64` column that
+    /// means one `PowerTransformer` fit, which dominates the cost of the
+    /// report on a large frame.
     pub fn from_dataframe(df: &DataFrame) -> Result<Self> {
         if df.height() == 0 || df.width() == 0 {
             return Err(Error::InvalidInput(
@@ -752,11 +757,12 @@ fn build_recommendations(
         });
     }
 
-    for c in columns {
+    // `columns` is in frame order, so each summary pairs with its own column.
+    for (c, col) in columns.iter().zip(df.columns()) {
         if dropped.contains(&c.name.as_str()) {
             continue;
         }
-        if let Some(scaler) = scaling_advice(c, df) {
+        if let Some(scaler) = scaling_advice(c, col) {
             out.push(Recommendation::ScaleColumn {
                 name: c.name.clone(),
                 suggested_scaler: scaler.into(),
@@ -867,30 +873,41 @@ fn scaling_candidates(c: &ColumnQualityReport) -> Vec<&'static str> {
     }
     out.push("MaxAbsScaler");
 
-    let mut seen = Vec::with_capacity(out.len());
-    out.retain(|name| {
-        let new = !seen.contains(name);
-        seen.push(*name);
-        new
-    });
-    out
+    // A scaler can be listed twice (an outlier column that is also skewed
+    // lists `RobustScaler` again as a fallback); keep its first position.
+    let mut candidates = Vec::with_capacity(out.len());
+    for name in out {
+        if !candidates.contains(&name) {
+            candidates.push(name);
+        }
+    }
+    candidates
 }
 
 /// Scaler suggestion for a numeric column: the first of
-/// [`scaling_candidates`] whose default `fit` accepts the column as it is in
-/// `df`, so the suggested scaler can always be applied to the inspected column.
+/// [`scaling_candidates`] whose default `fit` accepts `col`, the column `c`
+/// summarises, so the suggested scaler can always be applied to the inspected
+/// column.
 ///
-/// `None` when the column has no usable numeric summary, or when no candidate
-/// accepts it.
-fn scaling_advice(c: &ColumnQualityReport, df: &DataFrame) -> Option<&'static str> {
+/// The candidates are fitted on the column as it is, nulls, `NaN` and `±Inf`
+/// included; every scaler here fits on the finite values only. Fitting stops
+/// at the first candidate that accepts the column, so the usual cost is one
+/// `fit` of the preferred scaler. `PowerTransformer` is the expensive one (it
+/// searches for its lambda), and it is only fitted for a skewed column, where
+/// no cheaper test predicts whether the transform collapses.
+///
+/// `None` when the column has no usable numeric summary. `MaxAbsScaler`, the
+/// last candidate, accepts every column that holds a finite value, so a
+/// column with a summary always gets a suggestion.
+fn scaling_advice(c: &ColumnQualityReport, col: &Column) -> Option<&'static str> {
     let candidates = scaling_candidates(c);
     if candidates.is_empty() {
         return None;
     }
-    let column = df.select([c.name.as_str()]).ok()?;
+    let x = col.clone().into_frame();
     candidates
         .into_iter()
-        .find(|name| default_scaler_fits(name, &column))
+        .find(|name| default_scaler_fits(name, &x))
 }
 
 /// Whether the scaler named `name`, with its default settings, fits `x`.
@@ -1541,17 +1558,9 @@ mod tests {
     fn test_zero_iqr_outlier_column_does_not_recommend_robust() {
         // 99 equal values and one outlier: the outlier rules fire, but the IQR
         // is zero, so `RobustScaler::fit` rejects the column (#305).
-        let mut vals = vec![5.0; 99];
-        vals.push(1005.0);
-        let frame = df(vec![col("x", &vals)]);
+        let frame = df(vec![col("x", &zero_iqr_values())]);
         assert!(RobustScaler::new().fit(frame.clone()).is_err());
-
-        let scaler = suggested_scaler(&report(&frame), "x").expect("x is scaled");
-        assert_ne!(scaler, "RobustScaler");
-        assert!(
-            default_scaler_fits(&scaler, &frame),
-            "suggested {scaler}, which rejects the column"
-        );
+        assert_ne!(fitting_scaler(&frame, "x"), "RobustScaler");
     }
 
     #[test]
@@ -1582,39 +1591,157 @@ mod tests {
         );
     }
 
+    /// The scaler suggested for `name`, which must exist and must fit the
+    /// column as it is in `frame`.
+    fn fitting_scaler(frame: &DataFrame, name: &str) -> String {
+        let scaler = suggested_scaler(&report(frame), name)
+            .unwrap_or_else(|| panic!("no scaler suggested for {name:?}"));
+        let column = frame.column(name).unwrap().clone().into_frame();
+        assert!(
+            default_scaler_fits(&scaler, &column),
+            "suggested {scaler} for {name:?}, which rejects the column"
+        );
+        scaler
+    }
+
+    /// 99 equal values and one far outlier: the issue's zero-IQR column.
+    fn zero_iqr_values() -> Vec<f64> {
+        let mut vals = vec![5.0; 99];
+        vals.push(1005.0);
+        vals
+    }
+
     #[test]
     fn test_constant_finite_part_falls_back_to_max_abs() {
         // Finite values are all equal, but NaN and Inf keep the column from
         // counting as constant: only `MaxAbsScaler` accepts it.
         let frame = df(vec![col("x", &[5.0, 5.0, 5.0, f64::NAN, f64::INFINITY])]);
-        let r = report(&frame);
-        if let Some(scaler) = suggested_scaler(&r, "x") {
+        assert!(StandardScaler::new().fit(frame.clone()).is_err());
+        assert_eq!(fitting_scaler(&frame, "x"), "MaxAbsScaler");
+    }
+
+    #[test]
+    fn test_rejected_min_max_falls_back() {
+        // A flat column whose range is below `MinMaxScaler`'s tolerance: the
+        // shape tests pick `MinMaxScaler`, which rejects it as constant.
+        let frame = df(vec![col("x", &[1e-160, 2e-160, 3e-160, 4e-160, 5e-160])]);
+        assert!(MinMaxScaler::new().fit(frame.clone()).is_err());
+        assert_ne!(fitting_scaler(&frame, "x"), "MinMaxScaler");
+    }
+
+    #[test]
+    fn test_suggested_scaler_always_fits_the_column() {
+        let nan = f64::NAN;
+        let inf = f64::INFINITY;
+        let shapes: Vec<Vec<f64>> = vec![
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            (1..=50).map(|i| f64::from(i).powi(3)).collect(),
+            (1..=50).map(|i| -f64::from(i).powi(3)).collect(),
+            vec![0.0, 0.0, 0.0, 0.0, 1.0],
+            vec![-3.0, -3.0, -3.0, 7.0, -3.0, -3.0],
+            vec![-1000.0, -1000.0, -1000.0, -1000.0, -1262.0],
+            // Huge and tiny magnitudes.
+            vec![1e300, -1e300, 1e300, -1e300, 0.5],
+            vec![f64::MAX, -f64::MAX, 1.0, 2.0, 3.0],
+            vec![1e308, 1.7e308, 1.2e308, 1.5e308, 1.1e308],
+            vec![1e-300, 2e-300, 3e-300, 4e-300, 5e-300],
+            // Near-constant.
+            vec![1.0, 1.0 + 1e-15, 1.0, 1.0 + 2e-15, 1.0],
+            vec![1e9, 1e9 + 1e-6, 1e9, 1e9 + 2e-6, 1e9, 1e9],
+            vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 400.0],
+            // NaN and Inf beside the finite values.
+            vec![2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 9.0, nan],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, inf],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, -inf],
+            vec![0.0, 0.0, 0.0, nan],
+            vec![0.0, 0.0, 0.0, inf],
+            vec![3.0, nan],
+            vec![1.0, 8.0, 27.0, 64.0, 125.0, 216.0, 343.0, 512.0, nan, inf],
+        ];
+        for vals in shapes {
+            let frame = df(vec![col("x", &vals)]);
+            let scaler = suggested_scaler(&report(&frame), "x")
+                .unwrap_or_else(|| panic!("no scaler suggested for {vals:?}"));
             assert!(
                 default_scaler_fits(&scaler, &frame),
-                "suggested {scaler}, which rejects the column"
+                "suggested {scaler} for {vals:?}, which rejects the column"
             );
         }
     }
 
     #[test]
-    fn test_suggested_scaler_always_fits_the_column() {
-        let shapes: Vec<Vec<f64>> = vec![
-            vec![1.0, 2.0, 3.0, 4.0, 5.0],
-            (1..=50).map(|i| f64::from(i).powi(3)).collect(),
-            vec![0.0, 0.0, 0.0, 0.0, 1.0],
-            vec![-3.0, -3.0, -3.0, 7.0, -3.0, -3.0],
-            vec![1e300, -1e300, 1e300, -1e300, 0.5],
-            vec![2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 9.0, f64::NAN],
-            vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 400.0],
-        ];
-        for vals in shapes {
-            let frame = df(vec![col("x", &vals)]);
-            if let Some(scaler) = suggested_scaler(&report(&frame), "x") {
-                assert!(
-                    default_scaler_fits(&scaler, &frame),
-                    "suggested {scaler} for {vals:?}, which rejects the column"
-                );
-            }
+    fn test_suggested_scaler_fits_a_column_with_nulls() {
+        // Nulls do not change the advice: every scaler fits on the finite
+        // values, so the zero-IQR column still moves off `RobustScaler` and a
+        // skewed column keeps `PowerTransformer`.
+        let mut zero_iqr: Vec<Option<f64>> = zero_iqr_values().into_iter().map(Some).collect();
+        zero_iqr.push(None);
+        let skewed: Vec<Option<f64>> = (1..=101)
+            .map(|i| (i != 7).then(|| f64::from(i).powi(3)))
+            .collect();
+        let frame = df(vec![
+            Column::from(Series::new("zero_iqr".into(), &zero_iqr)),
+            Column::from(Series::new("skewed".into(), &skewed)),
+        ]);
+        assert_ne!(fitting_scaler(&frame, "zero_iqr"), "RobustScaler");
+        assert_eq!(fitting_scaler(&frame, "skewed"), "PowerTransformer");
+    }
+
+    #[test]
+    fn test_scaling_advice_does_not_depend_on_the_column_name() {
+        // The check runs on the column itself, never on a name lookup, so
+        // names that look like a regex or a selector get the same advice.
+        let vals = zero_iqr_values();
+        let expected = fitting_scaler(&df(vec![col("x", &vals)]), "x");
+        for name in [
+            "",
+            "a b",
+            "^.*$",
+            "*",
+            "a|b",
+            "a,b",
+            "`q`",
+            "x\ny",
+            "naïve ☃",
+        ] {
+            let frame = df(vec![col(name, &vals), col("other", &[1.0; 100])]);
+            assert_eq!(fitting_scaler(&frame, name), expected, "column {name:?}");
+        }
+    }
+
+    #[test]
+    fn test_scaling_advice_is_per_column_in_a_mixed_frame() {
+        // Each column gets the advice it gets alone; a column that needs a
+        // fallback does not move its neighbours, and columns that are not
+        // `Float64`, or are dropped, get no scaler.
+        let ramp: Vec<f64> = (0..100).map(f64::from).collect();
+        let mut spread = ramp[..99].to_vec();
+        spread.push(10_000.0);
+        let cubic: Vec<f64> = (1..=100).map(|i| f64::from(i).powi(3)).collect();
+        let labels: Vec<String> = (0..100).map(|i| format!("v{}", i % 3)).collect();
+        let frame = df(vec![
+            col("zero_iqr", &zero_iqr_values()),
+            col("spread", &spread),
+            col("^.*$", &ramp),
+            Column::from(Series::new("int".into(), (0..100i64).collect::<Vec<_>>())),
+            Column::from(Series::new("label".into(), labels)),
+            col("constant", &[2.0; 100]),
+            col("cubic", &cubic),
+        ]);
+        let r = report(&frame);
+        for name in ["zero_iqr", "spread", "^.*$", "cubic"] {
+            let alone = df(vec![frame.column(name).unwrap().clone()]);
+            assert_eq!(
+                fitting_scaler(&frame, name),
+                fitting_scaler(&alone, name),
+                "column {name:?}"
+            );
+        }
+        assert_eq!(fitting_scaler(&frame, "spread"), "RobustScaler");
+        assert_eq!(fitting_scaler(&frame, "^.*$"), "MinMaxScaler");
+        assert_eq!(fitting_scaler(&frame, "cubic"), "PowerTransformer");
+        for name in ["int", "label", "constant"] {
+            assert_eq!(suggested_scaler(&r, name), None, "column {name:?}");
         }
     }
 
