@@ -387,8 +387,10 @@ impl AutoPipelineConfig {
 ///
 /// Call [`fit`](Fit::fit) once on training data, then
 /// [`transform`](Transform::transform) any frame with the same feature schema.
-/// The assembled steps are available through
-/// [`prepared_pipeline`](AutoPipeline::prepared_pipeline).
+/// `transform` and [`feature_names_out`](FeatureNamesOut::feature_names_out)
+/// reject missing, unexpected, duplicate, or reordered feature columns; the
+/// target column may appear anywhere or be absent. The assembled steps are
+/// available through [`prepared_pipeline`](AutoPipeline::prepared_pipeline).
 ///
 /// `AutoPipeline` owns the assembled [`Pipeline`], so the pipeline is refitted
 /// as a unit and its steps keep their configuration across re-fits.
@@ -494,6 +496,55 @@ impl AutoPipeline {
                     .to_string(),
             )
         })
+    }
+
+    /// Check feature column names (target already removed) against the
+    /// layout frozen at fit time: no duplicates, nothing missing, nothing
+    /// extra, and the fitted order. The output keeps the input's column
+    /// order, so a reordered input would silently reorder the output.
+    fn validate_feature_columns(&self, columns: &[String], phase: &str) -> Result<()> {
+        let mut seen = HashSet::new();
+        if let Some(name) = columns.iter().find(|name| !seen.insert(name.as_str())) {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: duplicate column '{name}' in the input."
+            )));
+        }
+        if let Some((name, _)) = self
+            .feature_schema
+            .iter()
+            .find(|(name, _)| !seen.contains(name.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: fitted column '{name}' is missing from the input."
+            )));
+        }
+        let expected: HashSet<&str> = self
+            .feature_schema
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if let Some(name) = columns
+            .iter()
+            .find(|name| !expected.contains(name.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: unexpected column '{name}'. The feature schema was frozen at fit time."
+            )));
+        }
+        // Same set, no duplicates: both lists have the same length, so zip
+        // covers every position.
+        if let Some((position, (actual, (fitted, _)))) = columns
+            .iter()
+            .zip(&self.feature_schema)
+            .enumerate()
+            .find(|(_, (actual, (fitted, _)))| *actual != fitted)
+        {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: column order differs from the fitted order. \
+                 Position {position} is '{actual}' but was '{fitted}' at fit time."
+            )));
+        }
+        Ok(())
     }
 
     /// Remove the target column if it is present, leaving the features.
@@ -942,19 +993,12 @@ impl Transform<DataFrame> for AutoPipeline {
             .map(|(name, dtype)| (name.as_str(), dtype.clone()))
             .collect();
         validate_schema(&SchemaSpec::exact(&pairs), &features)?;
-
-        let expected: HashSet<&str> = self
-            .feature_schema
+        let names: Vec<String> = features
+            .get_column_names()
             .iter()
-            .map(|(name, _)| name.as_str())
+            .map(|name| name.to_string())
             .collect();
-        for name in features.get_column_names() {
-            if !expected.contains(name.as_str()) {
-                return Err(Error::InvalidInput(format!(
-                    "AutoPipeline.transform: unexpected column '{name}'. The feature schema was frozen at fit time."
-                )));
-            }
-        }
+        self.validate_feature_columns(&names, "transform")?;
 
         pipeline.transform(features)
     }
@@ -971,6 +1015,7 @@ impl FeatureNamesOut for AutoPipeline {
                 .collect(),
             None => input_columns.to_vec(),
         };
+        self.validate_feature_columns(&feature_columns, "feature_names_out")?;
         pipeline.feature_names_out(&feature_columns)
     }
 }
@@ -1481,6 +1526,120 @@ mod tests {
             auto.transform(retyped).unwrap_err(),
             Error::InvalidInput(_)
         ));
+    }
+
+    #[test]
+    fn reordered_input_is_rejected() {
+        let x = frame(vec![
+            f64_column("a", &[1.0, 2.0, 3.0]),
+            f64_column("b", &[4.0, 5.0, 6.0]),
+        ]);
+        let mut auto = AutoPipeline::new(AutoPipelineConfig::default());
+        auto.fit(x.clone()).unwrap();
+        assert_eq!(
+            auto.transform(x).unwrap().get_column_names(),
+            vec!["a", "b"]
+        );
+
+        let reordered = frame(vec![
+            f64_column("b", &[4.0, 5.0, 6.0]),
+            f64_column("a", &[1.0, 2.0, 3.0]),
+        ]);
+        let error = auto.transform(reordered).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Position 0 is 'b' but was 'a' at fit time"),
+            "unexpected error: {error}"
+        );
+
+        let names = vec!["b".to_string(), "a".to_string()];
+        let error = auto.feature_names_out(&names).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+        assert!(
+            error.to_string().contains("column order differs"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn reordered_input_with_a_target_is_rejected() {
+        let x = frame(vec![
+            f64_column("a", &[1.0, 2.0, 3.0, 4.0]),
+            Column::from(Series::new("y".into(), &[0_i32, 1, 0, 1])),
+            f64_column("b", &[4.0, 5.0, 6.0, 7.0]),
+        ]);
+        let mut auto = AutoPipeline::new(AutoPipelineConfig::default().target("y"));
+        auto.fit(x.clone()).unwrap();
+
+        // The target may sit anywhere, or be absent: only feature order counts.
+        let moved_target = frame(vec![
+            Column::from(Series::new("y".into(), &[0_i32, 1, 0, 1])),
+            f64_column("a", &[1.0, 2.0, 3.0, 4.0]),
+            f64_column("b", &[4.0, 5.0, 6.0, 7.0]),
+        ]);
+        assert_eq!(
+            auto.transform(moved_target).unwrap().get_column_names(),
+            vec!["a", "b"]
+        );
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(auto.feature_names_out(&names).unwrap(), names);
+        let with_target = vec!["y".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(auto.feature_names_out(&with_target).unwrap(), names);
+
+        let reordered = frame(vec![
+            f64_column("b", &[4.0, 5.0, 6.0, 7.0]),
+            Column::from(Series::new("y".into(), &[0_i32, 1, 0, 1])),
+            f64_column("a", &[1.0, 2.0, 3.0, 4.0]),
+        ]);
+        assert!(matches!(
+            auto.transform(reordered).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
+        let reordered_names = vec!["b".to_string(), "y".to_string(), "a".to_string()];
+        assert!(matches!(
+            auto.feature_names_out(&reordered_names).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
+    }
+
+    #[test]
+    fn feature_names_out_rejects_what_transform_rejects() {
+        let x = frame(vec![
+            f64_column("a", &[1.0, 2.0, 3.0]),
+            f64_column("b", &[4.0, 5.0, 6.0]),
+        ]);
+        let mut auto = AutoPipeline::new(AutoPipelineConfig::default());
+        auto.fit(x).unwrap();
+
+        let extra = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let error = auto.feature_names_out(&extra).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+        assert!(
+            error.to_string().contains("unexpected column 'c'"),
+            "unexpected error: {error}"
+        );
+
+        let missing = vec!["a".to_string()];
+        let error = auto.feature_names_out(&missing).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+        assert!(
+            error.to_string().contains("'b' is missing"),
+            "unexpected error: {error}"
+        );
+
+        let duplicate = vec!["a".to_string(), "a".to_string(), "b".to_string()];
+        let error = auto.feature_names_out(&duplicate).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+        assert!(
+            error.to_string().contains("duplicate column 'a'"),
+            "unexpected error: {error}"
+        );
+
+        assert!(auto.feature_names_out(&[]).is_err());
+        let valid = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(auto.feature_names_out(&valid).unwrap(), valid);
     }
 
     #[test]

@@ -74,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `["x y", "z"]` and `["x", "y z"]` both became the term `"x y z"` and were
   counted in one column. Unigram-only vectorizers and the whitespace tokenizer
   are unchanged (#303).
+- `AutoPipeline::transform` rejects feature columns in a different order than
+  at fit instead of passing them through reordered, and
+  `AutoPipeline::feature_names_out` rejects missing, unexpected, duplicate, or
+  reordered feature columns the same way `transform` does instead of reporting
+  names for an input `transform` would refuse (#439).
 - `MutualInformationSelector` with `MITask::Classification` drops rows whose
   label occurs only once before a feature is scored. They were already left out
   of the sample count but still counted as neighbours of the other rows and in
