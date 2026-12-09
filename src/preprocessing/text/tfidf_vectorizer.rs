@@ -635,13 +635,6 @@ mod tests {
         }
     }
 
-    /// The issue's three-document corpus, hand-computed against the
-    /// scikit-learn formula: `tf = count / terms_in_document`,
-    /// `idf = ln((1 + N) / (1 + df)) + 1`, then L2 normalization.
-    ///
-    /// `N = 3`; `cat`/`dog`/`the` occur in two documents, so their weights are
-    /// `ln(4 / 3) + 1 = 1.2876820724517808`, and `and`/`ran`/`sat` occur in one,
-    /// so theirs are `ln(4 / 2) + 1 = 1.6931471805599454`.
     #[test]
     fn test_spaced_tokens_with_ngrams_are_rejected() {
         // Issue #303, through the inner CountVectorizer: ["x y", "z"] and
@@ -651,11 +644,21 @@ mod tests {
             .tokenizer(Tokenizer::WordRegex(r"[a-z ]+".into()))
             .ngram_range(2, 2);
         match v.fit(make_df(&["x y|z", "x|y z"])) {
-            Err(Error::InvalidInput(message)) => assert!(message.contains("\"x y\""), "{message}"),
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.starts_with("TFIDFVectorizer: token"), "{message}");
+                assert!(message.contains("\"x y\""), "{message}");
+            }
             other => panic!("expected InvalidInput, got {other:?}"),
         }
     }
 
+    /// The issue's three-document corpus, hand-computed against the
+    /// scikit-learn formula: `tf = count / terms_in_document`,
+    /// `idf = ln((1 + N) / (1 + df)) + 1`, then L2 normalization.
+    ///
+    /// `N = 3`; `cat`/`dog`/`the` occur in two documents, so their weights are
+    /// `ln(4 / 3) + 1 = 1.2876820724517808`, and `and`/`ran`/`sat` occur in one,
+    /// so theirs are `ln(4 / 2) + 1 = 1.6931471805599454`.
     #[test]
     fn test_manual_tfidf_matches_the_sklearn_formula() {
         let (v, df) = fit_on(

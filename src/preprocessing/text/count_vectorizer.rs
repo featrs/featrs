@@ -838,8 +838,6 @@ mod tests {
         assert_eq!(v.transform(df).unwrap().width(), 0);
     }
 
-    /// `Tokenizer::WordRegex` keeps each non-empty pattern match as a token,
-    /// instead of splitting on whitespace.
     /// A spaced-token vectorizer: tokens may contain spaces, bigrams on.
     fn spaced(lo: usize, hi: usize) -> CountVectorizer {
         CountVectorizer::new()
@@ -928,6 +926,8 @@ mod tests {
         assert_eq!(names(&out), vec!["a\tb c"]);
     }
 
+    /// `Tokenizer::WordRegex` keeps each non-empty pattern match as a token,
+    /// instead of splitting on whitespace.
     #[test]
     fn test_word_regex_tokenizer() {
         let corpus = ["hi,there", "hi there"];
