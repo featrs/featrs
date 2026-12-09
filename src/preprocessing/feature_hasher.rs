@@ -138,29 +138,39 @@ impl FeatureHasher {
     /// `transform` will build (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
     ///
     /// A larger output is rejected with [`Error::InvalidInput`] before the
-    /// bucket vectors are allocated. Raise the budget when the memory is
-    /// available, or reduce `n_features`.
+    /// bucket vectors are allocated. `n_features` is bounded by the budget
+    /// even when the frame has 0 rows, because `transform` still allocates one
+    /// empty bucket vector and one output column per feature. Raise the budget
+    /// when the memory is available, or reduce `n_features`.
     pub fn max_output_cells(mut self, n: usize) -> Self {
         self.max_output_cells = n;
         self
     }
 
-    /// Reject a shape whose bucket vectors cannot be allocated.
+    /// Reject a shape whose bucket vectors and output columns cannot be
+    /// allocated.
     ///
     /// The cell product uses checked arithmetic, and the per-bucket vector
-    /// headers and row values must each fit in the allocator's capacity
-    /// limit, so a huge `n_features` fails before `vec!` panics.
+    /// headers, the output `Column` headers and the row values must each fit
+    /// in the allocator's capacity limit, so a huge `n_features` fails before
+    /// `vec!` or `Vec::<Column>::with_capacity` panics.
     fn check_output_shape(&self, rows: usize, who: &str) -> Result<()> {
         check_output_cells(who, rows, self.n_features, self.max_output_cells)?;
         if self.n_features > self.max_output_cells {
             return Err(Error::InvalidInput(format!(
-                "{who}: {rows} rows x {} features is over the max_output_cells \
-                 budget of {}. Reduce n_features or raise the budget with \
-                 .max_output_cells(n).",
+                "{who}: n_features ({}) is over the max_output_cells budget of \
+                 {}. A frame with 0 rows still allocates one bucket vector and \
+                 one column per feature, so the budget bounds n_features too. \
+                 Reduce n_features or raise the budget with .max_output_cells(n).",
                 self.n_features, self.max_output_cells
             )));
         }
-        let header_bytes = self.n_features.checked_mul(std::mem::size_of::<Vec<f64>>());
+        // `transform` allocates one bucket header (`Vec<f64>`) and one output
+        // column (`Column`) per feature; the larger element bounds the count
+        // that fits in a single allocation.
+        let header_bytes = self
+            .n_features
+            .checked_mul(std::mem::size_of::<Vec<f64>>().max(std::mem::size_of::<Column>()));
         let value_bytes = rows
             .checked_mul(self.n_features)
             .and_then(|cells| cells.checked_mul(std::mem::size_of::<f64>()));
@@ -520,6 +530,24 @@ mod tests {
         assert!(!fh.fitted, "a rejected fit must not mark the hasher fitted");
     }
 
+    /// `transform` also allocates one `Column` per feature, and a `Column` is
+    /// six times the size of a `Vec<f64>` bucket header, so bounding the
+    /// bucket headers alone would let `Vec::<Column>::with_capacity` panic
+    /// above `isize::MAX / size_of::<Column>()`. Even with an unbounded cell
+    /// budget, `fit` must return `Error::InvalidInput` before allocating
+    /// (issue #429).
+    #[test]
+    fn test_n_features_over_column_header_limit_is_refused() {
+        let n_features = (isize::MAX as usize) / std::mem::size_of::<Column>() + 1;
+        let c = Column::from(Series::new("color".into(), &["red", "blue"]));
+        let df = DataFrame::new(2, vec![c]).unwrap();
+
+        let mut fh = FeatureHasher::new(&["color"], n_features).max_output_cells(usize::MAX);
+        let err = fh.fit(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "got: {err}");
+        assert!(!fh.fitted, "a rejected fit must not mark the hasher fitted");
+    }
+
     /// `fit` rejects zero, an overflowing dimension and one over the default
     /// output budget with the same error type; an ordinary dimension still
     /// fits and transforms (issue #429).
@@ -562,5 +590,32 @@ mod tests {
         over_budget.fit(two_rows).unwrap();
         let err = over_budget.transform(three_rows).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "got: {err}");
+    }
+
+    /// `n_features` is bounded by the budget even when the transform frame has
+    /// no rows: `transform` still allocates one empty bucket vector and one
+    /// output column per feature. Lowering the budget after `fit` is the
+    /// reachable path, and the error names the 0-row allocation instead of a
+    /// 0-cell product (issue #429).
+    #[test]
+    fn test_transform_zero_rows_rejects_n_features_over_budget() {
+        let c = Column::from(Series::new("color".into(), &["red"]));
+        let one_row = DataFrame::new(1, vec![c]).unwrap();
+
+        let mut fh = FeatureHasher::new(&["color"], 10).max_output_cells(10);
+        fh.fit(one_row).unwrap();
+        let fh = fh.max_output_cells(9);
+        let err = fh
+            .transform(DataFrame::new(0, Vec::<Column>::new()).unwrap())
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "got: {err}");
+        assert!(
+            err.to_string().contains("n_features (10)"),
+            "the error should name the dimension: {err}"
+        );
+        assert!(
+            err.to_string().contains("0 rows"),
+            "the error should name the empty frame: {err}"
+        );
     }
 }

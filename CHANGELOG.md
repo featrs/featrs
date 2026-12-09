@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the default budget and expose no setting to raise it, so a one-hot
   expansion over 100 million cells in either one now fails with no workaround
   short of encoding those columns with your own `OneHotEncoder` (#392).
+- `FeatureHasher` rejects a dimension the allocator cannot hold with
+  `Error::InvalidInput` before `transform` allocates its bucket vectors and
+  output columns, instead of panicking with a capacity overflow, and
+  `FeatureHasher::max_output_cells` sets the dense-output budget (default
+  `util::DEFAULT_MAX_OUTPUT_CELLS`). The bound covers the per-feature bucket
+  and `Column` headers and the row values, so it holds with
+  `.max_output_cells(usize::MAX)` and on 32-bit targets. The budget also
+  bounds `n_features` on a 0-row frame, where `transform` still allocates one
+  bucket vector and one column per feature (#429).
 - `PolynomialFeatures`, `InteractionFeatures`, and `RatioFeatures` reject a
   configuration that generates more than `max_terms` terms with
   `Error::InvalidInput` before generating any of them, instead of building a
