@@ -117,6 +117,39 @@ impl Pipeline {
     pub fn steps(&self) -> &[(String, Box<dyn DataFrameTransformer>)] {
         &self.steps
     }
+
+    /// Fit every step and return the transformed frame, walking the chain once.
+    ///
+    /// A specialized [`FitTransform`](crate::traits::FitTransform) impl is not
+    /// possible for `Pipeline`: the blanket impl in [`crate::traits`] covers
+    /// every `Fit + Transform` type, so an explicit impl conflicts (E0119).
+    /// This inherent method is what `pipeline.fit_transform(x)` resolves to.
+    ///
+    /// [`Pipeline::fit`] already transforms each non-final step to build the
+    /// next step's input, so the trait default would transform those steps a
+    /// second time. This path fits every step on the previous step's output and
+    /// transforms that output exactly once per step. Values match
+    /// `fit(x.clone())` followed by `transform(x)`.
+    pub fn fit_transform(&mut self, x: DataFrame) -> Result<DataFrame> {
+        self.fitted = false;
+        ensure_non_empty_rows(&x, "Pipeline.fit_transform")?;
+        let mut x_curr = x;
+        for (i, (name, transformer)) in self.steps.iter_mut().enumerate() {
+            // `fit` consumes its input; `transform` needs the same frame, so
+            // the clone is the fit copy and `x_curr` feeds the transform.
+            transformer
+                .fit(x_curr.clone())
+                .map_err(|e| wrap_step_error(e, i, name, "fit"))?;
+            let in_rows = x_curr.height();
+            let out = transformer
+                .transform(x_curr)
+                .map_err(|e| wrap_step_error(e, i, name, "transform"))?;
+            ensure_step_output(in_rows, &out, i, name, "transform")?;
+            x_curr = out;
+        }
+        self.fitted = true;
+        Ok(x_curr)
+    }
 }
 
 /// Shared empty-frame policy for the composition layer: `Pipeline`,
@@ -259,6 +292,9 @@ mod tests {
     use super::*;
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::scaler::StandardScaler;
+    use crate::traits::FitTransform;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_test_df() -> DataFrame {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 3.0, 5.0]));
@@ -449,6 +485,104 @@ mod tests {
         assert!(
             matches!(err, Error::NotFitted(_)),
             "expected NotFitted after failed refit, got {err:?}",
+        );
+    }
+
+    /// Test-only step that counts its `transform` calls and scales column `a`
+    /// by `factor`.
+    struct CountingStep {
+        transforms: Arc<AtomicUsize>,
+        factor: f64,
+    }
+
+    impl CountingStep {
+        fn new(transforms: Arc<AtomicUsize>, factor: f64) -> Self {
+            Self { transforms, factor }
+        }
+    }
+
+    impl Fit<DataFrame> for CountingStep {
+        type Output = ();
+
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for CountingStep {
+        type Output = DataFrame;
+
+        fn transform(&self, mut x: DataFrame) -> Result<DataFrame> {
+            self.transforms.fetch_add(1, Ordering::SeqCst);
+            let scaled = x
+                .column("a")
+                .map_err(|e| Error::Computation(e.to_string()))?
+                .as_materialized_series()
+                .f64()
+                .map_err(|e| Error::Computation(e.to_string()))?
+                * self.factor;
+            x.with_column(Series::new("a".into(), scaled).into())
+                .map_err(|e| Error::Computation(e.to_string()))?;
+            Ok(x)
+        }
+    }
+
+    impl FeatureNamesOut for CountingStep {
+        fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
+            Ok(input_columns.to_vec())
+        }
+    }
+
+    fn counting_pipeline(first: Arc<AtomicUsize>, second: Arc<AtomicUsize>) -> Pipeline {
+        Pipeline::new(vec![
+            (
+                "first".into(),
+                Box::new(CountingStep::new(first, 2.0)) as Box<dyn DataFrameTransformer>,
+            ),
+            (
+                "second".into(),
+                Box::new(CountingStep::new(second, 3.0)) as Box<dyn DataFrameTransformer>,
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_pipeline_fit_transform_transforms_each_step_once() {
+        let df = make_test_df();
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let mut pipeline = counting_pipeline(first.clone(), second.clone());
+
+        let got = pipeline.fit_transform(df.clone()).unwrap();
+
+        let counts = (first.load(Ordering::SeqCst), second.load(Ordering::SeqCst));
+        assert_eq!(
+            counts,
+            (1, 1),
+            "transform counts during fit_transform (first, second) = {counts:?}, expected (1, 1)",
+        );
+
+        // Control: the one-pass path must return exactly what the two-call path
+        // returns.
+        let mut control =
+            counting_pipeline(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        control.fit(df.clone()).unwrap();
+        let expected = control.transform(df.clone()).unwrap();
+        assert!(
+            got.equals_missing(&expected),
+            "fit_transform output differs from fit + transform",
+        );
+
+        // The trait default stays available and stays equivalent for generic
+        // callers.
+        let mut generic =
+            counting_pipeline(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let generic_out =
+            <Pipeline as FitTransform<DataFrame>>::fit_transform(&mut generic, df).unwrap();
+        assert!(
+            generic_out.equals_missing(&expected),
+            "FitTransform default output differs from fit + transform",
         );
     }
 }
