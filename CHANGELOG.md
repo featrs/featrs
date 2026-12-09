@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `LazyPipeline::fit` and `fit_lazy` reject an intermediate step whose eager
+  `transform` changes the row count or returns a `DataFrame` with 0 columns,
+  matching `Pipeline::fit`. The error names the offending step, and a failed
+  fit leaves the pipeline unfitted (#418).
 - `ColumnTransformer` records its passthrough columns at fit time, so
   `transform` and `feature_names_out` keep the fitted names and order instead of
   deriving the remainder from each batch. A fitted passthrough column missing
