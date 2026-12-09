@@ -65,17 +65,32 @@ impl RunningStdDev {
 /// Mean of a complete window. The caller has already filtered out nulls.
 pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
     let count = window.len() as f64;
-    let mean = window.iter().flatten().copied().sum::<f64>() / count;
-    if !mean.is_infinite() {
-        return mean;
+    let (sum, abs_sum) = window
+        .iter()
+        .flatten()
+        .fold((0.0_f64, 0.0_f64), |(s, a), &v| (s + v, a + v.abs()));
+    // A plain sum errs by at most about count * EPSILON * abs_sum; keep it when that is
+    // negligible next to the sum, and compensate only when large terms cancel or overflow.
+    if sum.is_finite() && abs_sum.is_finite() && count * f64::EPSILON * abs_sum <= 1e-12 * sum.abs()
+    {
+        return sum / count;
+    }
+    if abs_sum == 0.0 {
+        return sum / count;
     }
 
-    let magnitude = window.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
-    if !magnitude.is_finite() {
-        return mean;
-    }
-
-    let scale = power_of_two_scale(magnitude);
+    // A finite plain sum has finite partial sums, so compensation needs no rescaling, and
+    // rescaling would flush tiny terms next to huge ones to zero.
+    let scale = if sum.is_finite() {
+        1.0
+    } else {
+        let magnitude = window.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
+        if !magnitude.is_finite() {
+            // NaN and infinities propagate exactly as a plain sum would.
+            return sum / count;
+        }
+        power_of_two_scale(magnitude)
+    };
     let mut sum = 0.0_f64;
     let mut correction = 0.0_f64;
     for &value in window.iter().flatten() {
@@ -90,7 +105,10 @@ pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
         sum = next;
     }
     let total = sum + correction;
-    let mean = if total.abs() < 1.0 {
+    let mean = if !total.is_finite() {
+        // The parts are finite but their total overflows: divide them before combining.
+        (sum / count + correction / count) * scale
+    } else if total.abs() < 1.0 {
         // Rescale a small residual before dividing it into the subnormal range.
         (total * scale) / count
     } else {
