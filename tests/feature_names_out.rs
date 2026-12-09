@@ -440,6 +440,46 @@ fn missing_fitted_columns_are_invalid_input() {
 }
 
 #[test]
+fn reordered_input_columns_are_invalid_input() {
+    let mut union = FeatureUnion::new(vec![(
+        "scale".into(),
+        Box::new(StandardScaler::new()) as Box<dyn DataFrameTransformer>,
+    )])
+    .unwrap();
+    union
+        .fit(frame(
+            3,
+            vec![
+                f64_col("a", &[1.0, 2.0, 3.0]),
+                f64_col("b", &[4.0, 5.0, 6.0]),
+            ],
+        ))
+        .unwrap();
+
+    let reordered = frame(
+        3,
+        vec![
+            f64_col("b", &[4.0, 5.0, 6.0]),
+            f64_col("a", &[1.0, 2.0, 3.0]),
+        ],
+    );
+    let result = union.transform(reordered);
+    assert!(
+        matches!(result, Err(Error::InvalidInput(_))),
+        "reordered transform input must be rejected as InvalidInput, got {:?}",
+        result.as_ref().map(names)
+    );
+
+    let err = union
+        .feature_names_out(&["b".to_string(), "a".to_string()])
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput(_)),
+        "reordered feature_names_out input must be rejected as InvalidInput, got {err:?}"
+    );
+}
+
+#[test]
 fn generated_name_collisions_are_invalid_input() {
     let mut dt = DatetimeFeatures::new();
     dt.fit(date_df()).unwrap();

@@ -27,6 +27,11 @@ pub enum EWMASmoothing {
     /// Center of mass: `alpha = 1 / (1 + com)`, with `com >= 0`.
     Com(f64),
     /// `alpha = 1 - exp(ln(0.5) / half_life)`, with `half_life > 0`.
+    ///
+    /// Very large half-lives give an `alpha` below `f64::EPSILON / 2`, where
+    /// `1 - alpha` rounds to `1.0`: the weights are then equal to within f64
+    /// precision, so the mean of `n` rows is the plain mean, off from exact
+    /// weighting by a relative amount of about `n * alpha`.
     HalfLife(f64),
 }
 
@@ -199,12 +204,26 @@ impl ExponentiallyWeightedMovingAverage {
                         h
                     )));
                 }
-                1.0 - (0.5_f64).powf(1.0 / h)
+                // The pandas form `1 - 0.5^(1/h)` loses digits as `0.5^(1/h)`
+                // nears 1; below sqrt(EPSILON) the exact `-expm1(-ln 2 / h)`
+                // takes over, so every alpha the pandas form gave keeps its value.
+                let alpha = 1.0 - (0.5_f64).powf(1.0 / h);
+                if alpha >= f64::EPSILON.sqrt() {
+                    alpha
+                } else {
+                    -(-std::f64::consts::LN_2 / h).exp_m1()
+                }
             }
         };
-        if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+        if !alpha.is_finite() {
             return Err(Error::InvalidInput(format!(
                 "EWMA: smoothing yields non-finite alpha {}",
+                alpha
+            )));
+        }
+        if alpha <= 0.0 || alpha > 1.0 {
+            return Err(Error::InvalidInput(format!(
+                "EWMA: smoothing yields alpha {} outside (0, 1]",
                 alpha
             )));
         }
@@ -543,6 +562,57 @@ mod tests {
         let alpha_out = output(&alpha.transform(df).unwrap(), "x_ewm_mean_0.5");
 
         assert_eq!(hl_out, alpha_out);
+    }
+
+    #[test]
+    fn test_large_finite_half_life_fits_with_a_positive_alpha() {
+        let df = make_df(&[1.0, 2.0]);
+        for h in [1e9, 1e15, 1e17, 1e300] {
+            let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::HalfLife(h));
+            e.fit(df.clone()).unwrap();
+            let expected = -(-std::f64::consts::LN_2 / h).exp_m1();
+            assert_relative_eq!(
+                e.alpha,
+                expected,
+                epsilon = 0.0,
+                max_relative = f64::EPSILON
+            );
+            // Adjusted mean of [1, 2]: (1 * (1 - alpha) + 2) / ((1 - alpha) + 1).
+            let result = e.transform(df.clone()).unwrap();
+            let got = output(&result, &format!("x_ewm_mean_{}", e.alpha));
+            let exact = ((1.0 - expected) + 2.0) / ((1.0 - expected) + 1.0);
+            assert_eq!(got[0], Some(1.0));
+            assert_relative_eq!(
+                got[1].unwrap(),
+                exact,
+                epsilon = 0.0,
+                max_relative = 4.0 * f64::EPSILON
+            );
+        }
+    }
+
+    #[test]
+    fn test_half_life_alpha_keeps_the_pandas_value_where_it_is_precise() {
+        for h in [0.5, 2.0, 21.0, 252.0, 1e4, 1e7] {
+            let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::HalfLife(h));
+            e.fit(make_df(&[1.0])).unwrap();
+            assert_eq!(e.alpha, 1.0 - 0.5_f64.powf(1.0 / h));
+        }
+    }
+
+    #[test]
+    fn test_invalid_half_lives_are_rejected_with_the_right_reason() {
+        let reason = |h: f64| {
+            let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::HalfLife(h));
+            match e.fit(make_df(&[1.0])).unwrap_err() {
+                Error::InvalidInput(message) => message,
+                other => panic!("unexpected error {other:?}"),
+            }
+        };
+        assert!(reason(0.0).contains("half_life must be > 0"));
+        assert!(reason(-1.0).contains("half_life must be > 0"));
+        assert!(reason(f64::INFINITY).contains("alpha 0 outside (0, 1]"));
+        assert!(reason(f64::NAN).contains("non-finite alpha NaN"));
     }
 
     #[test]

@@ -32,14 +32,15 @@ pub trait ScoreFunction: Send + Sync {
 ///
 /// Where `SS_between` is the between-group sum of squares and `SS_within`
 /// is the within-group sum of squares. Higher F-values indicate stronger
-/// class separation. A feature with zero within-class variance and non-zero
-/// between-class variance scores positive infinity; a constant feature scores
-/// zero. Rows with a null feature value or null target are excluded per column,
-/// and the degrees of freedom are computed from the remaining observations. A
-/// feature with no usable values, or with fewer than two observed target
-/// classes, is rejected. Deviations outside the finite `f64` range are
-/// rejected with [`Error::InvalidInput`]; center or scale the feature before
-/// scoring.
+/// class separation. With positive residual degrees of freedom, a feature
+/// with zero within-class variance and non-zero between-class variance scores
+/// positive infinity. A constant feature scores zero. Rows with a null feature
+/// value or null target are excluded per column, and the degrees of freedom are
+/// computed from the remaining observations. A feature with no usable values,
+/// or with fewer than two observed target classes, is rejected. If each
+/// observed class has just one row, the F-statistic is undefined and the
+/// feature scores zero. Deviations outside the finite `f64` range are rejected
+/// with [`Error::InvalidInput`]; center or scale the feature before scoring.
 ///
 /// Requires the target column to be [`Float64`](DataType::Float64).
 pub struct FClassif;
@@ -118,12 +119,6 @@ impl ScoreFunction for FClassif {
                 )));
             }
 
-            let feature_origin = observed[0].0;
-            let feature_mean_offset = observed
-                .iter()
-                .map(|(value, _)| value - feature_origin)
-                .sum::<f64>()
-                / observed.len() as f64;
             let mut observed_classes: Vec<f64> =
                 observed.iter().map(|(_, target)| *target).collect();
             observed_classes.sort_by(|a, b| a.total_cmp(b));
@@ -134,6 +129,18 @@ impl ScoreFunction for FClassif {
                      Impute or drop it first."
                 )));
             }
+            let df_within = observed.len() - observed_classes.len();
+            if df_within == 0 {
+                scores.push((name, 0.0));
+                continue;
+            }
+
+            let feature_origin = observed[0].0;
+            let feature_mean_offset = observed
+                .iter()
+                .map(|(value, _)| value - feature_origin)
+                .sum::<f64>()
+                / observed.len() as f64;
 
             // Pass 1: collect per-group deviations in origin-shifted space.
             // Squaring these directly overflows at large-but-finite feature
@@ -201,17 +208,11 @@ impl ScoreFunction for FClassif {
                 }
             }
 
-            let n_observed = observed.len() as f64;
-            let n_classes = observed_classes.len() as f64;
-            let df_between = n_classes - 1.0;
-            let df_within = n_observed - n_classes;
-
+            let df_between = (observed_classes.len() - 1) as f64;
             let f_stat = if ss_within == 0.0 {
                 if ss_between > 0.0 { f64::INFINITY } else { 0.0 }
-            } else if df_within <= 0.0 {
-                0.0
             } else {
-                (ss_between / df_between) / (ss_within / df_within)
+                (ss_between / df_between) / (ss_within / df_within as f64)
             };
 
             scores.push((name, f_stat));
@@ -709,17 +710,16 @@ mod tests {
     }
 
     #[test]
-    fn test_f_classif_two_sample_perfect_separator_scores_infinity() {
-        let features = DataFrame::new(
-            2,
-            vec![Column::from(Series::new("perfect".into(), &[0.0_f64, 1.0]))],
-        )
-        .unwrap();
-        let target = Column::from(Series::new("target".into(), &[0.0_f64, 1.0]));
+    fn test_f_classif_singleton_classes_score_zero() {
+        for values in [&[0.0_f64, 1.0][..], &[0.0_f64, 1.0, 2.0][..]] {
+            let feature = Column::from(Series::new("feature".into(), values));
+            let target = Column::from(Series::new("target".into(), values));
+            let features = DataFrame::new(values.len(), vec![feature]).unwrap();
 
-        let scores = FClassif::new().score(&features, &target).unwrap();
+            let scores = FClassif::new().score(&features, &target).unwrap();
 
-        assert_eq!(scores, vec![("perfect".to_string(), f64::INFINITY)]);
+            assert_eq!(scores, vec![("feature".to_string(), 0.0)]);
+        }
     }
 
     #[test]
@@ -885,6 +885,32 @@ mod tests {
             skb.transform(features).unwrap().get_column_names(),
             &["complete"]
         );
+    }
+
+    #[test]
+    fn test_select_kbest_ranks_singleton_classes_below_a_finite_score() {
+        let partial = Column::from(Series::new(
+            "partial".into(),
+            &[Some(0.0_f64), None, Some(1.0), Some(2.0), None],
+        ));
+        let complete = Column::from(Series::new(
+            "complete".into(),
+            &[0.0_f64, 1.0, 2.0, 3.0, 4.0],
+        ));
+        let features = DataFrame::new(5, vec![partial, complete]).unwrap();
+        let target = Column::from(Series::new("target".into(), &[0.0_f64, 0.0, 1.0, 2.0, 2.0]));
+        let y = DataFrame::new(5, vec![target]).unwrap();
+        let mut skb = SelectKBest::new(1, Box::new(FClassif::new()));
+
+        skb.fit(features.clone(), y).unwrap();
+
+        assert_eq!(
+            skb.transform(features).unwrap().get_column_names(),
+            &["complete"]
+        );
+        let scores = skb.scores().unwrap();
+        assert!(scores[0].1.is_finite() && scores[0].1 > 0.0);
+        assert_eq!(scores[1], ("partial".to_string(), 0.0));
     }
 
     #[test]

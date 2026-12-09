@@ -24,6 +24,7 @@ lazy = ["polars/lazy", "polars/strings", "polars/log"]
 
 [dev-dependencies]
 approx = "0.5"
+proptest = "1"
 criterion = "0.8"
 
 [lib]
@@ -35,6 +36,10 @@ bench = false
 
 [[test]]
 name = "lazyframe_integration"
+required-features = ["lazy"]
+
+[[test]]
+name = "lazy_pipeline_fit_shape"
 required-features = ["lazy"]
 
 [[bench]]

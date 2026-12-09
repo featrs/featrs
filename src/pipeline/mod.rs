@@ -29,17 +29,26 @@ use polars::prelude::*;
 /// Trait alias for [`Box<dyn ...>`](Box) type erasure in [`Pipeline`],
 /// [`ColumnTransformer`] and [`FeatureUnion`].
 ///
-/// Automatically implemented for any type that satisfies both
-/// [`Fit<DataFrame, Output = ()>`](crate::traits::Fit) and
-/// [`Transform<DataFrame, Output = DataFrame>`](crate::traits::Transform).
+/// Automatically implemented for any type that satisfies
+/// [`Fit<DataFrame, Output = ()>`](crate::traits::Fit),
+/// [`Transform<DataFrame, Output = DataFrame>`](crate::traits::Transform),
+/// [`FeatureNamesOut`], [`Send`], and [`Sync`].
 /// [`FeatureNamesOut`] is a supertrait, so every pipeline step can also report
 /// its output schema before transforming data.
 pub trait DataFrameTransformer:
-    Fit<DataFrame, Output = ()> + Transform<DataFrame, Output = DataFrame> + FeatureNamesOut
+    Fit<DataFrame, Output = ()>
+    + Transform<DataFrame, Output = DataFrame>
+    + FeatureNamesOut
+    + Send
+    + Sync
 {
 }
 impl<T> DataFrameTransformer for T where
-    T: Fit<DataFrame, Output = ()> + Transform<DataFrame, Output = DataFrame> + FeatureNamesOut
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FeatureNamesOut
+        + Send
+        + Sync
 {
 }
 
@@ -135,15 +144,27 @@ pub(crate) fn ensure_step_output(
     name: &str,
     phase: &str,
 ) -> Result<()> {
+    ensure_step_output_for("Pipeline", in_rows, out, i, name, phase)
+}
+
+/// [`ensure_step_output`] with the pipeline type named in the error message.
+pub(crate) fn ensure_step_output_for(
+    owner: &str,
+    in_rows: usize,
+    out: &DataFrame,
+    i: usize,
+    name: &str,
+    phase: &str,
+) -> Result<()> {
     if out.height() != in_rows {
         return Err(Error::InvalidInput(format!(
-            "Pipeline: step {i} ('{name}') failed during {phase}: returned {} rows but the input has {in_rows} rows.",
+            "{owner}: step {i} ('{name}') failed during {phase}: returned {} rows but the input has {in_rows} rows.",
             out.height(),
         )));
     }
     if out.width() == 0 {
         return Err(Error::InvalidInput(format!(
-            "Pipeline: step {i} ('{name}') failed during {phase}: returned a DataFrame with 0 columns.",
+            "{owner}: step {i} ('{name}') failed during {phase}: returned a DataFrame with 0 columns.",
         )));
     }
     Ok(())
