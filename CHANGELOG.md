@@ -68,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MutualInformationSelector` with `MITask::Classification` drops rows whose
+  label occurs only once before a feature is scored. They were already left out
+  of the sample count but still counted as neighbours of the other rows and in
+  the range the feature is scaled by, so they changed the scores. Scores on
+  data with such labels change; data without them scores as before (#423).
 - `LazyPipeline::fit` and `fit_lazy` reject an intermediate step whose eager
   `transform` changes the row count or returns a `DataFrame` with 0 columns,
   matching `Pipeline::fit`. The error names the offending step, and a failed

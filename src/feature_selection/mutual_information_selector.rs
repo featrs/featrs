@@ -78,9 +78,15 @@ pub enum MITask {
 /// where `c_i` is the number of rows sharing row `i`'s label, `k_i` the smaller
 /// of `n_neighbors` and `c_i - 1`, and `m_i` the number of rows of any label
 /// within row `i`'s distance to its `k_i`-th same-label neighbour in the feature
-/// space. Rows whose label occurs only once are left out of the means. Compared
-/// with running the continuous estimator on a jittered target, this costs no
-/// arbitrary offset and does not depend on the order of the rows.
+/// space. Compared with running the continuous estimator on a jittered target,
+/// this costs no arbitrary offset and does not depend on the order of the rows.
+///
+/// A row whose label occurs only once among a feature's usable rows has no
+/// same-label neighbour and is dropped before that feature is scored, as in
+/// scikit-learn: it is not counted in `N`, in any `m_i`, or in the range the
+/// feature is scaled by, so adding or removing such rows never changes a score.
+/// A feature left with fewer than two rows, or with a single label, is scored
+/// `0.0`; when every label is unique, every feature scores `0.0`.
 ///
 /// `n_neighbors` is clamped to `[1, rows - 1]` per feature, so asking for more
 /// neighbours than there are usable rows is safe rather than an error — but a
@@ -337,6 +343,16 @@ impl Transform<DataFrame> for MutualInformationSelector {
 /// A feature or target that never changes, and a feature with fewer than two
 /// usable rows, is scored `0.0`.
 fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 {
+    // Singleton-label rows go first, so the range the feature is scaled by and
+    // every count in the estimate come from the same rows.
+    let eligible;
+    let pairs = match task {
+        MITask::Classification => {
+            eligible = without_singleton_labels(pairs);
+            &eligible[..]
+        }
+        MITask::Regression => pairs,
+    };
     if pairs.len() < 2 {
         return 0.0;
     }
@@ -368,6 +384,15 @@ fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 
     }
 }
 
+/// The `(feature, label)` pairs whose label occurs at least twice, in order.
+fn without_singleton_labels(pairs: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    pairs
+        .iter()
+        .filter(|&&(_, label)| pairs.iter().filter(|&&(_, other)| other == label).count() >= 2)
+        .copied()
+        .collect()
+}
+
 /// Smallest and largest value of one coordinate of `pairs`.
 fn range_of(pairs: &[(f64, f64)], coordinate: fn(&(f64, f64)) -> f64) -> (f64, f64) {
     let mut lo = f64::INFINITY;
@@ -390,15 +415,13 @@ fn range_of(pairs: &[(f64, f64)], coordinate: fn(&(f64, f64)) -> f64) -> (f64, f
 /// over the rows whose label occurs more than once, where `c_i` counts the rows
 /// sharing row `i`'s label, `k_i` is `n_neighbors` clamped to `c_i - 1`, and
 /// `m_i` counts the rows of any label within row `i`'s distance to its `k_i`-th
-/// same-label neighbour in the feature space.
-///
-/// A row whose label occurs only once has no same-label neighbour, so it is
-/// left out of the estimate entirely: it is neither scored nor counted in any
-/// `m_i`, and `N` is the number of remaining rows (as in scikit-learn). Every
-/// term is therefore taken over the same population, and adding rows with
-/// singleton labels never changes the score. Only distances within one feature
+/// same-label neighbour in the feature space. Only distances within one feature
 /// are ever compared, so the score does not depend on the units the feature is
 /// measured in, nor on the order of the rows.
+///
+/// A row whose label occurs only once has no same-label neighbour and cannot be
+/// scored. `score_feature` drops those rows before calling this, so `N` and
+/// every `m_i` count the same rows (as in scikit-learn).
 fn estimate_mi_discrete_target(features: &[f64], labels: &[f64], n_neighbors: usize) -> f64 {
     let n = features.len();
     if n < 2 {
@@ -432,12 +455,9 @@ fn estimate_mi_discrete_target(features: &[f64], labels: &[f64], n_neighbors: us
         // the k-th distance, so the radius is nudged one float below it.
         let radius = shrink(same_label_distances[k - 1]);
 
-        // Singleton-label rows are outside the estimate, so they must not
-        // inflate the marginal neighbour count either.
         let m = features
             .iter()
-            .zip(&label_counts)
-            .filter(|&(&value, &count)| count >= 2 && (features[i] - value).abs() <= radius)
+            .filter(|&&value| (features[i] - value).abs() <= radius)
             .count();
 
         k_sum += digamma(k as f64);
@@ -1157,44 +1177,118 @@ mod tests {
         assert_eq!(selected(&mi, features), ["dirty"]);
     }
 
+    /// `values` with `extra` spliced in at scattered row positions, so added
+    /// rows are interleaved with the fixture's rows rather than appended.
+    fn spliced(values: &[f64], extra: [f64; 4]) -> Vec<f64> {
+        let mut out = values.to_vec();
+        for (position, value) in [0, 11, 25, 43].into_iter().zip(extra) {
+            out.insert(position, value);
+        }
+        out
+    }
+
     #[test]
     fn test_singleton_labels_do_not_change_the_scores() {
-        // Issue #423: four extra rows, each with a label seen nowhere else,
-        // placed inside the informative feature's class bands.
-        let (features, target) = classification_features(N);
-        let base = fitted(MutualInformationSelector::new().k(1), features, target);
+        // Issue #423: four extra rows, each with a label seen nowhere else. Two
+        // sit inside the informative feature's class bands (they would be
+        // counted as neighbours) and two far outside every feature's range
+        // (they would change the scaling, and with it which distances tie).
+        let labels = spliced(&classes(N), [2.0, 3.0, 4.0, 5.0]);
+        let informative = spliced(&separating(N), [-1000.3, 10.5, 7777.7, 130.5]);
+        let unrelated = spliced(&uniform(N, 12_345), [-3.7, 0.0, 9.1, 0.75]);
+        let constant = spliced(&[5.0; N], [5.0, 6.0, 5.0, -1.0]);
 
-        let mut informative = separating(N);
-        informative.extend([0.5, 10.5, 120.5, 130.5]);
-        let mut unrelated = uniform(N, 12_345);
-        unrelated.extend([-0.5, 0.0, 0.25, 0.75]);
-        let mut constant = vec![5.0; N];
-        constant.extend([5.0; 4]);
-        let mut labels = classes(N);
-        labels.extend([2.0, 3.0, 4.0, 5.0]);
-        let features = DataFrame::new(
-            N + 4,
-            vec![
-                col("informative", &informative),
-                col("unrelated", &unrelated),
-                col("constant", &constant),
-            ],
-        )
-        .unwrap();
-        let with_singletons = fitted(
-            MutualInformationSelector::new().k(1),
-            features,
-            target_of(&labels),
-        );
+        for n_neighbors in [1, 2, 3, 999] {
+            let selector = || MutualInformationSelector::new().n_neighbors(n_neighbors);
+            let (features, target) = classification_features(N);
+            let base = fitted(selector(), features, target);
 
-        for name in ["informative", "unrelated", "constant"] {
-            assert_relative_eq!(
-                score_of(&with_singletons, name),
-                score_of(&base, name),
-                epsilon = 1e-12
+            let features = DataFrame::new(
+                N + 4,
+                vec![
+                    col("informative", &informative),
+                    col("unrelated", &unrelated),
+                    col("constant", &constant),
+                ],
+            )
+            .unwrap();
+            let with_singletons = fitted(selector(), features, target_of(&labels));
+
+            // The rows that are scored are the same rows in the same order, so
+            // the scores are identical, not merely close.
+            for name in ["informative", "unrelated", "constant"] {
+                assert_eq!(
+                    score_of(&with_singletons, name),
+                    score_of(&base, name),
+                    "{name} with n_neighbors = {n_neighbors}"
+                );
+            }
+            assert!(score_of(&with_singletons, "informative") > 0.5);
+            assert_eq!(score_of(&with_singletons, "constant"), 0.0);
+        }
+    }
+
+    #[test]
+    fn test_singleton_labels_do_not_change_tied_scores() {
+        // Repeated feature values give zero-radius neighbourhoods, where a
+        // singleton-label row on the same value would be counted in `m_i`.
+        let feature = [1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 2.0];
+        let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0];
+        let mut feature_with = feature.to_vec();
+        feature_with.extend([1.0, 2.0, 1.5, 40.0]);
+        let mut labels_with = labels.to_vec();
+        labels_with.extend([7.0, 8.0, 9.0, 10.0]);
+
+        for n_neighbors in [1, 3, 99] {
+            let selector = || MutualInformationSelector::new().n_neighbors(n_neighbors);
+            let base = fitted(
+                selector(),
+                DataFrame::new(8, vec![col("f", &feature)]).unwrap(),
+                target_of(&labels),
+            );
+            let with_singletons = fitted(
+                selector(),
+                DataFrame::new(12, vec![col("f", &feature_with)]).unwrap(),
+                target_of(&labels_with),
+            );
+            assert_eq!(
+                score_of(&with_singletons, "f"),
+                score_of(&base, "f"),
+                "n_neighbors = {n_neighbors}"
             );
         }
-        assert!(score_of(&with_singletons, "informative") > 0.5);
+    }
+
+    #[test]
+    fn test_label_left_singleton_by_unusable_rows_is_dropped() {
+        // Label 2 has three rows, but the feature is null in one and NaN in
+        // another, so for this feature it is a singleton and row 6 is dropped.
+        let dirty = [
+            Some(1.0),
+            Some(2.0),
+            Some(3.0),
+            Some(10.0),
+            Some(11.0),
+            Some(12.0),
+            Some(2.5),
+            None,
+            Some(f64::NAN),
+        ];
+        let features =
+            DataFrame::new(9, vec![Column::from(Series::new("f".into(), &dirty[..]))]).unwrap();
+        let with_singleton = fitted(
+            MutualInformationSelector::new(),
+            features,
+            target_of(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]),
+        );
+        let base = fitted(
+            MutualInformationSelector::new(),
+            DataFrame::new(6, vec![col("f", &[1.0, 2.0, 3.0, 10.0, 11.0, 12.0])]).unwrap(),
+            target_of(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        );
+
+        assert!(score_of(&base, "f") > 0.5);
+        assert_eq!(score_of(&with_singleton, "f"), score_of(&base, "f"));
     }
 
     #[test]
@@ -1216,6 +1310,20 @@ mod tests {
 
         assert_eq!(score_of(&mi, "a"), 0.0);
         assert_eq!(score_of(&mi, "b"), 0.0);
+    }
+
+    #[test]
+    fn test_one_repeated_label_among_singletons_scores_zero() {
+        // Once the two singleton rows are dropped the target has one label.
+        let features =
+            DataFrame::new(7, vec![col("f", &[1.0, 2.0, 3.0, 4.0, 5.0, 9.0, -3.0])]).unwrap();
+        let mi = fitted(
+            MutualInformationSelector::new(),
+            features,
+            target_of(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0]),
+        );
+
+        assert_eq!(score_of(&mi, "f"), 0.0);
     }
 
     #[test]
