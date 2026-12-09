@@ -70,8 +70,13 @@ impl QuantileTransformer {
     ///
     /// The actual number used during `fit` is `min(n_quantiles, n_samples)`.
     /// More quantiles give a finer-grained approximation of the distribution.
+    ///
+    /// Calling this after `fit` clears the fitted state, so the transformer
+    /// must be refit before `transform` or `inverse_transform`.
     pub fn n_quantiles(mut self, n: usize) -> Self {
         self.n_quantiles = n;
+        self.fitted = false;
+        self.references = None;
         self
     }
 
@@ -803,5 +808,50 @@ mod tests {
     #[test]
     fn test_reports_invertible() {
         assert!(QuantileTransformer::new().is_invertible());
+    }
+
+    /// Regression for #311: `n_quantiles` after `fit` used to keep the old
+    /// reference grid.
+    #[test]
+    fn test_n_quantiles_after_fit_clears_fitted_state() {
+        let df = make_test_df();
+        let mut qt = QuantileTransformer::new().n_quantiles(5);
+        qt.fit(df.clone()).unwrap();
+        let mut qt = qt.n_quantiles(2);
+        let err = qt.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = qt.inverse_transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = qt
+            .feature_names_out(&["a".to_string(), "b".to_string()])
+            .unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+
+        qt.fit(df.clone()).unwrap();
+        let mut fresh = QuantileTransformer::new().n_quantiles(2);
+        fresh.fit(df.clone()).unwrap();
+        assert!(
+            qt.transform(df.clone())
+                .unwrap()
+                .equals(&fresh.transform(df).unwrap())
+        );
+    }
+
+    /// Regression for #311: repeated `n_quantiles` calls after `fit` keep the
+    /// transformer unfitted, and a refit that fails leaves it unfitted too.
+    #[test]
+    fn test_n_quantiles_after_fit_stays_unfitted_until_refit_succeeds() {
+        let df = make_test_df();
+        let mut qt = QuantileTransformer::new().n_quantiles(5);
+        qt.fit(df.clone()).unwrap();
+        let mut qt = qt.n_quantiles(3).n_quantiles(0);
+        let err = qt.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = qt.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let err = qt.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = qt.inverse_transform(df).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
     }
 }
