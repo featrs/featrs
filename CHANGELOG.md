@@ -76,6 +76,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `StandardScaler::with_mean` and `with_std`, `RobustScaler::with_centering`
+  and `with_scaling`, and `QuantileTransformer::n_quantiles` now clear the
+  fitted state when called after `fit`, so the transformer must be refit,
+  matching `PowerTransformer` and `LogTransformer`. Previously they changed the
+  setting but kept the old fit, so `transform` and `inverse_transform` used
+  stale parameters without an error; they now return `Error::NotFitted` (#311).
 - `CountVectorizer` and `TFIDFVectorizer` reject a `Tokenizer::WordRegex` token
   that contains a space when `ngram_range` goes above `1`, in both `fit` and
   `transform`, with `Error::InvalidInput`. N-grams are joined with a space, so
