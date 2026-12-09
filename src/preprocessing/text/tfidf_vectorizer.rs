@@ -643,6 +643,20 @@ mod tests {
     /// `ln(4 / 3) + 1 = 1.2876820724517808`, and `and`/`ran`/`sat` occur in one,
     /// so theirs are `ln(4 / 2) + 1 = 1.6931471805599454`.
     #[test]
+    fn test_spaced_tokens_with_ngrams_are_rejected() {
+        // Issue #303, through the inner CountVectorizer: ["x y", "z"] and
+        // ["x", "y z"] would share the term "x y z".
+        let mut v = TFIDFVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex(r"[a-z ]+".into()))
+            .ngram_range(2, 2);
+        match v.fit(make_df(&["x y|z", "x|y z"])) {
+            Err(Error::InvalidInput(message)) => assert!(message.contains("\"x y\""), "{message}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_manual_tfidf_matches_the_sklearn_formula() {
         let (v, df) = fit_on(
             &["the cat sat", "the dog ran", "cat and dog"],

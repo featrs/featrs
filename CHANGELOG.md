@@ -68,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CountVectorizer` and `TFIDFVectorizer` reject a `Tokenizer::WordRegex` token
+  that contains a space when `ngram_range` goes above `1`, in both `fit` and
+  `transform`, with `Error::InvalidInput`. N-grams are joined with a space, so
+  `["x y", "z"]` and `["x", "y z"]` both became the term `"x y z"` and were
+  counted in one column. Unigram-only vectorizers and the whitespace tokenizer
+  are unchanged (#303).
 - `MutualInformationSelector` with `MITask::Classification` drops rows whose
   label occurs only once before a feature is scored. They were already left out
   of the sample count but still counted as neighbours of the other rows and in
