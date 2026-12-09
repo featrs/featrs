@@ -280,12 +280,13 @@ impl ExponentiallyWeightedMovingAverage {
                     let value = match self.statistic {
                         EWMAStatistic::Mean => {
                             if self.adjust {
-                                // Update the normalized mean itself: the new row's share
-                                // of the weight is 1 / wnorm, and a convex combination
+                                // Update the normalized mean itself: a convex combination
                                 // of finite values cannot overflow as the raw sum can.
-                                wnorm = 1.0 + (1.0 - alpha) * wnorm;
-                                let share = 1.0 / wnorm;
-                                wmean = (1.0 - share) * wmean + share * x;
+                                // The old weight is kept / wnorm, not 1 - 1 / wnorm, which
+                                // rounds to zero when kept is below half an ulp of 1.
+                                let kept = (1.0 - alpha) * wnorm;
+                                wnorm = 1.0 + kept;
+                                wmean = (kept / wnorm) * wmean + x / wnorm;
                                 wmean
                             } else {
                                 let y = match prev {
@@ -539,6 +540,23 @@ mod tests {
             epsilon = 0.0,
             max_relative = 2.0 * f64::EPSILON
         );
+    }
+
+    #[test]
+    fn test_adjusted_mean_keeps_a_previous_weight_below_half_an_ulp() {
+        // (1 - alpha) * 1 is 2^-53, so 1 + 2^-53 rounds to 1 and 1 - 1 / wnorm is 0.
+        let alpha = 0.9999999999999999;
+        let adjusted = |vals: &[f64]| {
+            let df = make_df(vals);
+            let mut e =
+                ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(alpha));
+            e.fit(df.clone()).unwrap();
+            let name = e.output_name("x");
+            output(&e.transform(df).unwrap(), &name)
+        };
+        let kept = 1.0 - alpha;
+        assert_eq!(adjusted(&[1e308, 0.0])[1], Some(kept * 1e308));
+        assert_eq!(adjusted(&[f64::INFINITY, 0.0])[1], Some(f64::INFINITY));
     }
 
     #[test]
