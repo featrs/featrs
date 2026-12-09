@@ -87,13 +87,20 @@ pub struct FeatureHasher {
 impl FeatureHasher {
     /// Create a new `FeatureHasher`.
     ///
-    /// * `columns` — names of string columns to hash; `fit` rejects an empty
-    ///   selection
+    /// * `columns` — names of string columns to hash; duplicate names are
+    ///   ignored after their first occurrence, so each column is hashed once;
+    ///   `fit` rejects an empty selection
     /// * `n_features` — number of hash buckets (output dimension)
     pub fn new(columns: &[&str], n_features: usize) -> Self {
+        let mut selected: Vec<String> = Vec::with_capacity(columns.len());
+        for column in columns {
+            if !selected.iter().any(|s| s == column) {
+                selected.push((*column).to_owned());
+            }
+        }
         Self {
             fitted: false,
-            columns: columns.iter().map(|s| s.to_string()).collect(),
+            columns: selected,
             n_features,
             field_aware: false,
         }
