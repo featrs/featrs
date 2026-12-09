@@ -390,7 +390,13 @@ fn range_of(pairs: &[(f64, f64)], coordinate: fn(&(f64, f64)) -> f64) -> (f64, f
 /// over the rows whose label occurs more than once, where `c_i` counts the rows
 /// sharing row `i`'s label, `k_i` is `n_neighbors` clamped to `c_i - 1`, and
 /// `m_i` counts the rows of any label within row `i`'s distance to its `k_i`-th
-/// same-label neighbour in the feature space. Only distances within one feature
+/// same-label neighbour in the feature space.
+///
+/// A row whose label occurs only once has no same-label neighbour, so it is
+/// left out of the estimate entirely: it is neither scored nor counted in any
+/// `m_i`, and `N` is the number of remaining rows (as in scikit-learn). Every
+/// term is therefore taken over the same population, and adding rows with
+/// singleton labels never changes the score. Only distances within one feature
 /// are ever compared, so the score does not depend on the units the feature is
 /// measured in, nor on the order of the rows.
 fn estimate_mi_discrete_target(features: &[f64], labels: &[f64], n_neighbors: usize) -> f64 {
@@ -426,9 +432,12 @@ fn estimate_mi_discrete_target(features: &[f64], labels: &[f64], n_neighbors: us
         // the k-th distance, so the radius is nudged one float below it.
         let radius = shrink(same_label_distances[k - 1]);
 
+        // Singleton-label rows are outside the estimate, so they must not
+        // inflate the marginal neighbour count either.
         let m = features
             .iter()
-            .filter(|&&value| (features[i] - value).abs() <= radius)
+            .zip(&label_counts)
+            .filter(|&(&value, &count)| count >= 2 && (features[i] - value).abs() <= radius)
             .count();
 
         k_sum += digamma(k as f64);
@@ -1146,6 +1155,67 @@ mod tests {
         // 38 usable rows remain and the feature still determines the class.
         assert!(score_of(&mi, "dirty") > 0.0);
         assert_eq!(selected(&mi, features), ["dirty"]);
+    }
+
+    #[test]
+    fn test_singleton_labels_do_not_change_the_scores() {
+        // Issue #423: four extra rows, each with a label seen nowhere else,
+        // placed inside the informative feature's class bands.
+        let (features, target) = classification_features(N);
+        let base = fitted(MutualInformationSelector::new().k(1), features, target);
+
+        let mut informative = separating(N);
+        informative.extend([0.5, 10.5, 120.5, 130.5]);
+        let mut unrelated = uniform(N, 12_345);
+        unrelated.extend([-0.5, 0.0, 0.25, 0.75]);
+        let mut constant = vec![5.0; N];
+        constant.extend([5.0; 4]);
+        let mut labels = classes(N);
+        labels.extend([2.0, 3.0, 4.0, 5.0]);
+        let features = DataFrame::new(
+            N + 4,
+            vec![
+                col("informative", &informative),
+                col("unrelated", &unrelated),
+                col("constant", &constant),
+            ],
+        )
+        .unwrap();
+        let with_singletons = fitted(
+            MutualInformationSelector::new().k(1),
+            features,
+            target_of(&labels),
+        );
+
+        for name in ["informative", "unrelated", "constant"] {
+            assert_relative_eq!(
+                score_of(&with_singletons, name),
+                score_of(&base, name),
+                epsilon = 1e-12
+            );
+        }
+        assert!(score_of(&with_singletons, "informative") > 0.5);
+    }
+
+    #[test]
+    fn test_all_singleton_labels_score_zero() {
+        let n = 6;
+        let features = DataFrame::new(
+            n,
+            vec![
+                col("a", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                col("b", &[6.0, 1.0, 5.0, 2.0, 4.0, 3.0]),
+            ],
+        )
+        .unwrap();
+        let mi = fitted(
+            MutualInformationSelector::new().k(1),
+            features,
+            target_of(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
+        );
+
+        assert_eq!(score_of(&mi, "a"), 0.0);
+        assert_eq!(score_of(&mi, "b"), 0.0);
     }
 
     #[test]
