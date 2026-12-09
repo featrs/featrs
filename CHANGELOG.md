@@ -36,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LeaveOneOutEncoder` training encodings no longer depend on the row's own
   target. The smoothing prior and the singleton fallback are now the mean of
   the other rows' usable targets instead of the global mean over every row,
-  and both the prior and the category statistic are built from running means
-  of the other rows, so an extreme own value cannot cancel them away. A row
+  and both the prior and the category statistic are built from compensated
+  sums of the other rows, so an extreme own value cannot cancel them away and
+  small targets survive when large ones cancel. A row
   holding the only usable target in the frame is encoded as null.
   `transform_unseen` is unchanged (#430).
 - `DataFrameTransformer` now requires `Send + Sync`. Custom pipeline steps

@@ -309,27 +309,25 @@ fn compensated_add(sum: &mut f64, correction: &mut f64, value: f64) {
 /// others away) and small residuals survive when large targets cancel. Rows
 /// with a null key get `(0.0, 0)`.
 fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)> {
-    let finite = || ys.iter().flatten().filter(|v| v.is_finite());
-    let max_abs = finite().fold(0.0_f64, |m, v| m.max(v.abs()));
-    // Sum in power-of-two units small enough that no sum of all targets can overflow.
-    // shortcut: when scaled, targets below about 2^-1022 of the largest lose bits to
-    // subnormal rounding; track a separate tiny sum (as TargetEncoder does) if that matters.
-    let scale = if max_abs * (finite().count() as f64) < f64::MAX / 2.0 {
-        1.0
-    } else {
-        // 2^floor(log2(max_abs)): keep only the exponent bits, so |v / scale| < 2.
-        f64::from_bits(max_abs.to_bits() & 0x7ff0_0000_0000_0000)
-    };
+    // Sum in power-of-two units set by the row count alone, as TargetEncoder does, so no
+    // sum of finite targets can overflow and no target value or nullness changes the
+    // units. Targets that would round in those units are summed unscaled instead.
+    let scale = 2.0 * ys.len().max(1).next_power_of_two() as f64;
     let running = |order: &mut dyn Iterator<Item = usize>| {
-        let mut state: HashMap<&str, (f64, f64, u64)> = HashMap::new();
-        let mut out = vec![(0.0_f64, 0.0_f64, 0u64); ys.len()];
+        // (sum, correction) in scaled units, the unscaled tiny sum, and the count.
+        let mut state: HashMap<&str, (f64, f64, f64, u64)> = HashMap::new();
+        let mut out = vec![(0.0_f64, 0.0_f64, 0.0_f64, 0u64); ys.len()];
         for i in order {
             let Some(key) = keys[i] else { continue };
-            let entry = state.entry(key).or_insert((0.0, 0.0, 0));
+            let entry = state.entry(key).or_insert((0.0, 0.0, 0.0, 0));
             out[i] = *entry;
             if let Some(v) = ys[i].filter(|v| v.is_finite()) {
-                compensated_add(&mut entry.0, &mut entry.1, v / scale);
-                entry.2 += 1;
+                if v.abs() < f64::MIN_POSITIVE * scale {
+                    entry.2 += v;
+                } else {
+                    compensated_add(&mut entry.0, &mut entry.1, v / scale);
+                }
+                entry.3 += 1;
             }
         }
         out
@@ -339,14 +337,15 @@ fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)>
     before
         .into_iter()
         .zip(after)
-        .map(|((s_b, c_b, n_b), (s_a, c_a, n_a))| {
+        .map(|((s_b, c_b, t_b, n_b), (s_a, c_a, t_a, n_a))| {
             let n = n_b + n_a;
             if n == 0 {
                 return (0.0, 0);
             }
             let (mut sum, mut correction) = (s_b, c_b + c_a);
             compensated_add(&mut sum, &mut correction, s_a);
-            (((sum + correction) / n as f64) * scale, n)
+            let mean = ((sum + correction) / n as f64) * scale + (t_b + t_a) / n as f64;
+            (mean.clamp(-f64::MAX, f64::MAX), n)
         })
         .collect()
 }
@@ -806,6 +805,50 @@ mod tests {
     }
 
     #[test]
+    fn test_large_targets_elsewhere_do_not_round_away_small_ones() {
+        fn encode(cats: &[&str], ys: &[Option<f64>]) -> Vec<f64> {
+            let n = cats.len();
+            let x = DataFrame::new(n, vec![Column::from(Series::new("cat".into(), cats))]).unwrap();
+            let y = DataFrame::new(n, vec![Column::from(Series::new("y".into(), ys))]).unwrap();
+            let mut enc = LeaveOneOutEncoder::new();
+            enc.fit(x.clone(), y).unwrap();
+            let out = enc.transform(x).unwrap();
+            out.column("cat")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .map(Option::unwrap)
+                .collect()
+        }
+        let close = |got: f64, expected: f64| {
+            assert_relative_eq!(got, expected, epsilon = 0.0, max_relative = f64::EPSILON);
+        };
+        for cats in [["a", "b", "c", "d"], ["a"; 4]] {
+            // A huge own target must not change the scale the other rows are summed in.
+            for own in [Some(0.0), None, Some(1e308), Some(f64::MAX)] {
+                let ys = [own, Some(1e-16), Some(1e-16), Some(1e-16)];
+                close(encode(&cats, &ys)[0], 1e-16);
+            }
+            // Nor may whether the own target is usable.
+            for own in [None, Some(0.0)] {
+                let ys = [
+                    own,
+                    Some(0.16 * f64::MAX),
+                    Some(-0.16 * f64::MAX),
+                    Some(1e-17),
+                ];
+                close(encode(&cats, &ys)[0], 1e-17 / 3.0);
+            }
+        }
+        // A huge target in another category leaves this one alone.
+        let ys = [Some(1e-16), Some(1e-16), Some(1e-16), Some(f64::MAX)];
+        for v in &encode(&["a", "a", "a", "b"], &ys)[..3] {
+            close(*v, 1e-16);
+        }
+    }
+
+    #[test]
     fn test_a_row_encoding_ignores_its_own_target() {
         // Issue #430: changing only row i's target, to another finite value, NaN
         // or null, must not change row i's training encoding, singleton or not.
@@ -1007,7 +1050,7 @@ mod tests {
         //   = (3 + 2*3.25) / 4 = 9.5/4 = 19/8 = 2.375.
         assert_relative_eq!(vals[1], 19.0 / 8.0, epsilon = 1e-12);
         // The usable-target rows still follow the classic (n-1+alpha) form.
-        // row0: ((3-1) + 2*3.25) / (1+2) = 8.5/3 = 17/6.
+        // row0: prior (2+5+5)/3 = 4; ((3-1) + 2*4) / (1+2) = 10/3.
         assert_relative_eq!(vals[0], 10.0 / 3.0, epsilon = 1e-12);
         // row2: prior (1+5+5)/3 = 11/3; ((3-2) + 2*11/3) / (1+2) = 25/9.
         assert_relative_eq!(vals[2], 25.0 / 9.0, epsilon = 1e-12);
