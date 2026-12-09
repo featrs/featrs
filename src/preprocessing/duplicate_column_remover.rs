@@ -194,7 +194,7 @@ impl Transform<DataFrame> for DuplicateColumnRemover {
         })?;
         let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
         x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+            .map_err(|e| Error::InvalidInput(e.to_string()))
     }
 }
 
@@ -510,11 +510,11 @@ mod tests {
         let mut remover = DuplicateColumnRemover::new();
         remover.fit(df.clone()).unwrap();
 
-        // Transform input missing the selected column -> Computation error.
+        // Transform input missing the selected column -> InvalidInput error.
         let only_dup = df.select(["a_dup"]).unwrap();
         assert!(matches!(
             remover.transform(only_dup),
-            Err(Error::Computation(_))
+            Err(Error::InvalidInput(_))
         ));
     }
 
