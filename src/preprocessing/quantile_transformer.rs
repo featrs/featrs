@@ -822,10 +822,10 @@ mod tests {
         assert!(matches!(err, Error::NotFitted(_)), "{err}");
         let err = qt.inverse_transform(df.clone()).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)), "{err}");
-        assert!(
-            qt.feature_names_out(&["a".to_string(), "b".to_string()])
-                .is_err()
-        );
+        let err = qt
+            .feature_names_out(&["a".to_string(), "b".to_string()])
+            .unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
 
         qt.fit(df.clone()).unwrap();
         let mut fresh = QuantileTransformer::new().n_quantiles(2);
@@ -835,5 +835,23 @@ mod tests {
                 .unwrap()
                 .equals(&fresh.transform(df).unwrap())
         );
+    }
+
+    /// Regression for #311: repeated `n_quantiles` calls after `fit` keep the
+    /// transformer unfitted, and a refit that fails leaves it unfitted too.
+    #[test]
+    fn test_n_quantiles_after_fit_stays_unfitted_until_refit_succeeds() {
+        let df = make_test_df();
+        let mut qt = QuantileTransformer::new().n_quantiles(5);
+        qt.fit(df.clone()).unwrap();
+        let mut qt = qt.n_quantiles(3).n_quantiles(0);
+        let err = qt.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = qt.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let err = qt.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = qt.inverse_transform(df).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
     }
 }

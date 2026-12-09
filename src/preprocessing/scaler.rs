@@ -1575,11 +1575,10 @@ mod tests {
             assert!(matches!(err, Error::NotFitted(_)), "{err}");
             let err = scaler.inverse_transform(df.clone()).unwrap_err();
             assert!(matches!(err, Error::NotFitted(_)), "{err}");
-            assert!(
-                scaler
-                    .feature_names_out(&["a".to_string(), "b".to_string()])
-                    .is_err()
-            );
+            let err = scaler
+                .feature_names_out(&["a".to_string(), "b".to_string()])
+                .unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
 
             scaler.fit(df.clone()).unwrap();
             let mut fresh = builder(StandardScaler::new());
@@ -1645,11 +1644,10 @@ mod tests {
             assert!(matches!(err, Error::NotFitted(_)), "{err}");
             let err = scaler.inverse_transform(df.clone()).unwrap_err();
             assert!(matches!(err, Error::NotFitted(_)), "{err}");
-            assert!(
-                scaler
-                    .feature_names_out(&["a".to_string(), "b".to_string()])
-                    .is_err()
-            );
+            let err = scaler
+                .feature_names_out(&["a".to_string(), "b".to_string()])
+                .unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
 
             scaler.fit(df.clone()).unwrap();
             let mut fresh = builder(RobustScaler::new());
@@ -1661,6 +1659,46 @@ mod tests {
                     .equals(&fresh.transform(df.clone()).unwrap())
             );
         }
+    }
+
+    /// Regression for #311: repeated builder calls after `fit` keep the scaler
+    /// unfitted, and a refit that fails leaves it unfitted too.
+    #[test]
+    fn test_scaler_builders_after_fit_stay_unfitted_until_refit_succeeds() {
+        let df = make_test_df();
+        let constant = Column::from(Series::new("a".into(), &[2.0f64, 2.0, 2.0]));
+        let constant = DataFrame::new(3, vec![constant]).unwrap();
+
+        let mut scaler = StandardScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        // Back to the original settings: the fit is still dropped.
+        let mut scaler = scaler
+            .with_mean(false)
+            .with_std(false)
+            .with_std(true)
+            .with_mean(true);
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        assert!(scaler.fit(constant.clone()).is_err());
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = scaler.inverse_transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+
+        let mut scaler = RobustScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let mut scaler = scaler
+            .with_centering(false)
+            .with_scaling(false)
+            .with_scaling(true)
+            .with_centering(true);
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        assert!(scaler.fit(constant).is_err());
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = scaler.inverse_transform(df).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
     }
 
     /// Builder calls before `fit` still configure the scaler as before.
