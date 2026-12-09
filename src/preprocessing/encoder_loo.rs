@@ -291,22 +291,45 @@ fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
     }
 }
 
+/// Add `value` to the Neumaier-compensated sum `(sum, correction)`.
+fn compensated_add(sum: &mut f64, correction: &mut f64, value: f64) {
+    let next = *sum + value;
+    *correction += if sum.abs() >= value.abs() {
+        (*sum - next) + value
+    } else {
+        (value - next) + *sum
+    };
+    *sum = next;
+}
+
 /// For each row, the mean and count of the usable (finite, non-null) targets of
-/// the OTHER rows with the same key. Running means of the rows before and after
-/// the row are combined, so the row's own target never enters the result:
-/// subtracting it from a full mean would let an extreme own value cancel the
-/// others away. Rows with a null key get `(0.0, 0)`.
+/// the OTHER rows with the same key. Compensated sums of the rows before and
+/// after the row are combined, so the row's own target never enters the result
+/// (subtracting it from a full sum would let an extreme own value cancel the
+/// others away) and small residuals survive when large targets cancel. Rows
+/// with a null key get `(0.0, 0)`.
 fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)> {
+    let finite = || ys.iter().flatten().filter(|v| v.is_finite());
+    let max_abs = finite().fold(0.0_f64, |m, v| m.max(v.abs()));
+    // Sum in power-of-two units small enough that no sum of all targets can overflow.
+    // shortcut: when scaled, targets below about 2^-1022 of the largest lose bits to
+    // subnormal rounding; track a separate tiny sum (as TargetEncoder does) if that matters.
+    let scale = if max_abs * (finite().count() as f64) < f64::MAX / 2.0 {
+        1.0
+    } else {
+        // 2^floor(log2(max_abs)): keep only the exponent bits, so |v / scale| < 2.
+        f64::from_bits(max_abs.to_bits() & 0x7ff0_0000_0000_0000)
+    };
     let running = |order: &mut dyn Iterator<Item = usize>| {
-        let mut state: HashMap<&str, (f64, u64)> = HashMap::new();
-        let mut out = vec![(0.0_f64, 0u64); ys.len()];
+        let mut state: HashMap<&str, (f64, f64, u64)> = HashMap::new();
+        let mut out = vec![(0.0_f64, 0.0_f64, 0u64); ys.len()];
         for i in order {
             let Some(key) = keys[i] else { continue };
-            let entry = state.entry(key).or_insert((0.0, 0));
+            let entry = state.entry(key).or_insert((0.0, 0.0, 0));
             out[i] = *entry;
             if let Some(v) = ys[i].filter(|v| v.is_finite()) {
-                entry.1 += 1;
-                entry.0 += scaled_difference(v, entry.0, entry.1 as f64);
+                compensated_add(&mut entry.0, &mut entry.1, v / scale);
+                entry.2 += 1;
             }
         }
         out
@@ -316,13 +339,14 @@ fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)>
     before
         .into_iter()
         .zip(after)
-        .map(|((m_b, n_b), (m_a, n_a))| match (n_b, n_a) {
-            (_, 0) => (m_b, n_b),
-            (0, _) => (m_a, n_a),
-            _ => {
-                let w = n_b as f64 / (n_b + n_a) as f64;
-                (w * m_b + (1.0 - w) * m_a, n_b + n_a)
+        .map(|((s_b, c_b, n_b), (s_a, c_a, n_a))| {
+            let n = n_b + n_a;
+            if n == 0 {
+                return (0.0, 0);
             }
+            let (mut sum, mut correction) = (s_b, c_b + c_a);
+            compensated_add(&mut sum, &mut correction, s_a);
+            (((sum + correction) / n as f64) * scale, n)
         })
         .collect()
 }
@@ -755,21 +779,30 @@ mod tests {
 
     #[test]
     fn test_null_and_finite_own_targets_share_the_prior_under_cancellation() {
-        // The other targets 1e300, -1e300 and 10 cancel differently in each summation
-        // order; a null own target must take the same path as a finite one.
-        let cats = ["a", "b", "c", "d"];
-        let encode = |own: Option<f64>| {
-            let x =
-                DataFrame::new(4, vec![Column::from(Series::new("cat".into(), &cats))]).unwrap();
-            let ys = [own, Some(1e300), Some(-1e300), Some(10.0)];
-            let y = DataFrame::new(4, vec![Column::from(Series::new("y".into(), &ys))]).unwrap();
-            let mut enc = LeaveOneOutEncoder::new();
-            enc.fit(x.clone(), y).unwrap();
-            let out = enc.transform(x).unwrap();
-            out.column("cat").unwrap().f64().unwrap().get(0)
-        };
-        assert_eq!(encode(None), encode(Some(0.0)));
-        assert_eq!(encode(Some(f64::NAN)), encode(Some(0.0)));
+        // The other targets 1e300, -1e300 and 10 sum to exactly 10, so row 0's leave-one-out
+        // value is 10 / 3 whether its own target is finite, null or NaN, both when row 0 is a
+        // singleton (falls back to the prior) and when all rows share its category.
+        for cats in [["a", "b", "c", "d"], ["a"; 4]] {
+            let encode = |own: Option<f64>| {
+                let x = DataFrame::new(4, vec![Column::from(Series::new("cat".into(), &cats))])
+                    .unwrap();
+                let ys = [own, Some(1e300), Some(-1e300), Some(10.0)];
+                let y =
+                    DataFrame::new(4, vec![Column::from(Series::new("y".into(), &ys))]).unwrap();
+                let mut enc = LeaveOneOutEncoder::new();
+                enc.fit(x.clone(), y).unwrap();
+                let out = enc.transform(x).unwrap();
+                out.column("cat").unwrap().f64().unwrap().get(0).unwrap()
+            };
+            for own in [Some(0.0), None, Some(f64::NAN)] {
+                assert_relative_eq!(
+                    encode(own),
+                    10.0 / 3.0,
+                    epsilon = 0.0,
+                    max_relative = f64::EPSILON
+                );
+            }
+        }
     }
 
     #[test]
