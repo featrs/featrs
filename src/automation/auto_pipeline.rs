@@ -389,8 +389,8 @@ impl AutoPipelineConfig {
 /// [`transform`](Transform::transform) any frame with the same feature schema.
 /// `transform` and [`feature_names_out`](FeatureNamesOut::feature_names_out)
 /// reject missing, unexpected, duplicate, or reordered feature columns; the
-/// target column may appear anywhere or be absent. The assembled steps are available through
-/// [`prepared_pipeline`](AutoPipeline::prepared_pipeline).
+/// target column may appear anywhere or be absent. The assembled steps are
+/// available through [`prepared_pipeline`](AutoPipeline::prepared_pipeline).
 ///
 /// `AutoPipeline` owns the assembled [`Pipeline`], so the pipeline is refitted
 /// as a unit and its steps keep their configuration across re-fits.
@@ -500,8 +500,8 @@ impl AutoPipeline {
 
     /// Check feature column names (target already removed) against the
     /// layout frozen at fit time: no duplicates, nothing missing, nothing
-    /// extra, and the fitted order. Downstream steps work by position, so a
-    /// reordered input would silently reorder the output.
+    /// extra, and the fitted order. The output keeps the input's column
+    /// order, so a reordered input would silently reorder the output.
     fn validate_feature_columns(&self, columns: &[String], phase: &str) -> Result<()> {
         let mut seen = HashSet::new();
         if let Some(name) = columns.iter().find(|name| !seen.insert(name.as_str())) {
