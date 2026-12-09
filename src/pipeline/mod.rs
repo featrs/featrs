@@ -8,6 +8,92 @@
 //! - [`CachedPipeline`] wraps a [`Pipeline`] and replays cached step outputs for
 //!   repeated inputs.
 //! - [`DataFrameTransformer`] is a trait alias for type erasure.
+//!
+//! # Inversion
+//!
+//! [`InverseTransform`](crate::traits::InverseTransform) is implemented by the
+//! leaf transformers that store enough state to reconstruct their input:
+//! [`StandardScaler`](crate::preprocessing::scaler::StandardScaler),
+//! [`MinMaxScaler`](crate::preprocessing::scaler::MinMaxScaler),
+//! [`RobustScaler`](crate::preprocessing::scaler::RobustScaler),
+//! [`MaxAbsScaler`](crate::preprocessing::max_abs_scaler::MaxAbsScaler),
+//! [`LogTransformer`](crate::preprocessing::log_transformer::LogTransformer),
+//! [`PowerTransformer`](crate::preprocessing::power_transformer::PowerTransformer)
+//! and
+//! [`QuantileTransformer`](crate::preprocessing::quantile_transformer::QuantileTransformer).
+//!
+//! The composition types on this page do **not** implement it. [`Pipeline`],
+//! [`ColumnTransformer`], [`FeatureUnion`], [`ConditionalPipeline`] and
+//! [`CachedPipeline`] hold their steps as `Box<dyn DataFrameTransformer>`
+//! ([`DataFrameTransformer`]). That trait object is `Fit<DataFrame> +
+//! Transform<DataFrame> + FeatureNamesOut` plus `Send + Sync`;
+//! [`InverseTransform`](crate::traits::InverseTransform) is not one of its
+//! bounds, so a composition has no way to call `inverse_transform` on a step.
+//! None of them implements [`HasInverse`](crate::traits::HasInverse) either. A
+//! `Pipeline` whose steps are all invertible is therefore not invertible
+//! itself. Adding an inverse bound to the stored steps would change the public
+//! construction API, so composition-level inverses are excluded for now (#84)
+//! and the exclusion is also recorded in `CHANGELOG.md` under the
+//! `InverseTransform` entry. There is no `inverse_transform` to call here:
+//!
+//! ```rust,compile_fail,E0599
+//! use featrs::pipeline::Pipeline;
+//! use featrs::preprocessing::scaler::{MinMaxScaler, StandardScaler};
+//! use featrs::traits::inverse::InverseTransform;
+//! use featrs::traits::{Fit, Transform};
+//! use polars::prelude::{Column, DataFrame, NamedFrom, Series};
+//!
+//! let col = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 4.0, 8.0]));
+//! let df = DataFrame::new(4, vec![col]).unwrap();
+//!
+//! let mut pipeline = Pipeline::new(vec![
+//!     ("standard".into(), Box::new(StandardScaler::new())),
+//!     ("minmax".into(), Box::new(MinMaxScaler::new())),
+//! ])
+//! .unwrap();
+//! pipeline.fit(df.clone()).unwrap();
+//! let composed = pipeline.transform(df).unwrap();
+//!
+//! // error[E0599]: no method named `inverse_transform` found for struct `Pipeline`
+//! let _ = pipeline.inverse_transform(composed).unwrap();
+//! ```
+//!
+//! To recover the input units, keep the fitted steps outside the composition
+//! and apply their inverses in reverse order: the inverse of the step that ran
+//! last is applied first. The two scalers a `Pipeline` would hold work the same
+//! way when they are driven directly, because the fitted handles stay
+//! reachable:
+//!
+//! ```rust
+//! use featrs::preprocessing::scaler::{MinMaxScaler, StandardScaler};
+//! use featrs::traits::inverse::InverseTransform;
+//! use featrs::traits::{Fit, Transform};
+//! use polars::prelude::{Column, DataFrame, NamedFrom, Series};
+//!
+//! let col = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 4.0, 8.0]));
+//! let df = DataFrame::new(4, vec![col])?;
+//!
+//! let mut standard = StandardScaler::new();
+//! standard.fit(df.clone())?;
+//! let scaled = standard.transform(df)?;
+//!
+//! let mut minmax = MinMaxScaler::new();
+//! minmax.fit(scaled.clone())?;
+//! let composed = minmax.transform(scaled)?;
+//!
+//! // Reverse order: min-max ran last, so its inverse runs first.
+//! let unscaled = minmax.inverse_transform(composed)?;
+//! let restored = standard.inverse_transform(unscaled)?;
+//!
+//! let vals: Vec<f64> = restored.column("x")?.f64()?.iter().flatten().collect();
+//! assert!((vals[0] - 1.0).abs() < 1e-12);
+//! assert!((vals[3] - 8.0).abs() < 1e-12);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A wrapper only helps if it owns the concrete transformer values and applies
+//! the inverses itself; a wrapper around a [`Pipeline`] has nothing to forward
+//! the call to, for the same type-erasure reason.
 
 pub mod cached_pipeline;
 pub mod column_transformer;
@@ -57,6 +143,17 @@ impl<T> DataFrameTransformer for T where
 /// Each step is `(name, transformer)`. Calling `fit(X)` fits all steps
 /// sequentially (passing each step's output into the next). Calling
 /// `transform(X)` passes data through every step.
+///
+/// # Inversion
+///
+/// `Pipeline` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform), even when every step
+/// does. Steps are stored as
+/// [`Box<dyn DataFrameTransformer>`](DataFrameTransformer), whose bounds do not
+/// include the inverse trait, so the pipeline cannot forward
+/// `inverse_transform` to them. See the
+/// [module docs](crate::pipeline#inversion) for applying the per-step inverses
+/// in reverse order by hand.
 ///
 /// # Validation
 ///
