@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and values within the budget are unchanged. **Migration:** call
   `.max_terms(n)` (on `InteractionFeatures::builder()` for
   `InteractionFeatures`) with a larger `n` when the memory is available (#391).
+- `ConstantColumnRemover::ignore_nulls` and `DuplicateColumnRemover::consider_nulls`
+  clear the fitted plan. Calling either after `fit` makes `transform` return
+  `Error::NotFitted` until the remover is fitted again, instead of applying the
+  selection made under the old null policy. **Migration:** call `fit` after
+  setting the null policy, before `transform`; set the policy first in the
+  builder chain (#299).
 
 ### Fixed
 
