@@ -76,6 +76,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CountVectorizer` and `TFIDFVectorizer` reject a `Tokenizer::WordRegex` token
+  that contains a space when `ngram_range` goes above `1`, in both `fit` and
+  `transform`, with `Error::InvalidInput`. N-grams are joined with a space, so
+  `["x y", "z"]` and `["x", "y z"]` both became the term `"x y z"` and were
+  counted in one column. Unigram-only vectorizers and the whitespace tokenizer
+  are unchanged (#303).
 - `AutoPipeline::transform` rejects feature columns in a different order than
   at fit instead of passing them through reordered, and
   `AutoPipeline::feature_names_out` rejects missing, unexpected, duplicate, or

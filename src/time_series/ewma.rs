@@ -254,12 +254,18 @@ impl ExponentiallyWeightedMovingAverage {
 
         // Unadjusted mean state.
         let mut prev: Option<f64> = None;
-        // Adjusted mean state (running weighted sum and normalizer).
-        let mut wsum = 0.0_f64;
+        // Adjusted mean state (running weighted mean and normalizer).
+        let mut wmean = 0.0_f64;
         let mut wnorm = 0.0_f64;
-        // Variance state (running EWMA mean and second moment).
+        // Variance state: running EWMA mean and variance. Once the variance
+        // recurrence overflows, the standard deviation `esd` carries the state
+        // instead, so large deviations are never squared.
         let mut emean = 0.0_f64;
         let mut evar = 0.0_f64;
+        let mut esd: Option<f64> = None;
+        let sqrt_keep = (1.0 - alpha).sqrt();
+        // One sqrt, not sqrt_keep * sqrt_alpha: at alpha = 0.5 the product is one ulp above 0.5.
+        let sqrt_keep_alpha = ((1.0 - alpha) * alpha).sqrt();
 
         for &v in vals {
             match v {
@@ -280,9 +286,26 @@ impl ExponentiallyWeightedMovingAverage {
                     let value = match self.statistic {
                         EWMAStatistic::Mean => {
                             if self.adjust {
-                                wsum = x + (1.0 - alpha) * wsum;
-                                wnorm = 1.0 + (1.0 - alpha) * wnorm;
-                                wsum / wnorm
+                                // Update the normalized mean itself: a convex combination
+                                // of finite values cannot overflow as the raw sum can.
+                                // The old weight is kept / wnorm, not 1 - 1 / wnorm, which
+                                // rounds to zero when kept is below half an ulp of 1.
+                                if wnorm == 0.0 {
+                                    wnorm = 1.0;
+                                    wmean = x;
+                                } else {
+                                    let kept = (1.0 - alpha) * wnorm;
+                                    wnorm = 1.0 + kept;
+                                    let next = (kept / wnorm) * wmean + x / wnorm;
+                                    // The exact update is a convex combination; keep it in
+                                    // bounds despite each term rounding on its own.
+                                    wmean = if wmean.is_finite() && x.is_finite() {
+                                        next.clamp(wmean.min(x), wmean.max(x))
+                                    } else {
+                                        next
+                                    };
+                                }
+                                wmean
                             } else {
                                 let y = match prev {
                                     Some(p) => alpha * x + (1.0 - alpha) * p,
@@ -298,15 +321,40 @@ impl ExponentiallyWeightedMovingAverage {
                                 // undefined (not emitted because seen < 2).
                                 emean = x;
                                 evar = 0.0;
+                                esd = None;
                                 0.0
                             } else {
                                 let new_mean = alpha * x + (1.0 - alpha) * emean;
-                                evar = (1.0 - alpha) * (evar + alpha * (x - emean).powi(2));
+                                let d = x - emean;
+                                if esd.is_none() {
+                                    // Same expression as before the fallback existed, bit for bit.
+                                    let next = (1.0 - alpha) * (evar + alpha * (d * d));
+                                    if next.is_finite() {
+                                        evar = next;
+                                    } else {
+                                        esd = Some(evar.sqrt());
+                                    }
+                                }
+                                if let Some(sd) = esd {
+                                    // sqrt of (1-α) * (var + α * d^2), without forming d^2;
+                                    // both terms are scaled first so hypot itself cannot overflow.
+                                    esd = Some(if sd.is_nan() || d.is_nan() {
+                                        // hypot(inf, NaN) and hypot(NaN, inf) are inf; NaN must propagate.
+                                        f64::NAN
+                                    } else if d.is_finite() {
+                                        (sqrt_keep * sd).hypot(sqrt_keep_alpha * d)
+                                    } else {
+                                        // The deviation itself overflowed: work in halves.
+                                        let half = x / 2.0 - emean / 2.0;
+                                        (sqrt_keep * (sd / 2.0)).hypot(sqrt_keep_alpha * half) * 2.0
+                                    });
+                                }
                                 emean = new_mean;
-                                if self.statistic == EWMAStatistic::Var {
-                                    evar
-                                } else {
-                                    evar.sqrt()
+                                match (esd, self.statistic) {
+                                    (Some(sd), EWMAStatistic::Var) => sd * sd,
+                                    (Some(sd), _) => sd,
+                                    (None, EWMAStatistic::Var) => evar,
+                                    (None, _) => evar.sqrt(),
                                 }
                             }
                         }
@@ -502,6 +550,79 @@ mod tests {
     }
 
     #[test]
+    fn test_adjusted_mean_of_large_finite_values_does_not_overflow() {
+        let adjusted = |vals: &[f64]| {
+            let df = make_df(vals);
+            let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(0.5));
+            e.fit(df.clone()).unwrap();
+            output(&e.transform(df).unwrap(), "x_ewm_mean_0.5")
+        };
+        // Issue #421: a constant series keeps its value.
+        let constant = adjusted(&[1.3e308, 1.3e308, 1.3e308]);
+        for v in constant {
+            assert_relative_eq!(
+                v.unwrap(),
+                1.3e308,
+                epsilon = 0.0,
+                max_relative = 2.0 * f64::EPSILON
+            );
+        }
+        // Weights 0.5 and 1: (0.5 * 1.3e308 - 1.3e308) / 1.5.
+        let mixed = adjusted(&[1.3e308, -1.3e308]);
+        assert_relative_eq!(
+            mixed[1].unwrap(),
+            -1.3e308 / 3.0,
+            epsilon = 0.0,
+            max_relative = 2.0 * f64::EPSILON
+        );
+        // Ordinary input: weights 0.25, 0.5, 1.
+        let ordinary = adjusted(&[1.0, 2.0, 3.0]);
+        assert_relative_eq!(
+            ordinary[2].unwrap(),
+            4.25 / 1.75,
+            epsilon = 0.0,
+            max_relative = 2.0 * f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn test_adjusted_mean_keeps_a_previous_weight_below_half_an_ulp() {
+        // (1 - alpha) * 1 is 2^-53, so 1 + 2^-53 rounds to 1 and 1 - 1 / wnorm is 0.
+        let alpha = 0.9999999999999999;
+        let adjusted = |vals: &[f64]| {
+            let df = make_df(vals);
+            let mut e =
+                ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(alpha));
+            e.fit(df.clone()).unwrap();
+            let name = e.output_name("x");
+            output(&e.transform(df).unwrap(), &name)
+        };
+        let kept = 1.0 - alpha;
+        assert_eq!(adjusted(&[1e308, 0.0])[1], Some(kept * 1e308));
+        assert_eq!(adjusted(&[f64::INFINITY, 0.0])[1], Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_adjusted_mean_stays_between_the_previous_mean_and_the_new_value() {
+        let adjusted = |vals: &[f64], alpha: f64| {
+            let df = make_df(vals);
+            let mut e =
+                ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(alpha));
+            e.fit(df.clone()).unwrap();
+            let name = e.output_name("x");
+            output(&e.transform(df).unwrap(), &name)
+        };
+        // Independent rounding of the two terms used to overflow past f64::MAX.
+        assert_eq!(adjusted(&[f64::MAX; 4], 0.5), [Some(f64::MAX); 4]);
+        assert_eq!(adjusted(&[f64::MAX; 2], 0.1), [Some(f64::MAX); 2]);
+        let near = adjusted(&[1e308, f64::MAX], 0.9999999999999999)[1].unwrap();
+        assert!(near.is_finite() && near >= 1e308);
+        // ...and to round a constant subnormal series to zero.
+        let tiny = f64::from_bits(1);
+        assert_eq!(adjusted(&[tiny, tiny], 1e-16), [Some(tiny); 2]);
+    }
+
+    #[test]
     fn test_adjusted_and_unadjusted_differ_early_converge_later() {
         let df = make_df(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
         let mut adj = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(0.5));
@@ -642,6 +763,107 @@ mod tests {
         assert!(got[0].is_none());
         for i in 1..got.len() - 1 {
             assert!(got[i + 1].unwrap() > got[i].unwrap());
+        }
+    }
+
+    fn ewm_stat(vals: &[f64], alpha: f64, statistic: EWMAStatistic) -> Vec<Option<f64>> {
+        let df = make_df(vals);
+        let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(alpha))
+            .statistic(statistic);
+        e.fit(df.clone()).unwrap();
+        let result = e.transform(df).unwrap();
+        result.columns()[1].f64().unwrap().iter().collect()
+    }
+
+    #[test]
+    fn test_variance_with_full_weight_on_the_latest_value_is_zero() {
+        // Issue #422: alpha = 1 used to give NaN once the deviation squared overflowed.
+        assert_eq!(
+            ewm_stat(&[0.0, 1e200], 1.0, EWMAStatistic::Var)[1],
+            Some(0.0)
+        );
+        assert_eq!(
+            ewm_stat(&[0.0, 1e200], 1.0, EWMAStatistic::Std)[1],
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn test_std_of_large_finite_deviations_stays_finite() {
+        let close = |got: Option<f64>, expected: f64| {
+            assert_relative_eq!(
+                got.unwrap(),
+                expected,
+                epsilon = 0.0,
+                max_relative = 4.0 * f64::EPSILON
+            );
+        };
+        // var = 0.5 * (0 + 0.5 * (2e200)^2) = 1e400, so std = 1e200 (issue #422).
+        close(
+            ewm_stat(&[1e200, -1e200], 0.5, EWMAStatistic::Std)[1],
+            1e200,
+        );
+        // The deviation itself overflows here: 1.5e308 - (-1.5e308).
+        close(
+            ewm_stat(&[-1.5e308, 1.5e308], 0.5, EWMAStatistic::Std)[1],
+            1.5e308,
+        );
+        // A variance beyond f64::MAX is infinite, as it must be.
+        assert_eq!(
+            ewm_stat(&[1e200, -1e200], 0.5, EWMAStatistic::Var)[1],
+            Some(f64::INFINITY)
+        );
+        // Ordinary input, step by step: var1 = 0.5 * (0 + 0.5 * (4 - 0)^2) = 4,
+        // mean1 = 2; var2 = 0.5 * (4 + 0.5 * (6 - 2)^2) = 6.
+        let var = ewm_stat(&[0.0, 4.0, 6.0], 0.5, EWMAStatistic::Var);
+        close(var[1], 4.0);
+        close(var[2], 0.5 * (4.0 + 0.5 * 16.0));
+        // Past the first fallback step: std2 = 1.7e308 and mean2 = 0, so
+        // std3 = sqrt(0.5 * (1 + 0.5)) * 1.7e308 and, with mean3 = 0.85e308,
+        // std4 = sqrt(0.5 * (0.75 + 0.5 * 0.25)) * 1.7e308.
+        let std = ewm_stat(&[-1.7e308, 1.7e308, 1.7e308, 0.0], 0.5, EWMAStatistic::Std);
+        close(std[2], 0.75_f64.sqrt() * 1.7e308);
+        close(std[3], 0.4375_f64.sqrt() * 1.7e308);
+    }
+
+    #[test]
+    fn test_finite_variance_keeps_the_original_multiplication_order() {
+        // alpha * (d * d) and (alpha * d) * d differ in the last bit here.
+        assert_eq!(
+            ewm_stat(
+                &[0.0, 3.149450053145106],
+                0.4745706786885481,
+                EWMAStatistic::Var
+            )[1],
+            Some(2.473344761126443)
+        );
+    }
+
+    #[test]
+    fn test_nan_std_stays_nan_after_an_infinite_deviation() {
+        // inf - inf leaves esd NaN; hypot(NaN, inf) is inf, so the next -inf deviation
+        // must not bring it back.
+        for stat in [EWMAStatistic::Var, EWMAStatistic::Std] {
+            let out = ewm_stat(&[f64::INFINITY, f64::INFINITY, 1.0], 0.5, stat);
+            assert!(out[1].unwrap().is_nan() && out[2].unwrap().is_nan());
+        }
+    }
+
+    #[test]
+    fn test_std_of_opposite_max_values_is_max() {
+        // sqrt(0.5) * sqrt(0.5) rounds one ulp above 0.5 and used to overflow here.
+        assert_eq!(
+            ewm_stat(&[-f64::MAX, f64::MAX], 0.5, EWMAStatistic::Std)[1],
+            Some(f64::MAX)
+        );
+    }
+
+    #[test]
+    fn test_nan_after_an_infinite_std_propagates() {
+        for stat in [EWMAStatistic::Var, EWMAStatistic::Std] {
+            let out = ewm_stat(&[0.0, f64::INFINITY, f64::NAN, 1.0], 0.5, stat);
+            assert_eq!(out[1], Some(f64::INFINITY));
+            assert!(out[2].unwrap().is_nan() && out[3].unwrap().is_nan());
         }
     }
 
