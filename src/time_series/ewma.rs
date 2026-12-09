@@ -284,9 +284,21 @@ impl ExponentiallyWeightedMovingAverage {
                                 // of finite values cannot overflow as the raw sum can.
                                 // The old weight is kept / wnorm, not 1 - 1 / wnorm, which
                                 // rounds to zero when kept is below half an ulp of 1.
-                                let kept = (1.0 - alpha) * wnorm;
-                                wnorm = 1.0 + kept;
-                                wmean = (kept / wnorm) * wmean + x / wnorm;
+                                if wnorm == 0.0 {
+                                    wnorm = 1.0;
+                                    wmean = x;
+                                } else {
+                                    let kept = (1.0 - alpha) * wnorm;
+                                    wnorm = 1.0 + kept;
+                                    let next = (kept / wnorm) * wmean + x / wnorm;
+                                    // The exact update is a convex combination; keep it in
+                                    // bounds despite each term rounding on its own.
+                                    wmean = if wmean.is_finite() && x.is_finite() {
+                                        next.clamp(wmean.min(x), wmean.max(x))
+                                    } else {
+                                        next
+                                    };
+                                }
                                 wmean
                             } else {
                                 let y = match prev {
@@ -557,6 +569,26 @@ mod tests {
         let kept = 1.0 - alpha;
         assert_eq!(adjusted(&[1e308, 0.0])[1], Some(kept * 1e308));
         assert_eq!(adjusted(&[f64::INFINITY, 0.0])[1], Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_adjusted_mean_stays_between_the_previous_mean_and_the_new_value() {
+        let adjusted = |vals: &[f64], alpha: f64| {
+            let df = make_df(vals);
+            let mut e =
+                ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(alpha));
+            e.fit(df.clone()).unwrap();
+            let name = e.output_name("x");
+            output(&e.transform(df).unwrap(), &name)
+        };
+        // Independent rounding of the two terms used to overflow past f64::MAX.
+        assert_eq!(adjusted(&[f64::MAX; 4], 0.5), [Some(f64::MAX); 4]);
+        assert_eq!(adjusted(&[f64::MAX; 2], 0.1), [Some(f64::MAX); 2]);
+        let near = adjusted(&[1e308, f64::MAX], 0.9999999999999999)[1].unwrap();
+        assert!(near.is_finite() && near >= 1e308);
+        // ...and to round a constant subnormal series to zero.
+        let tiny = f64::from_bits(1);
+        assert_eq!(adjusted(&[tiny, tiny], 1e-16), [Some(tiny); 2]);
     }
 
     #[test]
