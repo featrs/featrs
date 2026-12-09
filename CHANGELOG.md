@@ -65,14 +65,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and values within the budget are unchanged. **Migration:** call
   `.max_terms(n)` (on `InteractionFeatures::builder()` for
   `InteractionFeatures`) with a larger `n` when the memory is available (#391).
-- `CharacterNGramVectorizer::fit` computes how many n-grams the configured
-  `ngram_range` generates before counting any and rejects a corpus over its
-  `max_terms` budget with `Error::InvalidInput`. The budget is
-  `util::DEFAULT_MAX_TERMS`, is separate from `max_output_cells`, and was not
-  implied by `max_features`, which only truncates the vocabulary after it has
-  been built and ranked. **Migration:** call `.max_terms(n)` with a larger `n`
-  or shorten `ngram_range` when more than one million generated n-grams is
-  legitimate (#417).
+- `CharacterNGramVectorizer::fit` bounds the intermediate n-gram vocabulary
+  while it is built and returns `Error::InvalidInput` when a corpus exceeds
+  `max_terms` **distinct** n-grams or `max_term_bytes` bytes of keys, instead of
+  collecting an unbounded map that `max_features` truncates only afterwards.
+  The count budget is `util::DEFAULT_MAX_TERMS` and the byte budget is
+  `util::DEFAULT_MAX_TERM_BYTES`; both count distinct terms, not n-gram
+  occurrences across rows, so ordinary corpora such as 40,000 rows of
+  `"hello world"` (27 distinct terms, 1,080,000 occurrences) still fit under
+  the defaults. Because every key is an owned `Vec<char>`, the byte budget —
+  not the term count — is what bounds long n-grams: a 100 KB document under
+  `ngram_range(50_000, 50_000)` offers only 50,001 distinct keys but needs about
+  10 GB of key payload. The same budget bounds one document's enumeration work,
+  in characters. **Migration:** raise `.max_terms(n)` or `.max_term_bytes(n)`,
+  or shorten `ngram_range` (#417).
 
 ### Fixed
 

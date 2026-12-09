@@ -49,7 +49,7 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
 }
 
 /// The default `max_terms` budget for transformers that generate one output
-/// column per combination of input columns: one million generated terms.
+/// column per combination of input columns: one million **distinct** terms.
 ///
 /// [`PolynomialFeatures`](crate::preprocessing::polynomial_features::PolynomialFeatures),
 /// [`InteractionFeatures`](crate::preprocessing::interaction_features::InteractionFeatures)
@@ -58,7 +58,28 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
 /// count, so a wide frame of a single row can request billions of them. The
 /// budget turns such a request into an [`Error::InvalidInput`] before any term
 /// is generated. Raise it with each transformer's `max_terms` setter.
+///
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// also uses this budget for the distinct n-grams its vocabulary may hold, not
+/// for the number of n-gram occurrences across rows: a corpus of many short
+/// documents shares one vocabulary. It pairs the budget with
+/// [`DEFAULT_MAX_TERM_BYTES`], because a character n-gram key costs memory in
+/// proportion to its length, not to its rank.
 pub const DEFAULT_MAX_TERMS: usize = 1_000_000;
+
+/// The default `max_term_bytes` budget for transformers whose generated terms
+/// are stored as owned keys: 256 MiB.
+///
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// stores every distinct n-gram as a `Vec<char>`, so a key of length `L` costs
+/// `L * size_of::<char>()` bytes of heap plus the `Vec` and hash-map entry
+/// headers — about 10 GB for the 50,001 keys of a single 100 KB document under
+/// `ngram_range(50_000, 50_000)`, which a term *count* budget admits. This
+/// budget bounds that memory directly, and the transformer bounds a single
+/// document's counting map by the same figure expressed in `char`s, so a fit
+/// holds at most about twice this much in keys. Raise it with the
+/// transformer's `max_term_bytes` setter.
+pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
 
 /// The number of pairs `(i, j)` with `i < j` among `n` items, plus the `n`
 /// pairs with `i == j` when `include_self` is set, or `None` when the count
