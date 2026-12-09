@@ -44,6 +44,9 @@ use std::collections::HashMap;
 /// loo = (category_sum + alpha * global_mean) / (category_n + alpha)
 /// ```
 ///
+/// Both cases compute the means of the other rows the same way, so a training
+/// row's encoding is identical whether its own target is usable, null or NaN.
+///
 /// In every formula `category_sum` and `category_n` count only *usable*
 /// target rows (non-null and finite) within the row's category.
 ///
@@ -410,14 +413,12 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
 
         // Per-row prior for the training encodings: the mean of the OTHER usable
         // targets. `None` marks the only usable target, for which no prior free
-        // of it exists. Rows without a usable target keep the full global mean.
+        // of it exists. Rows without a usable target take the same calculation
+        // (their mean of others is the mean of every usable target), so a row's
+        // prior never depends on whether its own target is usable.
         let priors: Vec<Option<f64>> = means_of_others(&vec![Some(""); y_vals.len()], &y_vals)
             .into_iter()
-            .zip(y_vals.iter())
-            .map(|((mean, n), opt)| match opt.filter(|v| v.is_finite()) {
-                None => Some(global_mean),
-                Some(_) => (n > 0).then_some(mean),
-            })
+            .map(|(mean, n)| (n > 0).then_some(mean))
             .collect();
 
         let mut names = Vec::new();
@@ -490,20 +491,15 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             let others = means_of_others(&keys, &y_vals);
             let loo: ChunkedArray<Float64Type> = ca
                 .iter()
-                .zip(y_vals.iter().zip(priors.iter().zip(others.iter())))
-                .map(|(opt_cat, (opt_y, (prior, other)))| {
-                    let cat = opt_cat?;
-                    let own = opt_y.filter(|v| v.is_finite());
+                .zip(priors.iter().zip(others.iter()))
+                .map(|(opt_cat, (prior, &(base, n_excl)))| {
+                    opt_cat?;
                     // When this row holds the only usable target, no prior free of
                     // it exists: the training encoding is null.
                     let prior = (*prior)?;
-                    // Mean and count of the other usable rows of this category. A
-                    // row without a usable target never counted, so for it that is
-                    // the full category statistic.
-                    let (base, n_excl) = match own {
-                        Some(_) => *other,
-                        None => stats.get(cat).copied().unwrap_or((global_mean, 0u64)),
-                    };
+                    // `base` and `n_excl`: mean and count of the other usable rows of
+                    // this category, by the same calculation whether or not the
+                    // row's own target is usable.
                     if n_excl >= 1 {
                         // Smooth toward the prior via a convex combination (see
                         // the mapping above).
@@ -755,6 +751,25 @@ mod tests {
         // row0: (10 - 0 + 2*10) / (1 + 2) = 10; row1: (10 - 10 + 2*0) / 3 = 0.
         assert_relative_eq!(vals[0], 10.0, epsilon = 1e-12);
         assert_relative_eq!(vals[1], 0.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn test_null_and_finite_own_targets_share_the_prior_under_cancellation() {
+        // The other targets 1e300, -1e300 and 10 cancel differently in each summation
+        // order; a null own target must take the same path as a finite one.
+        let cats = ["a", "b", "c", "d"];
+        let encode = |own: Option<f64>| {
+            let x =
+                DataFrame::new(4, vec![Column::from(Series::new("cat".into(), &cats))]).unwrap();
+            let ys = [own, Some(1e300), Some(-1e300), Some(10.0)];
+            let y = DataFrame::new(4, vec![Column::from(Series::new("y".into(), &ys))]).unwrap();
+            let mut enc = LeaveOneOutEncoder::new();
+            enc.fit(x.clone(), y).unwrap();
+            let out = enc.transform(x).unwrap();
+            out.column("cat").unwrap().f64().unwrap().get(0)
+        };
+        assert_eq!(encode(None), encode(Some(0.0)));
+        assert_eq!(encode(Some(f64::NAN)), encode(Some(0.0)));
     }
 
     #[test]
