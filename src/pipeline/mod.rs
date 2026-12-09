@@ -144,15 +144,27 @@ pub(crate) fn ensure_step_output(
     name: &str,
     phase: &str,
 ) -> Result<()> {
+    ensure_step_output_for("Pipeline", in_rows, out, i, name, phase)
+}
+
+/// [`ensure_step_output`] with the pipeline type named in the error message.
+pub(crate) fn ensure_step_output_for(
+    owner: &str,
+    in_rows: usize,
+    out: &DataFrame,
+    i: usize,
+    name: &str,
+    phase: &str,
+) -> Result<()> {
     if out.height() != in_rows {
         return Err(Error::InvalidInput(format!(
-            "Pipeline: step {i} ('{name}') failed during {phase}: returned {} rows but the input has {in_rows} rows.",
+            "{owner}: step {i} ('{name}') failed during {phase}: returned {} rows but the input has {in_rows} rows.",
             out.height(),
         )));
     }
     if out.width() == 0 {
         return Err(Error::InvalidInput(format!(
-            "Pipeline: step {i} ('{name}') failed during {phase}: returned a DataFrame with 0 columns.",
+            "{owner}: step {i} ('{name}') failed during {phase}: returned a DataFrame with 0 columns.",
         )));
     }
     Ok(())
