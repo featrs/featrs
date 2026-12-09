@@ -635,6 +635,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_spaced_tokens_with_ngrams_are_rejected() {
+        // Issue #303, through the inner CountVectorizer: ["x y", "z"] and
+        // ["x", "y z"] would share the term "x y z".
+        let mut v = TFIDFVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex(r"[a-z ]+".into()))
+            .ngram_range(2, 2);
+        match v.fit(make_df(&["x y|z", "x|y z"])) {
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.starts_with("TFIDFVectorizer: token"), "{message}");
+                assert!(message.contains("\"x y\""), "{message}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
     /// The issue's three-document corpus, hand-computed against the
     /// scikit-learn formula: `tf = count / terms_in_document`,
     /// `idf = ln((1 + N) / (1 + df)) + 1`, then L2 normalization.
