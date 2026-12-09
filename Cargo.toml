@@ -38,6 +38,10 @@ bench = false
 name = "lazyframe_integration"
 required-features = ["lazy"]
 
+[[test]]
+name = "lazy_pipeline_fit_shape"
+required-features = ["lazy"]
+
 [[bench]]
 name = "encoder"
 harness = false
