@@ -178,6 +178,10 @@ impl TFIDFVectorizer {
     }
 
     /// Set the inclusive n-gram length range (default `(1, 1)`, unigrams).
+    ///
+    /// An n-gram is the `n` adjacent tokens joined with a single space, e.g.
+    /// `"the cat"` under `ngram_range(2, 2)`. When `hi >= 2`, a token that
+    /// contains a space is rejected, because its terms would be ambiguous.
     pub fn ngram_range(mut self, lo: usize, hi: usize) -> Self {
         self.ngram_range = (lo, hi);
         self.reset();
