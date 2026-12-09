@@ -35,6 +35,11 @@ pub enum Tokenizer {
     /// cannot separate (e.g. `hi,there` under `\w+`). Note that the pattern
     /// *selects* tokens rather than splitting on separators, so a separator
     /// pattern would put the separators themselves into the vocabulary.
+    ///
+    /// N-grams are joined with a space, so with an `ngram_range` above `1` a
+    /// token that contains a space makes `fit` and `transform` return
+    /// `Error::InvalidInput` rather than merge different token sequences into
+    /// one term.
     WordRegex(String),
 }
 
@@ -63,7 +68,10 @@ pub enum Tokenizer {
 /// enumerates the same terms alphabetically. `min_df == 0`, `max_features(0)`,
 /// an `ngram_range` that is not `1 <= lo <= hi`, a `max_df` outside
 /// `(0.0, 1.0]`, and an invalid [`Tokenizer::WordRegex`] pattern are all
-/// rejected by `fit`.
+/// rejected by `fit`. With an `ngram_range` above `1`, `fit` and `transform`
+/// also reject a document with a token that contains a space, which only a
+/// [`Tokenizer::WordRegex`] pattern can produce: joined with spaces, `["x y",
+/// "z"]` and `["x", "y z"]` would both become the term `"x y z"`.
 ///
 /// # Pipelines
 ///
@@ -151,7 +159,8 @@ impl CountVectorizer {
     /// Set the inclusive n-gram length range (default `(1, 1)`, unigrams).
     ///
     /// An n-gram is the `n` adjacent tokens joined with a single space, e.g.
-    /// `"the cat"` under `ngram_range(2, 2)`.
+    /// `"the cat"` under `ngram_range(2, 2)`. When `hi >= 2`, a token that
+    /// contains a space is rejected, because its terms would be ambiguous.
     pub fn ngram_range(mut self, lo: usize, hi: usize) -> Self {
         self.ngram_range = (lo, hi);
         self.reset();
@@ -261,6 +270,12 @@ fn compile_tokenizer(tokenizer: &Tokenizer) -> Result<Option<Regex>> {
 /// otherwise, the `stop_words` are removed, and the remaining tokens are
 /// expanded into n-grams of length `lo..=hi` — each one the `n` adjacent
 /// tokens joined with a single space. The join buffer is reused across terms.
+///
+/// When `hi >= 2`, a token that contains a space is an `InvalidInput` error:
+/// joined with spaces, it would make different token sequences (`["x y", "z"]`
+/// and `["x", "y z"]`) produce the same term, and a unigram the same term as a
+/// bigram, so their counts would be merged into one column. Only a
+/// [`Tokenizer::WordRegex`] pattern can produce such a token.
 fn for_each_term(
     text: &str,
     regex: Option<&Regex>,
@@ -268,7 +283,7 @@ fn for_each_term(
     lo: usize,
     hi: usize,
     mut f: impl FnMut(&str),
-) {
+) -> Result<()> {
     let tokens: Vec<&str> = match regex {
         None => text
             .split_whitespace()
@@ -280,6 +295,19 @@ fn for_each_term(
             .filter(|token| !token.is_empty() && !stop_words.contains(*token))
             .collect(),
     };
+    // Whitespace tokens never contain a space, so only regex tokens are checked.
+    if hi >= 2
+        && regex.is_some()
+        && let Some(token) = tokens.iter().find(|token| token.contains(' '))
+    {
+        return Err(Error::InvalidInput(format!(
+            "CountVectorizer: token {token:?} contains a space, but n-grams \
+                 up to length {hi} are joined with spaces, so different token \
+                 sequences would be counted as the same term. Use a \
+                 Tokenizer::WordRegex pattern that cannot match a space, or \
+                 ngram_range(1, 1)."
+        )));
+    }
 
     let hi = hi.min(tokens.len());
     let mut term = String::new();
@@ -296,6 +324,7 @@ fn for_each_term(
             f(&term);
         }
     }
+    Ok(())
 }
 
 impl Fit<DataFrame> for CountVectorizer {
@@ -394,7 +423,7 @@ impl Fit<DataFrame> for CountVectorizer {
                         counts.insert(term.to_owned(), 1);
                     }
                 },
-            );
+            )?;
             for (term, count) in counts {
                 let entry = stats.entry(term).or_insert((0, 0));
                 entry.0 += 1;
@@ -502,7 +531,7 @@ impl Transform<DataFrame> for CountVectorizer {
                 if let Some(idx) = vocabulary.get(term) {
                     counts[*idx as usize][row] += 1.0;
                 }
-            });
+            })?;
         }
 
         // Terms are the vocabulary's unique keys, so the emitted column names
@@ -809,6 +838,94 @@ mod tests {
             CountVectorizer::new().column("text").min_df(2),
         );
         assert_eq!(v.transform(df).unwrap().width(), 0);
+    }
+
+    /// A spaced-token vectorizer: tokens may contain spaces, bigrams on.
+    fn spaced(lo: usize, hi: usize) -> CountVectorizer {
+        CountVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex(r"[a-z ]+".into()))
+            .ngram_range(lo, hi)
+    }
+
+    fn invalid_input(result: Result<impl std::fmt::Debug>) -> String {
+        match result {
+            Err(Error::InvalidInput(message)) => message,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_spaced_tokens_with_ngrams_are_rejected_at_fit() {
+        // Issue #303: ["x y", "z"] and ["x", "y z"] both joined to "x y z".
+        let message = invalid_input(spaced(2, 2).fit(make_df(&["x y|z", "x|y z"])));
+        assert!(message.contains("\"x y\""), "{message}");
+        assert!(message.contains("ngram_range(1, 1)"), "{message}");
+
+        // A unigram "x y" would share the bigram "x y" of ["x", "y"], so a
+        // range that includes unigrams is rejected too, even when the spaced
+        // token's document is too short to form a bigram.
+        let message = invalid_input(spaced(1, 2).fit(make_df(&["x y", "x|y"])));
+        assert!(message.contains("\"x y\""), "{message}");
+    }
+
+    #[test]
+    fn test_spaced_tokens_with_ngrams_are_rejected_at_transform() {
+        // Fitted on space-free tokens, the vocabulary holds "x y z"; a
+        // document tokenized as ["x y", "z"] must not be counted under it.
+        let (v, _) = fit_on(&["x|y|z"], spaced(3, 3));
+        assert_eq!(v.terms, vec!["x y z".to_string()]);
+        let message = invalid_input(v.transform(make_df(&["x|y|z", "x y|z"])));
+        assert!(message.contains("\"x y\""), "{message}");
+
+        // Space-free documents still transform.
+        let out = v.transform(make_df(&["x|y|z", "z|z"])).unwrap();
+        assert_eq!(values(&out, "x y z"), vec![1.0, 0.0]);
+    }
+
+    #[test]
+    fn test_spaced_tokens_are_kept_for_unigrams_only() {
+        // Unigrams are never joined, so a spaced token is one unambiguous term.
+        let (v, df) = fit_on(&["x y|z", "x|y z"], spaced(1, 1));
+        let out = v.transform(df).unwrap();
+        assert_eq!(names(&out), vec!["x", "x y", "y z", "z"]);
+        assert_eq!(values(&out, "x y"), vec![1.0, 0.0]);
+        assert_eq!(values(&out, "y z"), vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn test_spaced_stop_word_is_removed_before_the_check() {
+        // Stop words go before n-grams are formed, so a spaced token that is a
+        // stop word never reaches a term and is not an error.
+        let (v, df) = fit_on(
+            &["x|y z|w", "x|w"],
+            spaced(2, 2).stop_words(vec!["y z".to_string()]),
+        );
+        let out = v.transform(df).unwrap();
+        assert_eq!(names(&out), vec!["x w"]);
+        assert_eq!(values(&out, "x w"), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_whitespace_tokenizer_ngrams_are_unchanged() {
+        // Whitespace tokens never contain a space, so bigrams work as before,
+        // and tabs or newlines in a regex token are not the joining space.
+        let (v, df) = fit_on(
+            &["the cat sat", "the cat"],
+            CountVectorizer::new().column("text").ngram_range(1, 2),
+        );
+        let out = v.transform(df).unwrap();
+        assert_eq!(values(&out, "the cat"), vec![1.0, 1.0]);
+
+        let (v, df) = fit_on(
+            &["a\tb|c"],
+            CountVectorizer::new()
+                .column("text")
+                .tokenizer(Tokenizer::WordRegex(r"[a-z\t]+".into()))
+                .ngram_range(2, 2),
+        );
+        let out = v.transform(df).unwrap();
+        assert_eq!(names(&out), vec!["a\tb c"]);
     }
 
     /// `Tokenizer::WordRegex` keeps each non-empty pattern match as a token,

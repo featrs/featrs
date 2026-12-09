@@ -174,7 +174,7 @@ where
 /// Nulls are preserved; the returned series keeps the input's name.
 pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
     let ca = s.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             s.name()
         ))
@@ -193,13 +193,13 @@ pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
 /// values are propagated by the underlying `f64` multiplication.
 pub(crate) fn series_mul(a: &Series, b: &Series, who: &str) -> Result<Series> {
     let ca_a = a.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             a.name()
         ))
     })?;
     let ca_b = b.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             b.name()
         ))
@@ -238,13 +238,13 @@ pub(crate) fn series_mul(a: &Series, b: &Series, who: &str) -> Result<Series> {
 /// values are propagated by the underlying `f64` division.
 pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Result<Series> {
     let ca_a = a.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             a.name()
         ))
     })?;
     let ca_b = b.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             b.name()
         ))
@@ -263,11 +263,13 @@ pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Res
 /// The default `max_output_cells` budget for transformers that build a dense
 /// `Float64` output: 100 million cells, about 800 MB of values.
 ///
-/// [`OneHotEncoder`](crate::preprocessing::encoder::OneHotEncoder) and the
-/// text vectorizers emit one column per category or vocabulary term, so their
-/// output grows as rows times features. The budget turns an input that would
-/// need gigabytes into an [`Error::InvalidInput`] before anything is
-/// allocated. Raise it with each transformer's `max_output_cells` setter.
+/// [`OneHotEncoder`](crate::preprocessing::encoder::OneHotEncoder),
+/// [`FeatureHasher`](crate::preprocessing::feature_hasher::FeatureHasher), and
+/// the text vectorizers emit one column per category, bucket, or vocabulary
+/// term, so their output grows as rows times features. The budget turns an
+/// input that would need gigabytes into an [`Error::InvalidInput`] before
+/// anything is allocated. Raise it with each transformer's `max_output_cells`
+/// setter.
 pub const DEFAULT_MAX_OUTPUT_CELLS: usize = 100_000_000;
 
 /// Reject a dense output of `rows` by `features` cells that exceeds
