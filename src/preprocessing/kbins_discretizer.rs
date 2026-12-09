@@ -298,11 +298,17 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
         let mut changed = iter == 0;
         for (i, &v) in values.iter().enumerate() {
             let mut best = 0;
-            let mut best_d = f64::INFINITY;
+            let mut best_d = (true, f64::INFINITY);
             for (ci, &c) in centers.iter().enumerate() {
-                // Halving is exact for normal values and keeps the distance finite when
-                // `v - c` would overflow, so the nearest center is still found.
-                let d = (v / 2.0 - c / 2.0).abs();
+                // Exact distance when finite. When `v - c` overflows, compare halved
+                // distances instead, ranked after every finite one (halving would
+                // round subnormals, so it is only the fallback).
+                let full = (v - c).abs();
+                let d = if full.is_finite() {
+                    (false, full)
+                } else {
+                    (true, (v / 2.0 - c / 2.0).abs())
+                };
                 if d < best_d {
                     best_d = d;
                     best = ci;
@@ -1078,6 +1084,20 @@ mod tests {
             [Some(0.0), Some(1.0), Some(2.0), Some(4.0), Some(4.0)]
         );
         assert_eq!(bins.effective_bins("x"), Some(5));
+    }
+
+    #[test]
+    fn test_kmeans_compares_subnormal_distances_without_halving() {
+        // Halving 2^-1074-scale values rounds them; the edge between centers 0 and
+        // (bits 2 + bits 3) / 2 must stay at bits 1, so a value with bits 1 is in bin 1.
+        let bits = |b: &[u64]| make_df(&b.iter().map(|&b| f64::from_bits(b)).collect::<Vec<_>>());
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(2)
+            .strategy(BinStrategy::KMeans)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(bits(&[0, 2, 3])).unwrap();
+        let out = bins.transform(bits(&[0, 1, 3])).unwrap();
+        assert_eq!(col_vals(&out, "x"), [Some(0.0), Some(1.0), Some(1.0)]);
     }
 
     #[test]
