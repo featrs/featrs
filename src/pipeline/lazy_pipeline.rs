@@ -8,7 +8,7 @@
 //! stays eager: its steps are type-erased behind a trait whose vtable has no
 //! lazy method, so lazy support lives in this separate type.
 
-use crate::pipeline::ensure_non_empty_rows;
+use crate::pipeline::{ensure_non_empty_rows, ensure_step_output};
 use crate::traits::lazy::collect_fit_frame;
 use crate::traits::{Error, FeatureNamesOut, Fit, FitLazy, Result, Transform, TransformLazy};
 use polars::prelude::{DataFrame, LazyFrame};
@@ -45,7 +45,10 @@ impl<T> LazyTransformer for T where
 /// # Validation
 ///
 /// `new` rejects an empty step list. `fit` rejects a `DataFrame` with 0 rows,
-/// like [`Pipeline`](crate::pipeline::Pipeline). `transform_lazy` cannot check
+/// like [`Pipeline`](crate::pipeline::Pipeline). `fit` (and so `fit_lazy`)
+/// also rejects an intermediate step whose eager `transform` changes the row
+/// count or returns 0 columns, with an error that names the step; a failed
+/// fit leaves the pipeline unfitted. `transform_lazy` cannot check
 /// the row count without collecting, so it does not check it.
 ///
 /// # Example
@@ -122,9 +125,12 @@ impl Fit<DataFrame> for LazyPipeline {
                 .fit(x_curr.clone())
                 .map_err(|e| wrap_step_error(e, i, name, "fit"))?;
             if !is_last {
-                x_curr = transformer
+                let in_rows = x_curr.height();
+                let out = transformer
                     .transform(x_curr)
                     .map_err(|e| wrap_step_error(e, i, name, "intermediate transform"))?;
+                ensure_step_output(in_rows, &out, i, name, "intermediate transform")?;
+                x_curr = out;
             }
         }
         self.fitted = true;
