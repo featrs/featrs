@@ -263,8 +263,9 @@ impl ExponentiallyWeightedMovingAverage {
         let mut emean = 0.0_f64;
         let mut evar = 0.0_f64;
         let mut esd: Option<f64> = None;
-        let (sqrt_alpha, sqrt_keep) = (alpha.sqrt(), (1.0 - alpha).sqrt());
-        let sqrt_keep_alpha = sqrt_keep * sqrt_alpha;
+        let sqrt_keep = (1.0 - alpha).sqrt();
+        // One sqrt, not sqrt_keep * sqrt_alpha: at alpha = 0.5 the product is one ulp above 0.5.
+        let sqrt_keep_alpha = ((1.0 - alpha) * alpha).sqrt();
 
         for &v in vals {
             match v {
@@ -320,8 +321,8 @@ impl ExponentiallyWeightedMovingAverage {
                                 if let Some(sd) = esd {
                                     // sqrt of (1-α) * (var + α * d^2), without forming d^2;
                                     // both terms are scaled first so hypot itself cannot overflow.
-                                    esd = Some(if d.is_nan() {
-                                        // hypot(inf, NaN) is inf; NaN must propagate.
+                                    esd = Some(if sd.is_nan() || d.is_nan() {
+                                        // hypot(inf, NaN) and hypot(NaN, inf) are inf; NaN must propagate.
                                         f64::NAN
                                     } else if d.is_finite() {
                                         (sqrt_keep * sd).hypot(sqrt_keep_alpha * d)
@@ -745,6 +746,25 @@ mod tests {
                 EWMAStatistic::Var
             )[1],
             Some(2.473344761126443)
+        );
+    }
+
+    #[test]
+    fn test_nan_std_stays_nan_after_an_infinite_deviation() {
+        // inf - inf leaves esd NaN; hypot(NaN, inf) is inf, so the next -inf deviation
+        // must not bring it back.
+        for stat in [EWMAStatistic::Var, EWMAStatistic::Std] {
+            let out = ewm_stat(&[f64::INFINITY, f64::INFINITY, 1.0], 0.5, stat);
+            assert!(out[1].unwrap().is_nan() && out[2].unwrap().is_nan());
+        }
+    }
+
+    #[test]
+    fn test_std_of_opposite_max_values_is_max() {
+        // sqrt(0.5) * sqrt(0.5) rounds one ulp above 0.5 and used to overflow here.
+        assert_eq!(
+            ewm_stat(&[-f64::MAX, f64::MAX], 0.5, EWMAStatistic::Std)[1],
+            Some(f64::MAX)
         );
     }
 
