@@ -358,6 +358,8 @@ struct MinMaxParam {
     name: String,
     min: f64,
     scale: f64,
+    /// Minimum of the feature range the scaler was fitted with.
+    r_min: f64,
 }
 
 impl MinMaxScaler {
@@ -377,6 +379,11 @@ impl MinMaxScaler {
     }
 
     /// Set the output feature range (default `(0.0, 1.0)`).
+    ///
+    /// The minimum must be smaller than the maximum; [`Fit::fit`] rejects
+    /// any other range. A range set after `fit` is only used by the next
+    /// `fit`: `transform` and `inverse_transform` keep the range the scaler
+    /// was fitted with.
     pub fn feature_range(mut self, range: (f64, f64)) -> Self {
         self.feature_range = range;
         self
@@ -405,6 +412,15 @@ impl Fit<DataFrame> for MinMaxScaler {
         let col_names = require_f64_columns(&x, "MinMaxScaler")?;
         let r_min = self.feature_range.0;
         let r_max = self.feature_range.1;
+        // The NaN checks cover a range endpoint that is not a number, which no
+        // comparison would reject.
+        if r_min >= r_max || r_min.is_nan() || r_max.is_nan() {
+            return Err(Error::InvalidInput(format!(
+                "MinMaxScaler: feature_range ({}, {}) is invalid. \
+                 The minimum must be smaller than the maximum.",
+                r_min, r_max
+            )));
+        }
         let mut params = Vec::new();
 
         for name in &col_names {
@@ -458,6 +474,7 @@ impl Fit<DataFrame> for MinMaxScaler {
                 name: name.clone(),
                 min: col_min,
                 scale,
+                r_min,
             });
         }
 
@@ -478,7 +495,6 @@ impl Transform<DataFrame> for MinMaxScaler {
                     .into(),
             ));
         }
-        let r_min = self.feature_range.0;
         let mut out = x.clone();
 
         for p in self.params.as_ref().ok_or_else(|| {
@@ -490,6 +506,7 @@ impl Transform<DataFrame> for MinMaxScaler {
         })? {
             let min = p.min;
             let scale = p.scale;
+            let r_min = p.r_min;
             replace_f64_column(&mut out, &p.name, "MinMaxScaler", "transform", |v| {
                 (v - min) * scale + r_min
             })?;
@@ -532,7 +549,6 @@ impl TransformLazy for MinMaxScaler {
                 ));
             }
         };
-        let r_min = self.feature_range.0;
         let mut out = x;
         require_lazy_f64_columns(
             &mut out,
@@ -540,7 +556,7 @@ impl TransformLazy for MinMaxScaler {
             "MinMaxScaler",
         )?;
         for p in params {
-            let scaled = ((col(p.name.as_str()) - lit(p.min)) * lit(p.scale)) + lit(r_min);
+            let scaled = ((col(p.name.as_str()) - lit(p.min)) * lit(p.scale)) + lit(p.r_min);
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
         Ok(out)
@@ -556,7 +572,6 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
     /// re-derived. Values outside the fitted range extrapolate past the
     /// original training min/max instead of being clipped.
     fn inverse_transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let r_min = self.feature_range.0;
         let params = self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
                 "MinMaxScaler has not been fitted. \
@@ -569,6 +584,7 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
         for p in params {
             let min = p.min;
             let scale = p.scale;
+            let r_min = p.r_min;
             replace_f64_column(
                 &mut out,
                 &p.name,
@@ -1374,7 +1390,56 @@ mod tests {
     }
 
     /// MinMaxScaler must reject a finite column whose span overflows f64,
-    /// instead of fitting a zero scale that flattens the feature (#286).
+    /// instead of fitting a zero scale that flattens the feature (#286).    /// Regression test for issue #200: a feature range whose minimum is not
+    /// smaller than its maximum cannot be scaled to and is rejected at fit.
+    #[test]
+    fn test_minmax_scaler_rejects_invalid_feature_range() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, 3.0, 5.0]));
+        let df = DataFrame::new(3, vec![col]).unwrap();
+
+        for range in [(0.0, 0.0), (1.0, 0.0), (f64::NAN, 1.0)] {
+            let mut scaler = MinMaxScaler::new().feature_range(range);
+            let err = scaler.fit(df.clone()).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "feature_range {:?} must be InvalidInput, got {err}",
+                range
+            );
+            assert!(
+                err.to_string().contains("feature_range"),
+                "error should name feature_range, got {err}"
+            );
+            assert!(
+                !scaler.fitted,
+                "a rejected range must leave the scaler unfitted"
+            );
+        }
+    }
+
+    /// Regression test for issue #200: `transform` and `inverse_transform`
+    /// must use the feature range of the fit, not one set afterwards.
+    #[test]
+    fn test_minmax_scaler_keeps_the_fitted_feature_range() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, 3.0, 5.0]));
+        let df = DataFrame::new(3, vec![col]).unwrap();
+
+        let mut scaler = MinMaxScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let scaler = scaler.feature_range((-1.0, 1.0));
+
+        let scaled = scaler.transform(df.clone()).unwrap();
+        let vals: Vec<f64> = scaled["x"].f64().unwrap().iter().flatten().collect();
+        for (got, want) in vals.iter().zip([0.0, 0.5, 1.0]) {
+            assert_relative_eq!(*got, want, epsilon = 1e-9);
+        }
+
+        let restored = scaler.inverse_transform(scaled).unwrap();
+        let vals: Vec<f64> = restored["x"].f64().unwrap().iter().flatten().collect();
+        for (got, want) in vals.iter().zip([1.0, 3.0, 5.0]) {
+            assert_relative_eq!(*got, want, epsilon = 1e-9);
+        }
+    }
+
     #[test]
     fn test_minmax_scaler_span_overflow_error() {
         let x = Column::from(Series::new("x".into(), &[-1.5e308_f64, 0.0, 1.5e308]));
