@@ -83,12 +83,12 @@ pub(crate) fn check_term_count(who: &str, terms: Option<usize>, max_terms: usize
         Some(terms) if terms <= max_terms => Ok(()),
         Some(terms) => Err(Error::InvalidInput(format!(
             "{who}: the configuration would generate {terms} terms, over the max_terms \
-             budget of {max_terms}. Select fewer input columns, or raise the budget with \
+             budget of {max_terms}. Reduce the generated terms, or raise the budget with \
              .max_terms(n) when the memory is available."
         ))),
         None => Err(Error::InvalidInput(format!(
             "{who}: the number of generated terms overflows usize, over the max_terms \
-             budget of {max_terms}. Select fewer input columns."
+             budget of {max_terms}. Reduce the generated terms."
         ))),
     }
 }

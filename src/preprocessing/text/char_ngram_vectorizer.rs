@@ -8,7 +8,9 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
+use crate::util::{
+    DEFAULT_MAX_OUTPUT_CELLS, DEFAULT_MAX_TERMS, check_output_cells, check_term_count,
+};
 use polars::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -56,12 +58,13 @@ pub enum Analyzer {
 ///
 /// The vocabulary — and therefore the output width — grows quickly with the
 /// upper bound of `ngram_range`: the number of distinct n-grams of a document
-/// grows roughly with the square of its length. N-grams are streamed into the
-/// counting map rather than collected per document first, but the vocabulary
-/// itself is still bounded only by the distinct substrings seen, so cap it with
-/// `max_features` when using wide ranges — the output is one `Float64` column
-/// per term. `transform` rejects an output larger than
-/// [`max_output_cells`](Self::max_output_cells) before allocating it.
+/// grows roughly with the square of its length. `max_features` caps the
+/// emitted vocabulary but not the work `fit` does to rank it, so `fit` first
+/// computes how many n-grams the configured range would generate and rejects a
+/// corpus over [`max_terms`](Self::max_terms) (default [`DEFAULT_MAX_TERMS`])
+/// before counting any of them. `transform` separately rejects an output
+/// larger than [`max_output_cells`](Self::max_output_cells) before allocating
+/// it.
 ///
 /// # Example
 ///
@@ -96,6 +99,7 @@ pub struct CharacterNGramVectorizer {
     max_df: f64,
     lowercase: bool,
     max_output_cells: usize,
+    max_terms: usize,
     vocabulary: Option<HashMap<String, u32>>,
     /// Terms in vocabulary-index order (`terms[i]` is the term whose vocabulary
     /// index is `i`), so `transform` emits columns deterministically instead of
@@ -170,6 +174,25 @@ impl CharacterNGramVectorizer {
         self
     }
 
+    /// The largest number of n-grams `fit` will generate and count
+    /// (default [`DEFAULT_MAX_TERMS`]).
+    ///
+    /// `fit` counts every n-gram occurrence of every document, so the counting
+    /// work — and the intermediate vocabulary it can grow — depends on the
+    /// documents and on `ngram_range`, not on `max_features`. A corpus whose
+    /// configured range would generate more terms than this budget is rejected
+    /// with [`Error::InvalidInput`] before any n-gram is counted. Raise the
+    /// budget when the memory is available, shorten the range, or feed fewer
+    /// documents.
+    ///
+    /// This is separate from [`max_output_cells`](Self::max_output_cells),
+    /// which bounds the dense matrix `transform` builds after fitting.
+    pub fn max_terms(mut self, n: usize) -> Self {
+        self.max_terms = n;
+        self.reset();
+        self
+    }
+
     /// Discard the learned vocabulary.
     ///
     /// Every configuration change invalidates the vocabulary it was learned
@@ -194,6 +217,7 @@ impl Default for CharacterNGramVectorizer {
             max_df: 1.0,
             lowercase: true,
             max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
+            max_terms: DEFAULT_MAX_TERMS,
             vocabulary: None,
             terms: Vec::new(),
         }
@@ -268,6 +292,42 @@ fn for_each_ngram_in_text(
     }
 }
 
+/// The number of n-grams [`for_each_ngram`] yields for a run of `len`
+/// characters under `lo..=hi`, in closed form: the sum of `len - n + 1` over
+/// `n` in the range, clipped to the run length. Returns 0 when the range starts
+/// past the end of the run.
+///
+/// Saturating arithmetic keeps an absurd length from panicking; it only
+/// saturates far past any usable budget.
+fn ngram_slot_count(len: usize, lo: usize, hi: usize) -> u128 {
+    let hi = hi.min(len);
+    if lo > hi {
+        return 0;
+    }
+    let width = (hi - lo + 1) as u128;
+    let len = len as u128;
+    let lo = lo as u128;
+    let hi = hi as u128;
+    width
+        .saturating_mul(len + 1)
+        .saturating_sub((lo + hi).saturating_mul(width) / 2)
+}
+
+/// The number of n-grams [`for_each_ngram_in_text`] would yield for `text`,
+/// computed from the text's length without building any n-gram.
+fn ngram_slot_count_in_text(text: &str, analyzer: Analyzer, lo: usize, hi: usize) -> u128 {
+    match analyzer {
+        Analyzer::CharOnly => {
+            let normalized = collapse_whitespace_runs(text);
+            ngram_slot_count(normalized.chars().count(), lo, hi)
+        }
+        Analyzer::CharWb => text
+            .split_whitespace()
+            .map(|word| ngram_slot_count(word.chars().count() + 2, lo, hi))
+            .fold(0, u128::saturating_add),
+    }
+}
+
 impl Fit<DataFrame> for CharacterNGramVectorizer {
     type Output = ();
 
@@ -332,6 +392,29 @@ impl Fit<DataFrame> for CharacterNGramVectorizer {
                 self.max_df
             )));
         }
+
+        // Bound the fit-time work before counting: the configured range fixes
+        // how many n-grams each document generates, which upper-bounds the
+        // distinct vocabulary the counting maps can grow to. `max_features`
+        // ranks a vocabulary that has to exist first, so it is not a fit-time
+        // memory bound; this is.
+        let generated = ca
+            .iter()
+            .flatten()
+            .map(|doc| {
+                let text: Cow<str> = if self.lowercase {
+                    Cow::Owned(doc.to_lowercase())
+                } else {
+                    Cow::Borrowed(doc)
+                };
+                ngram_slot_count_in_text(&text, self.analyzer, lo, hi)
+            })
+            .fold(0u128, u128::saturating_add);
+        check_term_count(
+            "CharacterNGramVectorizer",
+            usize::try_from(generated).ok(),
+            self.max_terms,
+        )?;
 
         let n_docs = x.height() as f64;
         // One entry per distinct n-gram: (document frequency, total occurrences).
@@ -1016,6 +1099,92 @@ mod tests {
         let v = v.ngram_range(2, 3);
         let err = v.transform(df).unwrap_err().to_string();
         assert!(err.contains("not fitted"), "{err}");
+    }
+
+    /// The closed-form slot count matches what `for_each_ngram` yields.
+    #[test]
+    fn test_ngram_slot_count_matches_enumeration() {
+        for len in 0..12 {
+            for lo in 1..8 {
+                for hi in lo..12 {
+                    let chars = vec!['a'; len];
+                    let mut seen = 0u128;
+                    for_each_ngram(&chars, lo, hi, |_| seen += 1);
+                    assert_eq!(
+                        ngram_slot_count(len, lo, hi),
+                        seen,
+                        "len {len}, range ({lo}, {hi})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #417: `fit` rejects a corpus whose configured range would generate more
+    /// n-grams than the `max_terms` budget, before counting any of them.
+    #[test]
+    fn test_fit_rejects_ngrams_over_default_max_terms() {
+        // 1500 identical characters, range (1, 1500): 1500+1499+...+1 =
+        // 1,125,750 generated n-grams, over the 1,000,000 default budget,
+        // although only 1500 of them are distinct.
+        let text = "a".repeat(1500);
+        let df = make_df(&[text.as_str()]);
+        let err = CharacterNGramVectorizer::new()
+            .column("text")
+            .ngram_range(1, 1500)
+            .max_features(1)
+            .max_output_cells(1)
+            .fit(df)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("1125750 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 1000000"), "{msg}");
+    }
+
+    /// #417: the fit-time budget is configurable with `.max_terms(n)`; one
+    /// exactly at the budget fits and leaves the output unchanged.
+    #[test]
+    fn test_fit_max_terms_budget_is_configurable() {
+        // "abcdefghij" under (1, 10) generates 10+9+...+1 = 55 n-grams.
+        let df = make_df(&["abcdefghij"]);
+        let base = || {
+            CharacterNGramVectorizer::new()
+                .column("text")
+                .ngram_range(1, 10)
+        };
+
+        let mut over = base().max_terms(54);
+        let err = over.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("55 terms"), "{msg}");
+        assert!(msg.contains("max_terms budget of 54"), "{msg}");
+
+        let mut exact = base().max_terms(55);
+        exact.fit(df.clone()).unwrap();
+        let mut unlimited = base();
+        unlimited.fit(df.clone()).unwrap();
+        assert_eq!(
+            exact.transform(df.clone()).unwrap(),
+            unlimited.transform(df).unwrap()
+        );
+
+        // `CharWb` counts the padded words instead: " ab " and " cd " are four
+        // characters each, so (1, 4) generates 2 * (4+3+2+1) = 20 n-grams.
+        let df = make_df(&["ab cd"]);
+        let mut over = CharacterNGramVectorizer::new()
+            .column("text")
+            .analyzer(Analyzer::CharWb)
+            .ngram_range(1, 4)
+            .max_terms(19);
+        assert!(over.fit(df.clone()).is_err());
+        let mut exact = CharacterNGramVectorizer::new()
+            .column("text")
+            .analyzer(Analyzer::CharWb)
+            .ngram_range(1, 4)
+            .max_terms(20);
+        exact.fit(df).unwrap();
     }
 
     /// #392: `transform` rejects a count matrix over `max_output_cells` before

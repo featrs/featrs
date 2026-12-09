@@ -65,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and values within the budget are unchanged. **Migration:** call
   `.max_terms(n)` (on `InteractionFeatures::builder()` for
   `InteractionFeatures`) with a larger `n` when the memory is available (#391).
+- `CharacterNGramVectorizer::fit` computes how many n-grams the configured
+  `ngram_range` generates before counting any and rejects a corpus over its
+  `max_terms` budget with `Error::InvalidInput`. The budget is
+  `util::DEFAULT_MAX_TERMS`, is separate from `max_output_cells`, and was not
+  implied by `max_features`, which only truncates the vocabulary after it has
+  been built and ranked. **Migration:** call `.max_terms(n)` with a larger `n`
+  or shorten `ngram_range` when more than one million generated n-grams is
+  legitimate (#417).
 
 ### Fixed
 
