@@ -8,7 +8,7 @@
 //! stays eager: its steps are type-erased behind a trait whose vtable has no
 //! lazy method, so lazy support lives in this separate type.
 
-use crate::pipeline::{ensure_non_empty_rows, ensure_step_output};
+use crate::pipeline::{ensure_non_empty_rows, ensure_step_output_for};
 use crate::traits::lazy::collect_fit_frame;
 use crate::traits::{Error, FeatureNamesOut, Fit, FitLazy, Result, Transform, TransformLazy};
 use polars::prelude::{DataFrame, LazyFrame};
@@ -129,7 +129,14 @@ impl Fit<DataFrame> for LazyPipeline {
                 let out = transformer
                     .transform(x_curr)
                     .map_err(|e| wrap_step_error(e, i, name, "intermediate transform"))?;
-                ensure_step_output(in_rows, &out, i, name, "intermediate transform")?;
+                ensure_step_output_for(
+                    "LazyPipeline",
+                    in_rows,
+                    &out,
+                    i,
+                    name,
+                    "intermediate transform",
+                )?;
                 x_curr = out;
             }
         }
