@@ -174,7 +174,7 @@ where
 /// Nulls are preserved; the returned series keeps the input's name.
 pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
     let ca = s.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             s.name()
         ))
@@ -193,13 +193,13 @@ pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
 /// values are propagated by the underlying `f64` multiplication.
 pub(crate) fn series_mul(a: &Series, b: &Series, who: &str) -> Result<Series> {
     let ca_a = a.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             a.name()
         ))
     })?;
     let ca_b = b.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             b.name()
         ))
@@ -238,13 +238,13 @@ pub(crate) fn series_mul(a: &Series, b: &Series, who: &str) -> Result<Series> {
 /// values are propagated by the underlying `f64` division.
 pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Result<Series> {
     let ca_a = a.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             a.name()
         ))
     })?;
     let ca_b = b.f64().map_err(|e| {
-        Error::Computation(format!(
+        Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
             b.name()
         ))
