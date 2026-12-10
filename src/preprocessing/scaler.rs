@@ -72,14 +72,22 @@ impl StandardScaler {
     }
 
     /// Whether to center the data by subtracting the mean (default: `true`).
+    ///
+    /// Calling this after `fit` clears the fitted state, so the scaler must be
+    /// refit before `transform` or `inverse_transform`.
     pub fn with_mean(mut self, value: bool) -> Self {
         self.with_mean = value;
+        self.reset_fit();
         self
     }
 
     /// Whether to scale the data to unit variance (default: `true`).
+    ///
+    /// Calling this after `fit` clears the fitted state, so the scaler must be
+    /// refit before `transform` or `inverse_transform`.
     pub fn with_std(mut self, value: bool) -> Self {
         self.with_std = value;
+        self.reset_fit();
         self
     }
 }
@@ -350,6 +358,8 @@ struct MinMaxParam {
     name: String,
     min: f64,
     scale: f64,
+    /// Minimum of the feature range the scaler was fitted with.
+    r_min: f64,
 }
 
 impl MinMaxScaler {
@@ -369,6 +379,11 @@ impl MinMaxScaler {
     }
 
     /// Set the output feature range (default `(0.0, 1.0)`).
+    ///
+    /// The minimum must be smaller than the maximum; [`Fit::fit`] rejects
+    /// any other range. A range set after `fit` is only used by the next
+    /// `fit`: `transform` and `inverse_transform` keep the range the scaler
+    /// was fitted with.
     pub fn feature_range(mut self, range: (f64, f64)) -> Self {
         self.feature_range = range;
         self
@@ -397,6 +412,15 @@ impl Fit<DataFrame> for MinMaxScaler {
         let col_names = require_f64_columns(&x, "MinMaxScaler")?;
         let r_min = self.feature_range.0;
         let r_max = self.feature_range.1;
+        // The NaN checks cover a range endpoint that is not a number, which no
+        // comparison would reject.
+        if r_min >= r_max || r_min.is_nan() || r_max.is_nan() {
+            return Err(Error::InvalidInput(format!(
+                "MinMaxScaler: feature_range ({}, {}) is invalid. \
+                 The minimum must be smaller than the maximum.",
+                r_min, r_max
+            )));
+        }
         let mut params = Vec::new();
 
         for name in &col_names {
@@ -450,6 +474,7 @@ impl Fit<DataFrame> for MinMaxScaler {
                 name: name.clone(),
                 min: col_min,
                 scale,
+                r_min,
             });
         }
 
@@ -470,7 +495,6 @@ impl Transform<DataFrame> for MinMaxScaler {
                     .into(),
             ));
         }
-        let r_min = self.feature_range.0;
         let mut out = x.clone();
 
         for p in self.params.as_ref().ok_or_else(|| {
@@ -482,6 +506,7 @@ impl Transform<DataFrame> for MinMaxScaler {
         })? {
             let min = p.min;
             let scale = p.scale;
+            let r_min = p.r_min;
             replace_f64_column(&mut out, &p.name, "MinMaxScaler", "transform", |v| {
                 (v - min) * scale + r_min
             })?;
@@ -524,7 +549,6 @@ impl TransformLazy for MinMaxScaler {
                 ));
             }
         };
-        let r_min = self.feature_range.0;
         let mut out = x;
         require_lazy_f64_columns(
             &mut out,
@@ -532,7 +556,7 @@ impl TransformLazy for MinMaxScaler {
             "MinMaxScaler",
         )?;
         for p in params {
-            let scaled = ((col(p.name.as_str()) - lit(p.min)) * lit(p.scale)) + lit(r_min);
+            let scaled = ((col(p.name.as_str()) - lit(p.min)) * lit(p.scale)) + lit(p.r_min);
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
         Ok(out)
@@ -548,7 +572,6 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
     /// re-derived. Values outside the fitted range extrapolate past the
     /// original training min/max instead of being clipped.
     fn inverse_transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let r_min = self.feature_range.0;
         let params = self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
                 "MinMaxScaler has not been fitted. \
@@ -561,6 +584,7 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
         for p in params {
             let min = p.min;
             let scale = p.scale;
+            let r_min = p.r_min;
             replace_f64_column(
                 &mut out,
                 &p.name,
@@ -611,6 +635,12 @@ struct RobustParam {
 }
 
 impl RobustScaler {
+    /// Drop the fitted state so a failed fit cannot reuse stale parameters.
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.params = None;
+    }
+
     /// Create a new `RobustScaler` with centering and scaling enabled.
     pub fn new() -> Self {
         Self {
@@ -622,14 +652,22 @@ impl RobustScaler {
     }
 
     /// Whether to center by subtracting the median (default: `true`).
+    ///
+    /// Calling this after `fit` clears the fitted state, so the scaler must be
+    /// refit before `transform` or `inverse_transform`.
     pub fn with_centering(mut self, value: bool) -> Self {
         self.with_centering = value;
+        self.reset_fit();
         self
     }
 
     /// Whether to scale by the IQR (default: `true`).
+    ///
+    /// Calling this after `fit` clears the fitted state, so the scaler must be
+    /// refit before `transform` or `inverse_transform`.
     pub fn with_scaling(mut self, value: bool) -> Self {
         self.with_scaling = value;
+        self.reset_fit();
         self
     }
 }
@@ -668,8 +706,7 @@ impl Fit<DataFrame> for RobustScaler {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
-        self.fitted = false;
-        self.params = None;
+        self.reset_fit();
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -1353,7 +1390,56 @@ mod tests {
     }
 
     /// MinMaxScaler must reject a finite column whose span overflows f64,
-    /// instead of fitting a zero scale that flattens the feature (#286).
+    /// instead of fitting a zero scale that flattens the feature (#286).    /// Regression test for issue #200: a feature range whose minimum is not
+    /// smaller than its maximum cannot be scaled to and is rejected at fit.
+    #[test]
+    fn test_minmax_scaler_rejects_invalid_feature_range() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, 3.0, 5.0]));
+        let df = DataFrame::new(3, vec![col]).unwrap();
+
+        for range in [(0.0, 0.0), (1.0, 0.0), (f64::NAN, 1.0)] {
+            let mut scaler = MinMaxScaler::new().feature_range(range);
+            let err = scaler.fit(df.clone()).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "feature_range {:?} must be InvalidInput, got {err}",
+                range
+            );
+            assert!(
+                err.to_string().contains("feature_range"),
+                "error should name feature_range, got {err}"
+            );
+            assert!(
+                !scaler.fitted,
+                "a rejected range must leave the scaler unfitted"
+            );
+        }
+    }
+
+    /// Regression test for issue #200: `transform` and `inverse_transform`
+    /// must use the feature range of the fit, not one set afterwards.
+    #[test]
+    fn test_minmax_scaler_keeps_the_fitted_feature_range() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, 3.0, 5.0]));
+        let df = DataFrame::new(3, vec![col]).unwrap();
+
+        let mut scaler = MinMaxScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let scaler = scaler.feature_range((-1.0, 1.0));
+
+        let scaled = scaler.transform(df.clone()).unwrap();
+        let vals: Vec<f64> = scaled["x"].f64().unwrap().iter().flatten().collect();
+        for (got, want) in vals.iter().zip([0.0, 0.5, 1.0]) {
+            assert_relative_eq!(*got, want, epsilon = 1e-9);
+        }
+
+        let restored = scaler.inverse_transform(scaled).unwrap();
+        let vals: Vec<f64> = restored["x"].f64().unwrap().iter().flatten().collect();
+        for (got, want) in vals.iter().zip([1.0, 3.0, 5.0]) {
+            assert_relative_eq!(*got, want, epsilon = 1e-9);
+        }
+    }
+
     #[test]
     fn test_minmax_scaler_span_overflow_error() {
         let x = Column::from(Series::new("x".into(), &[-1.5e308_f64, 0.0, 1.5e308]));
@@ -1532,5 +1618,165 @@ mod tests {
         assert!(StandardScaler::new().is_invertible());
         assert!(MinMaxScaler::new().is_invertible());
         assert!(RobustScaler::new().is_invertible());
+    }
+
+    /// Regression for #311: a builder call after `fit` changes the config, so
+    /// the old fitted parameters must not be reused.
+    #[test]
+    fn test_standard_scaler_builders_after_fit_clear_fitted_state() {
+        let df = make_test_df();
+        type Builder = fn(StandardScaler) -> StandardScaler;
+        let builders: [Builder; 4] = [
+            |s| s.with_mean(false),
+            |s| s.with_mean(true),
+            |s| s.with_std(false),
+            |s| s.with_std(true),
+        ];
+        for builder in builders {
+            let mut scaler = StandardScaler::new();
+            scaler.fit(df.clone()).unwrap();
+            let mut scaler = builder(scaler);
+            let err = scaler.transform(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+            let err = scaler.inverse_transform(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+            let err = scaler
+                .feature_names_out(&["a".to_string(), "b".to_string()])
+                .unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+
+            scaler.fit(df.clone()).unwrap();
+            let mut fresh = builder(StandardScaler::new());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                scaler
+                    .transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap())
+            );
+        }
+    }
+
+    /// Regression for #311: `with_mean(false)` after a centered fit used to
+    /// keep subtracting the old mean.
+    #[test]
+    fn test_standard_scaler_refit_after_with_mean_false_does_not_center() {
+        let df = make_test_df();
+        let mut scaler = StandardScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let mut scaler = scaler.with_mean(false);
+        scaler.fit(df.clone()).unwrap();
+        let out = scaler.transform(df).unwrap();
+        let vals: Vec<f64> = out
+            .column("a")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+        assert!(vals.iter().all(|v| *v > 0.0), "{vals:?}");
+    }
+
+    #[cfg(feature = "lazy")]
+    #[test]
+    fn test_standard_scaler_builder_after_fit_clears_lazy_fit() {
+        let df = make_test_df();
+        let mut scaler = StandardScaler::new();
+        scaler.fit_lazy(df.clone().lazy()).unwrap();
+        let scaler = scaler.with_std(false);
+        let Err(err) = scaler.transform_lazy(df.lazy()) else {
+            panic!("transform_lazy must fail after a builder call");
+        };
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+    }
+
+    /// Regression for #311.
+    #[test]
+    fn test_robust_scaler_builders_after_fit_clear_fitted_state() {
+        let df = make_test_df();
+        type Builder = fn(RobustScaler) -> RobustScaler;
+        let builders: [Builder; 4] = [
+            |s| s.with_centering(false),
+            |s| s.with_centering(true),
+            |s| s.with_scaling(false),
+            |s| s.with_scaling(true),
+        ];
+        for builder in builders {
+            let mut scaler = RobustScaler::new();
+            scaler.fit(df.clone()).unwrap();
+            let mut scaler = builder(scaler);
+            let err = scaler.transform(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+            let err = scaler.inverse_transform(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+            let err = scaler
+                .feature_names_out(&["a".to_string(), "b".to_string()])
+                .unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+
+            scaler.fit(df.clone()).unwrap();
+            let mut fresh = builder(RobustScaler::new());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                scaler
+                    .transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap())
+            );
+        }
+    }
+
+    /// Regression for #311: repeated builder calls after `fit` keep the scaler
+    /// unfitted, and a refit that fails leaves it unfitted too.
+    #[test]
+    fn test_scaler_builders_after_fit_stay_unfitted_until_refit_succeeds() {
+        let df = make_test_df();
+        let constant = Column::from(Series::new("a".into(), &[2.0f64, 2.0, 2.0]));
+        let constant = DataFrame::new(3, vec![constant]).unwrap();
+
+        let mut scaler = StandardScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        // Back to the original settings: the fit is still dropped.
+        let mut scaler = scaler
+            .with_mean(false)
+            .with_std(false)
+            .with_std(true)
+            .with_mean(true);
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        assert!(scaler.fit(constant.clone()).is_err());
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = scaler.inverse_transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+
+        let mut scaler = RobustScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let mut scaler = scaler
+            .with_centering(false)
+            .with_scaling(false)
+            .with_scaling(true)
+            .with_centering(true);
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        assert!(scaler.fit(constant).is_err());
+        let err = scaler.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = scaler.inverse_transform(df).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+    }
+
+    /// Builder calls before `fit` still configure the scaler as before.
+    #[test]
+    fn test_builders_before_fit_still_apply() {
+        let df = make_test_df();
+        let mut scaler = StandardScaler::new().with_mean(false).with_std(false);
+        scaler.fit(df.clone()).unwrap();
+        assert!(scaler.transform(df.clone()).unwrap().equals(&df));
+        let mut scaler = RobustScaler::new()
+            .with_centering(false)
+            .with_scaling(false);
+        scaler.fit(df.clone()).unwrap();
+        assert!(scaler.transform(df.clone()).unwrap().equals(&df));
     }
 }
