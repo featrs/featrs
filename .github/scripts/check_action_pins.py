@@ -24,11 +24,12 @@ Escapes in double-quoted keys and references are decoded (`"\x75ses"` is
 `uses`). Anchors and tags (`&step`, `!!map`, `!<tag:...>`) are skipped
 wherever a key or a value starts, so `- &step { uses: ... }` is read as a
 flow mapping and `run: &script |` as a block scalar, also when the `|` is on
-a line of its own after its key. The reference must be on the same line as
-its key: a `uses` key whose value starts on a later line, or is a block
-scalar, fails the check, because the line-by-line scan cannot read that
-value. So does an alias key (`*name : ...`) or an explicit key (`? ...`),
-because the scan cannot tell which key it is.
+a line of its own after its key. The `---` that starts a document, as in
+`--- { ... }`, and a byte order mark are skipped too. The reference must be
+on the same line as its key: a `uses` key whose value starts on a later
+line, or is a block scalar, fails the check, because the line-by-line scan
+cannot read that value. So does an alias key (`*name : ...`) or an explicit
+key (`? ...`), because the scan cannot tell which key it is.
 """
 
 import pathlib
@@ -110,6 +111,9 @@ NODE_START = re.compile(
     r"(?:[\[{,]|(?<!\S)[-?]\s|:\s|[\]}]\s*:)\s*(?:" + PROPERTY + r"\s+)*$"
 )
 LINE_START = re.compile(r"\s*(?:" + PROPERTY + r"\s+)*")
+# The `---` that starts a document, which can be followed by its first node,
+# as in `--- { ... }`.
+DOCUMENT_START = re.compile(r"---(?:\s+|$)")
 COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
@@ -245,7 +249,9 @@ def unpinned_refs(path):
     """Yield (line number, problem) for each `uses` whose reference can move
     or is not on the same line as its key, and for each key the check cannot
     read."""
-    lines = path.read_text(encoding="utf-8").splitlines()
+    # "utf-8-sig" drops a byte order mark, which would hide a `{` or a `---`
+    # at the start of the first line.
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
     block_column = None
     # The column that a value which starts on a later line is indented
     # beyond, as after `run:` or `run: &script`.
@@ -282,6 +288,11 @@ def unpinned_refs(path):
                 # Read what follows the string, such as `, key: value }`.
                 line = "_" + line[end.end() :]
                 open_quote = None
+        document = DOCUMENT_START.match(line)
+        if document:
+            # Read the first node of the document, as in `--- { ... }`, as if
+            # it started the line.
+            line = " " * document.end() + line[document.end() :]
         code = COMMENT.sub("", unquote(line, line_start)).rstrip()
         flow = flow_start(code, flow_depth > 0)
         quote = opening_quote(code, flow, line_start)

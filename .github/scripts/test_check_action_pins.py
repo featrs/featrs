@@ -221,6 +221,27 @@ class UnpinnedRefsTest(unittest.TestCase):
         )
         self.assertEqual(problems(workflow), [(13, TAG_PROBLEM)])
 
+    def test_document_that_starts_on_its_marker_line(self):
+        # The first node of a document can be on the line of its `---`, and
+        # a byte order mark can come before it.
+        workflow = (
+            "--- {name: x, steps: [{uses: actions/checkout@v4}]}\n"
+            "--- &w !!map {name: x, steps: [{uses: actions/checkout@v4}]}\n"
+            "--- # a comment\n"
+            "{name: x, steps: [{uses: actions/checkout@v4}]}\n"
+            f"--- {{name: x, steps: [{{uses: actions/checkout@{SHA}}}]}}\n"
+        )
+        self.assertEqual(
+            problems(workflow), [(n, TAG_PROBLEM) for n in (1, 2, 4)]
+        )
+        for start in ("", "--- "):
+            workflow = (
+                "\N{BYTE ORDER MARK}"
+                + start
+                + "{name: x, steps: [{uses: actions/checkout@v4}]}\n"
+            )
+            self.assertEqual(problems(workflow), [(1, TAG_PROBLEM)])
+
     def test_alias_and_explicit_keys_fail(self):
         # An alias step (`- *step`) is checked where its anchor is.
         workflow = (
