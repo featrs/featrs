@@ -28,6 +28,16 @@ use std::collections::{HashMap, HashSet};
 /// example a [`ColumnTransformer`](crate::pipeline::ColumnTransformer) that
 /// drops the remainder.
 ///
+/// # Inversion
+///
+/// `FeatureUnion` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform). The transformers are
+/// stored as `Box<dyn DataFrameTransformer>`, which carries no inverse method,
+/// so the union cannot reverse even an invertible set of them, and the
+/// horizontal concatenation has no single input domain to map back to. See the
+/// [module docs](crate::pipeline#inversion) for applying the per-step inverses
+/// by hand.
+///
 /// # Validation
 ///
 /// `fit` rejects a frame with 0 rows or 0 columns with

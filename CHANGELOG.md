@@ -30,9 +30,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Vec`, and `RobustScaler::fit` uses the Polars quantile kernel. Fit time
   drops by about 80% for `MinMaxScaler` and 35% for `RobustScaler` on the
   scaler benchmarks (#24).
+- `Pipeline` has an inherent `fit_transform` that fits and transforms in one
+  pass, so each step's `transform` runs once. Calling `pipeline.fit_transform(x)`
+  used to take the `FitTransform` default, `fit(x.clone())` then `transform(x)`,
+  which transformed every intermediate step twice. Output, errors, and the
+  fitted state are unchanged. Code that is generic over `FitTransform` still
+  uses the trait default (#389).
 
 ### Changed (breaking)
 
+- `LeaveOneOutEncoder` training encodings no longer depend on the row's own
+  target. The smoothing prior and the singleton fallback are now the mean of
+  the other rows' usable targets instead of the global mean over every row,
+  and both the prior and the category statistic are built from compensated
+  sums of the other rows, so an extreme own value cannot cancel them away and
+  small targets survive when large ones cancel. A row
+  holding the only usable target in the frame is encoded as null.
+  `transform_unseen` is unchanged (#430).
 - `DataFrameTransformer` now requires `Send + Sync`. Custom pipeline steps
   using thread-local or otherwise non-thread-safe state must replace that state
   with thread-safe equivalents before they can be used as pipeline steps (#23).
@@ -53,6 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the default budget and expose no setting to raise it, so a one-hot
   expansion over 100 million cells in either one now fails with no workaround
   short of encoding those columns with your own `OneHotEncoder` (#392).
+- `FeatureHasher` rejects a dimension the allocator cannot hold with
+  `Error::InvalidInput` before `transform` allocates its bucket vectors and
+  output columns, instead of panicking with a capacity overflow, and
+  `FeatureHasher::max_output_cells` sets the dense-output budget (default
+  `util::DEFAULT_MAX_OUTPUT_CELLS`). The bound covers the per-feature bucket
+  and `Column` headers and the row values, so it holds with
+  `.max_output_cells(usize::MAX)` and on 32-bit targets. The budget also
+  bounds `n_features` on a 0-row frame, where `transform` still allocates one
+  bucket vector and one column per feature (#429).
 - `PolynomialFeatures`, `InteractionFeatures`, and `RatioFeatures` reject a
   configuration that generates more than `max_terms` terms with
   `Error::InvalidInput` before generating any of them, instead of building a
@@ -65,9 +88,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and values within the budget are unchanged. **Migration:** call
   `.max_terms(n)` (on `InteractionFeatures::builder()` for
   `InteractionFeatures`) with a larger `n` when the memory is available (#391).
+- `ConstantColumnRemover::ignore_nulls` and `DuplicateColumnRemover::consider_nulls`
+  clear the fitted plan. Calling either after `fit` makes `transform` return
+  `Error::NotFitted` until the remover is fitted again, instead of applying the
+  selection made under the old null policy. **Migration:** call `fit` after
+  setting the null policy, before `transform`; set the policy first in the
+  builder chain (#299).
 
 ### Fixed
 
+- `StandardScaler::with_mean` and `with_std`, `RobustScaler::with_centering`
+  and `with_scaling`, and `QuantileTransformer::n_quantiles` now clear the
+  fitted state when called after `fit`, so the transformer must be refit,
+  matching `PowerTransformer` and `LogTransformer`. Previously they changed the
+  setting but kept the old fit, so `transform` and `inverse_transform` used
+  stale parameters without an error; they now return `Error::NotFitted` (#311).
+- `CountVectorizer` and `TFIDFVectorizer` reject a `Tokenizer::WordRegex` token
+  that contains a space when `ngram_range` goes above `1`, in both `fit` and
+  `transform`, with `Error::InvalidInput`. N-grams are joined with a space, so
+  `["x y", "z"]` and `["x", "y z"]` both became the term `"x y z"` and were
+  counted in one column. Unigram-only vectorizers and the whitespace tokenizer
+  are unchanged (#303).
+- `AutoPipeline::transform` rejects feature columns in a different order than
+  at fit instead of passing them through reordered, and
+  `AutoPipeline::feature_names_out` rejects missing, unexpected, duplicate, or
+  reordered feature columns the same way `transform` does instead of reporting
+  names for an input `transform` would refuse (#439).
+- `MutualInformationSelector` with `MITask::Classification` drops rows whose
+  label occurs only once before a feature is scored. They were already left out
+  of the sample count but still counted as neighbours of the other rows and in
+  the range the feature is scaled by, so they changed the scores. Scores on
+  data with such labels change; data without them scores as before (#423).
+- `DataQualityReport` no longer suggests a scaler that rejects the column it
+  inspected. A zero-IQR column with outliers is no longer offered
+  `RobustScaler`, and a skewed column the power transform collapses falls back
+  to `RobustScaler`, then `StandardScaler`, as `AutoScaler` does. The report
+  now fits the scaler it suggests, so a skewed column costs one
+  `PowerTransformer` fit; a suggestion that already fitted is unchanged (#305).
 - `LazyPipeline::fit` and `fit_lazy` reject an intermediate step whose eager
   `transform` changes the row count or returns a `DataFrame` with 0 columns,
   matching `Pipeline::fit`. The error names the offending step, and a failed
