@@ -66,8 +66,13 @@ impl ConstantColumnRemover {
     /// so null-only columns are treated as constant and removed. When
     /// `false`, any column that contains at least one null is preserved,
     /// regardless of how many distinct values it holds.
+    ///
+    /// Changing this after `fit` requires a re-`fit`: the fitted selection is
+    /// cleared here so a stale plan cannot be reused.
     pub fn ignore_nulls(mut self, b: bool) -> Self {
         self.ignore_nulls = b;
+        self.fitted = false;
+        self.selected_columns = None;
         self
     }
 }
@@ -171,7 +176,7 @@ impl Transform<DataFrame> for ConstantColumnRemover {
         })?;
         let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
         x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+            .map_err(|e| Error::InvalidInput(e.to_string()))
     }
 }
 
@@ -311,11 +316,11 @@ mod tests {
         let mut remover = ConstantColumnRemover::new();
         remover.fit(df.clone()).unwrap();
 
-        // Transform input missing the selected column -> Computation error.
+        // Transform input missing the selected column -> InvalidInput error.
         let only_a = df.select(["a"]).unwrap();
         assert!(matches!(
             remover.transform(only_a),
-            Err(Error::Computation(_))
+            Err(Error::InvalidInput(_))
         ));
     }
 
