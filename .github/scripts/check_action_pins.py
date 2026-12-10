@@ -16,8 +16,10 @@ The files are read line by line, so the check needs only the runner's
 python3. It finds `uses` keys in block style and in flow collections
 (`- { uses: ... }`), quoted or not, also on the later lines of a flow
 collection that spans several lines, and it ignores the text of block scalars
-such as `run: |` and of quoted strings, where `uses:` is not a key. A quoted
-string can continue on later lines that are indented beyond its key.
+such as `run: |` and of quoted strings, where `uses:` is not a key. A quote
+opens a string only where a key or a value starts; one inside a plain
+scalar, as in `name: it's`, is text. A quoted string can continue on later
+lines that are indented beyond its key.
 Escapes in double-quoted keys and references are decoded (`"\x75ses"` is
 `uses`). Anchors and tags (`&step`, `!!map`, `!<tag:...>`) are skipped
 wherever a key or a value starts, so `- &step { uses: ... }` is read as a
@@ -33,6 +35,8 @@ import pathlib
 import re
 import sys
 
+# A quote, which opens a string only where a key or a value starts.
+QUOTE = re.compile(r"""["']""")
 # A double- or single-quoted string. In a single-quoted one, `''` is a quote.
 QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'(?!')""")
 # The rest of a string that an earlier line opened, up to its closing quote.
@@ -98,6 +102,14 @@ BLOCK_VALUE = re.compile(
 FLOW_QUOTE = re.compile(
     r"(?:[\[{,]|:\s)\s*" + PROPERTIES + r"""(?=["'])(?!"")"""
 )
+# The text before a key or a value, such as a quoted string: a flow
+# indicator, a `-`, `?` or `:` indicator and a space, or the `:` after a
+# flow collection as in `[a]:"b"`, then any properties. At the start of a
+# line (LINE_START), only the indentation and any properties.
+NODE_START = re.compile(
+    r"(?:[\[{,]|(?<!\S)[-?]\s|:\s|[\]}]\s*:)\s*(?:" + PROPERTY + r"\s+)*$"
+)
+LINE_START = re.compile(r"\s*(?:" + PROPERTY + r"\s+)*")
 COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
@@ -115,10 +127,16 @@ def decode(text):
     return ESCAPE.sub(replace, text)
 
 
-def unquote(line):
+def unquote(line, line_start=True):
     """Replace each quoted string with its text if that is a single word, such
     as a quoted key or reference, and with "" otherwise, so that `uses:`, `{`
-    or `#` inside a string is not taken for YAML."""
+    or `#` inside a string is not taken for YAML.
+
+    A quote opens a string only where a node starts: after a flow indicator,
+    after a `-`, `?` or `:` indicator, after the `:` of a quoted key as in
+    `"a":"b"`, after properties, and at the start of the line unless
+    `line_start` is False. A quote inside a plain scalar, as in
+    `name: it's`, is text."""
 
     def replace(match):
         text = match.group(0)
@@ -128,7 +146,31 @@ def unquote(line):
             text = text[1:-1].replace("''", "'")
         return text if WORD.fullmatch(text) else '""'
 
-    return QUOTED.sub(replace, line)
+    out = ""
+    pos = 0
+    # Where the last string ended in `out`.
+    string_end = None
+    while True:
+        found = QUOTE.search(line, pos)
+        if not found:
+            return out + line[pos:]
+        out += line[pos : found.start()]
+        pos = found.start()
+        if (
+            NODE_START.search(out)
+            or (line_start and LINE_START.fullmatch(out))
+            or (string_end is not None and out[string_end:].strip() == ":")
+        ):
+            match = QUOTED.match(line, pos)
+            if not match:
+                # The string continues on the next line.
+                return out + line[pos:]
+            out += replace(match)
+            string_end = len(out)
+            pos = match.end()
+        else:
+            out += line[pos]
+            pos += 1
 
 
 def flow_start(code, in_flow):
@@ -141,18 +183,23 @@ def flow_start(code, in_flow):
     return start if code[start : start + 1] in ("{", "[") else -1
 
 
-def opening_quote(code, flow):
+def opening_quote(code, flow, line_start):
     """Return the index of a quote in `code` that opens a string the line
     does not close, or -1. `flow` is where the part of `code` inside a flow
-    collection starts, or -1.
+    collection starts, or -1, and `line_start` is as for unquote().
 
     unquote() has already replaced the strings that the line closes, so a
     quote left at the start of a value opens a string that continues on the
     next lines. A quote inside a plain value, as in `run: echo "it's`, is
     text."""
-    start = BLOCK_VALUE.match(code).end()
+    match = BLOCK_VALUE.match(code)
+    start = match.end()
     first = code[start : start + 1]
-    if first in ('"', "'") and not code.startswith('""', start):
+    if (
+        first in ('"', "'")
+        and not code.startswith('""', start)
+        and (line_start or match.group("key") is not None)
+    ):
         return start
     if flow < 0:
         return -1
@@ -206,6 +253,10 @@ def unpinned_refs(path):
     # The number of flow collections (`{ ... }`, `[ ... ]`) still open at the
     # start of the line, so that keys on their continuation lines are found.
     flow_depth = 0
+    # Whether a node can start at the start of the line. Inside a flow
+    # collection, a line can continue the plain scalar that ends the line
+    # before, as `'s` continues `it` in `{ name: it` and `'s, uses: ... }`.
+    line_start = True
     # The quote of a string that an earlier line opened and has not closed,
     # and the column that the later lines of that string are indented beyond.
     open_quote = None
@@ -231,9 +282,9 @@ def unpinned_refs(path):
                 # Read what follows the string, such as `, key: value }`.
                 line = "_" + line[end.end() :]
                 open_quote = None
-        code = COMMENT.sub("", unquote(line)).rstrip()
+        code = COMMENT.sub("", unquote(line, line_start)).rstrip()
         flow = flow_start(code, flow_depth > 0)
-        quote = opening_quote(code, flow)
+        quote = opening_quote(code, flow, line_start)
         if quote >= 0:
             open_quote = code[quote]
             # After a key, the string continues on lines indented beyond
@@ -272,6 +323,8 @@ def unpinned_refs(path):
                     yield number, f"{ref} is not pinned to a sha256 image digest"
             elif not COMMIT_SHA.search(ref):
                 yield number, f"{ref} is not pinned to a full-length commit SHA"
+        if code:
+            line_start = flow_depth == 0 or bool(NODE_START.search(code + " "))
         if quote < 0 and flow_depth == 0:
             block_column, pending = block_scalar(code, pending)
         else:

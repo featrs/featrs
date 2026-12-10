@@ -128,6 +128,23 @@ class UnpinnedRefsTest(unittest.TestCase):
         )
         self.assertEqual(problems(workflow), [(3, TAG_PROBLEM)])
 
+    def test_quote_inside_a_plain_scalar_hides_no_key(self):
+        # A quote inside a plain scalar, also one that continues on the next
+        # line of a flow mapping, does not pair with a later quote.
+        workflow = (
+            "steps:\n"
+            "  - { name: it's, uses: actions/checkout@v4, with: { a: 'b' } }\n"
+            '  - { name: say "hi, uses: actions/checkout@v4, id: "x" }\n'
+            "  - it's: { uses: actions/checkout@v4, n: 'y' }\n"
+            "  - { name: it\n"
+            "      's, uses: actions/checkout@v4, id: 'x' }\n"
+            f'  - {{"name":"it\'s","uses":"actions/checkout@{SHA}"}}\n'
+            "  - { name: a'b, uses: ./local } # it's 'x', uses: y\n"
+        )
+        self.assertEqual(
+            problems(workflow), [(n, TAG_PROBLEM) for n in (2, 3, 4, 6)]
+        )
+
     def test_unclosed_quote_does_not_hide_later_keys(self):
         # A missing closing quote: a line indented no further than the key
         # cannot continue the string, so it is read as YAML.
