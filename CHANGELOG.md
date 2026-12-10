@@ -30,9 +30,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Vec`, and `RobustScaler::fit` uses the Polars quantile kernel. Fit time
   drops by about 80% for `MinMaxScaler` and 35% for `RobustScaler` on the
   scaler benchmarks (#24).
+- `Pipeline` has an inherent `fit_transform` that fits and transforms in one
+  pass, so each step's `transform` runs once. Calling `pipeline.fit_transform(x)`
+  used to take the `FitTransform` default, `fit(x.clone())` then `transform(x)`,
+  which transformed every intermediate step twice. Output, errors, and the
+  fitted state are unchanged. Code that is generic over `FitTransform` still
+  uses the trait default (#389).
 
 ### Changed (breaking)
 
+- `LeaveOneOutEncoder` training encodings no longer depend on the row's own
+  target. The smoothing prior and the singleton fallback are now the mean of
+  the other rows' usable targets instead of the global mean over every row,
+  and both the prior and the category statistic are built from compensated
+  sums of the other rows, so an extreme own value cannot cancel them away and
+  small targets survive when large ones cancel. A row
+  holding the only usable target in the frame is encoded as null.
+  `transform_unseen` is unchanged (#430).
 - `DataFrameTransformer` now requires `Send + Sync`. Custom pipeline steps
   using thread-local or otherwise non-thread-safe state must replace that state
   with thread-safe equivalents before they can be used as pipeline steps (#23).
@@ -53,6 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the default budget and expose no setting to raise it, so a one-hot
   expansion over 100 million cells in either one now fails with no workaround
   short of encoding those columns with your own `OneHotEncoder` (#392).
+- `FeatureHasher` rejects a dimension the allocator cannot hold with
+  `Error::InvalidInput` before `transform` allocates its bucket vectors and
+  output columns, instead of panicking with a capacity overflow, and
+  `FeatureHasher::max_output_cells` sets the dense-output budget (default
+  `util::DEFAULT_MAX_OUTPUT_CELLS`). The bound covers the per-feature bucket
+  and `Column` headers and the row values, so it holds with
+  `.max_output_cells(usize::MAX)` and on 32-bit targets. The budget also
+  bounds `n_features` on a 0-row frame, where `transform` still allocates one
+  bucket vector and one column per feature (#429).
 - `PolynomialFeatures`, `InteractionFeatures`, and `RatioFeatures` reject a
   configuration that generates more than `max_terms` terms with
   `Error::InvalidInput` before generating any of them, instead of building a
@@ -79,6 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   10 GB of key payload. The same budget bounds one document's enumeration work,
   in characters. **Migration:** raise `.max_terms(n)` or `.max_term_bytes(n)`,
   or shorten `ngram_range` (#417).
+- `ConstantColumnRemover::ignore_nulls` and `DuplicateColumnRemover::consider_nulls`
+  clear the fitted plan. Calling either after `fit` makes `transform` return
+  `Error::NotFitted` until the remover is fitted again, instead of applying the
+  selection made under the old null policy. **Migration:** call `fit` after
+  setting the null policy, before `transform`; set the policy first in the
+  builder chain (#299).
 
 ### Fixed
 

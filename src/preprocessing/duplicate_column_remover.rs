@@ -80,8 +80,13 @@ impl DuplicateColumnRemover {
     /// In both modes the columns must still share the same dtype; the
     /// null-permissive rule never makes columns of different dtypes
     /// duplicates.
+    ///
+    /// Changing this after `fit` requires a re-`fit`: the fitted selection is
+    /// cleared here so a stale plan cannot be reused.
     pub fn consider_nulls(mut self, b: bool) -> Self {
         self.consider_nulls = b;
+        self.fitted = false;
+        self.selected_columns = None;
         self
     }
 }

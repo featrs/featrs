@@ -8,6 +8,92 @@
 //! - [`CachedPipeline`] wraps a [`Pipeline`] and replays cached step outputs for
 //!   repeated inputs.
 //! - [`DataFrameTransformer`] is a trait alias for type erasure.
+//!
+//! # Inversion
+//!
+//! [`InverseTransform`](crate::traits::InverseTransform) is implemented by the
+//! leaf transformers that store enough state to reconstruct their input:
+//! [`StandardScaler`](crate::preprocessing::scaler::StandardScaler),
+//! [`MinMaxScaler`](crate::preprocessing::scaler::MinMaxScaler),
+//! [`RobustScaler`](crate::preprocessing::scaler::RobustScaler),
+//! [`MaxAbsScaler`](crate::preprocessing::max_abs_scaler::MaxAbsScaler),
+//! [`LogTransformer`](crate::preprocessing::log_transformer::LogTransformer),
+//! [`PowerTransformer`](crate::preprocessing::power_transformer::PowerTransformer)
+//! and
+//! [`QuantileTransformer`](crate::preprocessing::quantile_transformer::QuantileTransformer).
+//!
+//! The composition types on this page do **not** implement it. [`Pipeline`],
+//! [`ColumnTransformer`], [`FeatureUnion`], [`ConditionalPipeline`] and
+//! [`CachedPipeline`] hold their steps as `Box<dyn DataFrameTransformer>`
+//! ([`DataFrameTransformer`]). That trait object is `Fit<DataFrame> +
+//! Transform<DataFrame> + FeatureNamesOut` plus `Send + Sync`;
+//! [`InverseTransform`](crate::traits::InverseTransform) is not one of its
+//! bounds, so a composition has no way to call `inverse_transform` on a step.
+//! None of them implements [`HasInverse`](crate::traits::HasInverse) either. A
+//! `Pipeline` whose steps are all invertible is therefore not invertible
+//! itself. Adding an inverse bound to the stored steps would change the public
+//! construction API, so composition-level inverses are excluded for now (#84)
+//! and the exclusion is also recorded in `CHANGELOG.md` under the
+//! `InverseTransform` entry. There is no `inverse_transform` to call here:
+//!
+//! ```rust,compile_fail,E0599
+//! use featrs::pipeline::Pipeline;
+//! use featrs::preprocessing::scaler::{MinMaxScaler, StandardScaler};
+//! use featrs::traits::inverse::InverseTransform;
+//! use featrs::traits::{Fit, Transform};
+//! use polars::prelude::{Column, DataFrame, NamedFrom, Series};
+//!
+//! let col = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 4.0, 8.0]));
+//! let df = DataFrame::new(4, vec![col]).unwrap();
+//!
+//! let mut pipeline = Pipeline::new(vec![
+//!     ("standard".into(), Box::new(StandardScaler::new())),
+//!     ("minmax".into(), Box::new(MinMaxScaler::new())),
+//! ])
+//! .unwrap();
+//! pipeline.fit(df.clone()).unwrap();
+//! let composed = pipeline.transform(df).unwrap();
+//!
+//! // error[E0599]: no method named `inverse_transform` found for struct `Pipeline`
+//! let _ = pipeline.inverse_transform(composed).unwrap();
+//! ```
+//!
+//! To recover the input units, keep the fitted steps outside the composition
+//! and apply their inverses in reverse order: the inverse of the step that ran
+//! last is applied first. The two scalers a `Pipeline` would hold work the same
+//! way when they are driven directly, because the fitted handles stay
+//! reachable:
+//!
+//! ```rust
+//! use featrs::preprocessing::scaler::{MinMaxScaler, StandardScaler};
+//! use featrs::traits::inverse::InverseTransform;
+//! use featrs::traits::{Fit, Transform};
+//! use polars::prelude::{Column, DataFrame, NamedFrom, Series};
+//!
+//! let col = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 4.0, 8.0]));
+//! let df = DataFrame::new(4, vec![col])?;
+//!
+//! let mut standard = StandardScaler::new();
+//! standard.fit(df.clone())?;
+//! let scaled = standard.transform(df)?;
+//!
+//! let mut minmax = MinMaxScaler::new();
+//! minmax.fit(scaled.clone())?;
+//! let composed = minmax.transform(scaled)?;
+//!
+//! // Reverse order: min-max ran last, so its inverse runs first.
+//! let unscaled = minmax.inverse_transform(composed)?;
+//! let restored = standard.inverse_transform(unscaled)?;
+//!
+//! let vals: Vec<f64> = restored.column("x")?.f64()?.iter().flatten().collect();
+//! assert!((vals[0] - 1.0).abs() < 1e-12);
+//! assert!((vals[3] - 8.0).abs() < 1e-12);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A wrapper only helps if it owns the concrete transformer values and applies
+//! the inverses itself; a wrapper around a [`Pipeline`] has nothing to forward
+//! the call to, for the same type-erasure reason.
 
 pub mod cached_pipeline;
 pub mod column_transformer;
@@ -57,6 +143,17 @@ impl<T> DataFrameTransformer for T where
 /// Each step is `(name, transformer)`. Calling `fit(X)` fits all steps
 /// sequentially (passing each step's output into the next). Calling
 /// `transform(X)` passes data through every step.
+///
+/// # Inversion
+///
+/// `Pipeline` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform), even when every step
+/// does. Steps are stored as
+/// [`Box<dyn DataFrameTransformer>`](DataFrameTransformer), whose bounds do not
+/// include the inverse trait, so the pipeline cannot forward
+/// `inverse_transform` to them. See the
+/// [module docs](crate::pipeline#inversion) for applying the per-step inverses
+/// in reverse order by hand.
 ///
 /// # Validation
 ///
@@ -116,6 +213,58 @@ impl Pipeline {
     /// Returns a reference to the pipeline steps.
     pub fn steps(&self) -> &[(String, Box<dyn DataFrameTransformer>)] {
         &self.steps
+    }
+
+    /// Fit every step on `x` and return the transformed output in one pass.
+    ///
+    /// Produces the same result and errors as `fit(x.clone())` followed by
+    /// `transform(x)`, but runs each step's `transform` once instead of
+    /// transforming every intermediate step a second time. This inherent
+    /// method takes precedence over [`FitTransform::fit_transform`] for
+    /// method calls on a `Pipeline`; generic code bound on
+    /// [`FitTransform`] still uses the trait's default.
+    ///
+    /// [`FitTransform::fit_transform`]: crate::traits::FitTransform::fit_transform
+    /// [`FitTransform`]: crate::traits::FitTransform
+    pub fn fit_transform(&mut self, x: DataFrame) -> Result<DataFrame> {
+        self.fit_steps(x, true)
+    }
+
+    /// Fit the steps in order, threading each step's output into the next.
+    ///
+    /// When `transform_last` is false the last step is only fitted and the
+    /// returned frame is its input; otherwise it is the pipeline output. The
+    /// pipeline counts as fitted before the last transform runs, so a failure
+    /// there leaves it fitted, as `fit` followed by `transform` would.
+    fn fit_steps(&mut self, x: DataFrame, transform_last: bool) -> Result<DataFrame> {
+        self.fitted = false;
+        ensure_non_empty_rows(&x, "Pipeline.fit")?;
+        let mut x_curr = x;
+        let last = self.steps.len() - 1;
+        for (i, (name, transformer)) in self.steps.iter_mut().enumerate() {
+            transformer
+                .fit(x_curr.clone())
+                .map_err(|e| wrap_step_error(e, i, name, "fit"))?;
+            if i != last {
+                let in_rows = x_curr.height();
+                let out = transformer
+                    .transform(x_curr)
+                    .map_err(|e| wrap_step_error(e, i, name, "intermediate transform"))?;
+                ensure_step_output(in_rows, &out, i, name, "intermediate transform")?;
+                x_curr = out;
+            }
+        }
+        self.fitted = true;
+        if transform_last {
+            let (name, transformer) = &self.steps[last];
+            let in_rows = x_curr.height();
+            let out = transformer
+                .transform(x_curr)
+                .map_err(|e| wrap_step_error(e, last, name, "transform"))?;
+            ensure_step_output(in_rows, &out, last, name, "transform")?;
+            x_curr = out;
+        }
+        Ok(x_curr)
     }
 }
 
@@ -186,26 +335,7 @@ impl Fit<DataFrame> for Pipeline {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
-        self.fitted = false;
-        ensure_non_empty_rows(&x, "Pipeline.fit")?;
-        let mut x_curr = x;
-        let n = self.steps.len();
-        for (i, (name, transformer)) in self.steps.iter_mut().enumerate() {
-            let is_last = i == n - 1;
-            transformer
-                .fit(x_curr.clone())
-                .map_err(|e| wrap_step_error(e, i, name, "fit"))?;
-            if !is_last {
-                let in_rows = x_curr.height();
-                let out = transformer
-                    .transform(x_curr)
-                    .map_err(|e| wrap_step_error(e, i, name, "intermediate transform"))?;
-                ensure_step_output(in_rows, &out, i, name, "intermediate transform")?;
-                x_curr = out;
-            }
-        }
-        self.fitted = true;
-        Ok(())
+        self.fit_steps(x, false).map(|_| ())
     }
 }
 
@@ -259,6 +389,9 @@ mod tests {
     use super::*;
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::scaler::StandardScaler;
+    use crate::traits::FitTransform;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_test_df() -> DataFrame {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 3.0, 5.0]));
@@ -365,6 +498,26 @@ mod tests {
     }
 
     #[test]
+    fn test_pipeline_fit_transform_rejects_last_step_that_drops_rows() {
+        // fit_transform transforms the last step itself, so it must apply the
+        // same row-count check as transform and leave the pipeline fitted.
+        let mut pipeline = Pipeline::new(vec![(
+            "first".into(),
+            Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>,
+        )])
+        .unwrap();
+
+        let result = pipeline.fit_transform(make_test_df());
+        assert!(
+            matches!(&result, Err(Error::InvalidInput(msg))
+                if msg.contains("step 0 ('first') failed during transform: returned 1 rows")),
+            "expected InvalidInput naming step 0, got {:?}",
+            result.as_ref().map(|out| out.shape()),
+        );
+        assert!(pipeline.fitted);
+    }
+
+    #[test]
     fn test_pipeline_empty_steps_error() {
         let result = Pipeline::new(vec![]);
         assert!(result.is_err(), "Pipeline::new must reject empty steps");
@@ -450,5 +603,125 @@ mod tests {
             matches!(err, Error::NotFitted(_)),
             "expected NotFitted after failed refit, got {err:?}",
         );
+    }
+
+    /// Identity step that counts how many times `transform` runs.
+    struct CountingStep(Arc<AtomicUsize>);
+
+    impl Fit<DataFrame> for CountingStep {
+        type Output = ();
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for CountingStep {
+        type Output = DataFrame;
+        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(x)
+        }
+    }
+
+    impl FeatureNamesOut for CountingStep {}
+
+    #[test]
+    fn test_pipeline_fit_transform_transforms_each_step_once() {
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let mut pipeline = Pipeline::new(vec![
+            ("first".into(), Box::new(CountingStep(first.clone()))),
+            ("second".into(), Box::new(CountingStep(second.clone()))),
+        ])
+        .unwrap();
+
+        let out = pipeline.fit_transform(make_test_df()).unwrap();
+
+        assert!(out.equals(&make_test_df()));
+        assert_eq!(first.load(Ordering::SeqCst), 1, "first step transforms");
+        assert_eq!(second.load(Ordering::SeqCst), 1, "second step transforms");
+        // The pipeline is fitted afterwards, as with `fit`.
+        assert!(pipeline.transform(make_test_df()).is_ok());
+    }
+
+    #[test]
+    fn test_pipeline_fit_transform_matches_fit_then_transform() {
+        let build = || {
+            Pipeline::new(vec![
+                ("scaler".into(), Box::new(StandardScaler::new())),
+                ("binarizer".into(), Box::new(Binarizer::new(0.0))),
+            ])
+            .unwrap()
+        };
+        let df = make_test_df();
+
+        let mut two_pass = build();
+        two_pass.fit(df.clone()).unwrap();
+        let expected = two_pass.transform(df.clone()).unwrap();
+
+        let mut one_pass = build();
+        let got = one_pass.fit_transform(df.clone()).unwrap();
+        assert!(got.equals_missing(&expected), "{got:?} != {expected:?}");
+
+        // Generic callers still reach the trait's default implementation.
+        let mut generic = build();
+        let via_trait = FitTransform::fit_transform(&mut generic, df).unwrap();
+        assert!(via_trait.equals_missing(&expected));
+    }
+
+    #[test]
+    fn test_pipeline_fit_transform_errors_match_fit() {
+        let mut pipeline =
+            Pipeline::new(vec![("scaler".into(), Box::new(StandardScaler::new()))]).unwrap();
+        let df = make_test_df();
+        pipeline.fit(df.clone()).unwrap();
+
+        // A 0-row frame is rejected before any step runs and resets `fitted`.
+        let err = pipeline.fit_transform(df.head(Some(0))).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("Pipeline.fit"), "{err}");
+        assert!(matches!(
+            pipeline.transform(df).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+    }
+
+    /// Step that fits but whose `transform` always fails.
+    struct FailingTransform;
+
+    impl Fit<DataFrame> for FailingTransform {
+        type Output = ();
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for FailingTransform {
+        type Output = DataFrame;
+        fn transform(&self, _x: DataFrame) -> Result<DataFrame> {
+            Err(Error::Computation("boom".into()))
+        }
+    }
+
+    impl FeatureNamesOut for FailingTransform {}
+
+    #[test]
+    fn test_pipeline_fit_transform_last_step_failure_matches_fit_then_transform() {
+        let mut pipeline = Pipeline::new(vec![
+            ("scaler".into(), Box::new(StandardScaler::new())),
+            ("fail".into(), Box::new(FailingTransform)),
+        ])
+        .unwrap();
+
+        let err = pipeline.fit_transform(make_test_df()).unwrap_err();
+        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("step 1 ('fail') failed during transform"),
+            "{err}"
+        );
+        // `fit` succeeded before the final transform failed, so the pipeline
+        // stays fitted, exactly as with `fit` followed by `transform`.
+        assert!(pipeline.fitted);
     }
 }
