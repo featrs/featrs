@@ -25,6 +25,16 @@ pub enum Remainder {
 /// Each transformer receives only its designated columns and produces
 /// transformed columns. The results are horizontally stacked.
 ///
+/// # Inversion
+///
+/// `ColumnTransformer` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform). Each transformer is
+/// held as a `Box<dyn DataFrameTransformer>`, which has no inverse method, so
+/// even a configuration built from invertible transformers cannot be reversed
+/// through this type. See the
+/// [module docs](crate::pipeline#inversion) for applying the per-step inverses
+/// in reverse order by hand.
+///
 /// # Validation
 ///
 /// A frame with 0 rows is rejected by both `fit` and `transform`, matching
