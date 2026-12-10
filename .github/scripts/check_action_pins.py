@@ -19,11 +19,14 @@ collection that spans several lines, and it ignores the text of block scalars
 such as `run: |` and of quoted strings, where `uses:` is not a key. A quoted
 string can continue on later lines that are indented beyond its key.
 Escapes in double-quoted keys and references are decoded (`"\x75ses"` is
-`uses`), and anchors and tags before them are skipped. The reference must be
-on the same line as its key: a `uses` key whose value starts on a later line,
-or is a block scalar, fails the check, because the line-by-line scan cannot
-read that value. So does an alias key (`*name : ...`) or an explicit key
-(`? ...`), because the scan cannot tell which key it is.
+`uses`). Anchors and tags (`&step`, `!!map`, `!<tag:...>`) are skipped
+wherever a key or a value starts, so `- &step { uses: ... }` is read as a
+flow mapping and `run: &script |` as a block scalar, also when the `|` is on
+a line of its own after its key. The reference must be on the same line as
+its key: a `uses` key whose value starts on a later line, or is a block
+scalar, fails the check, because the line-by-line scan cannot read that
+value. So does an alias key (`*name : ...`) or an explicit key (`? ...`),
+because the scan cannot tell which key it is.
 """
 
 import pathlib
@@ -43,12 +46,18 @@ ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)")
 ESCAPED = dict(
     zip("0abtnvfreN_LP", "\0\a\b\t\n\v\f\r\x1b\x85\xa0\u2028\u2029")
 )
-# Quoted text that holds no YAML structure, such as a quoted key or reference.
-WORD = re.compile(r"""[^\s{}\[\],#"']*""")
+# Quoted text that holds no YAML structure, such as a quoted key or reference,
+# and does not start with an indicator such as `&`, `!`, `*` or `|`.
+WORD = re.compile(r"""(?:[^\s{}\[\],#"'&!*|>?:%@`-][^\s{}\[\],#"']*)?""")
 # A comment: `#` at the start of a line or after whitespace.
 COMMENT = re.compile(r"(?:^|\s)#.*")
-# Anchors (`&name`) and tags (`!!str`) before a key or a value.
-PROPERTIES = r"(?:[&!]\S*(?:\s+|$))*"
+# An anchor (`&step`) or a tag (`!!map`, `!local`, `!<tag:yaml.org,2002:map>`)
+# before a key or a value. It ends at whitespace or at a flow indicator.
+PROPERTY = (
+    r"(?:&[^\s,\[\]{}]*|!<[^\s>]*>|!(?!<)[^\s,\[\]{}]*)(?=[\s,\[\]{}]|$)"
+)
+# Any anchors and tags, in either order.
+PROPERTIES = r"(?:" + PROPERTY + r"\s*)*"
 # The reference after a `uses` key, which is empty when the value does not
 # start on the key's line.
 REFERENCE = PROPERTIES + r"([^\s,}\]#]*)"
@@ -62,20 +71,33 @@ FLOW_USES = re.compile(r"[\[{,]\s*" + PROPERTIES + r"uses\s*:\s*" + REFERENCE)
 # A key that the check cannot read: an alias (`*name :`) or an explicit key
 # (`? ...`), in block style or inside a flow collection.
 UNREADABLE = r"(?:\*[^\s,\[\]{}]+\s*:(?:\s|$)|\?(?:\s|$))"
-BLOCK_UNREADABLE = re.compile(r"^\s*(?:-\s+)*" + UNREADABLE)
-FLOW_UNREADABLE = re.compile(r"[\[{,]\s*" + UNREADABLE)
-# A line whose value starts a block scalar: `key: |`, `key: >-`, `- |`.
-BLOCK_SCALAR = re.compile(r"(?::|(?:^|\s)-)\s+[|>][-+1-9]*$")
+BLOCK_UNREADABLE = re.compile(r"^\s*(?:-\s+)*" + PROPERTIES + UNREADABLE)
+FLOW_UNREADABLE = re.compile(r"[\[{,]\s*" + PROPERTIES + UNREADABLE)
+# A block scalar header: `|` or `>`, then an indentation indicator and a
+# chomping indicator in either order, as in `|2-` or `>+`.
+BLOCK_SCALAR = re.compile(r"[|>](?:[1-9][-+]?|[-+][1-9]?)?")
 # The indentation and the list dashes before a key.
-PREFIX = re.compile(r"^( *)((?:-\s+)*)")
-# The start of a value in block style: after the indentation, any list dashes,
-# a key and its `:`, and properties such as an anchor or a tag.
+PREFIX = re.compile(r"^( *)((?:-(?:\s+|$))*)")
+# A key in block style: "" (what unquote() leaves of a string) or a plain key,
+# which does not start with an indicator such as `&` or `*`, and in which a
+# `:` is not followed by a space, as in `a:b`.
+KEY = r"""(?:""|(?:[^\s:#{\[\]"'&!*]|:(?=\S))(?:[^:]|:(?!\s|$))*?)"""
+# The start of a value in block style: after the indentation, any list dashes
+# and properties, a key and its `:`, and the properties of the value.
 BLOCK_VALUE = re.compile(
-    r"""^ *(?:-\s+)*(?:(?:""|[^\s:#{\[\]"'][^:#]*?)\s*:\s+)?(?:[&!]\S*\s+)*"""
+    r"^ *(?:-(?:\s+|$))*"
+    + PROPERTIES
+    + r"(?:(?P<key>"
+    + KEY
+    + r"?\s*:(?:\s+|$))"
+    + PROPERTIES
+    + r")?"
 )
 # A quote that starts a value inside a flow collection: after its `[` or `{`,
 # a `,`, or a `:` and a space. `""` is what unquote() leaves of a string.
-FLOW_QUOTE = re.compile(r"""(?:[\[{,]|:\s)\s*(?:[&!]\S*\s+)*(?=["'])(?!"")""")
+FLOW_QUOTE = re.compile(
+    r"(?:[\[{,]|:\s)\s*" + PROPERTIES + r"""(?=["'])(?!"")"""
+)
 COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
@@ -138,18 +160,38 @@ def opening_quote(code, flow):
     return match.end() if match else -1
 
 
-def block_scalar_column(code):
-    """Return the column that the text of a block scalar started on this line
-    is indented beyond, or None if the line starts no block scalar."""
-    if not BLOCK_SCALAR.search(code):
-        return None
+def block_scalar(code, pending):
+    """Return (column, pending) for a line outside flow collections.
+
+    `column` is the column that the text of a block scalar started on the
+    line is indented beyond, or None if the line starts none. The returned
+    `pending` is that column for a value that starts on a later line, as
+    after `run:`, `- &step` or `run: &script`, or None. The `pending` of
+    the line before lets a `|` on a line of its own be read as the value of
+    the key or dash before it."""
+    if not code:
+        # A blank line or a comment.
+        return None, pending
+    match = BLOCK_VALUE.match(code)
     indent, dashes = PREFIX.match(code).groups()
-    if code[len(indent) + len(dashes) :].startswith(("|", ">")):
-        # `- |`: the list item is the scalar, so its text is indented beyond
-        # the item's dash.
-        return len(indent) + dashes.rstrip().rfind("-")
-    # `key: |` or `- key: |`: the text is indented beyond the key.
-    return len(indent) + len(dashes)
+    if match.group("key") is not None:
+        # `key: |` or `- key: &x |`: the text is indented beyond the key.
+        column = len(indent) + len(dashes)
+    elif dashes:
+        # `- |` or `- &x |`: the list item is the scalar, so its text is
+        # indented beyond the item's dash.
+        column = len(indent) + dashes.rstrip().rfind("-")
+    elif pending is not None and len(indent) >= pending:
+        # `|` or properties on a line of their own.
+        column = pending
+    else:
+        column = None
+    rest = code[match.end() :]
+    if not rest:
+        return None, column
+    if BLOCK_SCALAR.fullmatch(rest):
+        return column, None
+    return None, None
 
 
 def unpinned_refs(path):
@@ -158,6 +200,9 @@ def unpinned_refs(path):
     read."""
     lines = path.read_text(encoding="utf-8").splitlines()
     block_column = None
+    # The column that a value which starts on a later line is indented
+    # beyond, as after `run:` or `run: &script`.
+    pending = None
     # The number of flow collections (`{ ... }`, `[ ... ]`) still open at the
     # start of the line, so that keys on their continuation lines are found.
     flow_depth = 0
@@ -227,7 +272,12 @@ def unpinned_refs(path):
                     yield number, f"{ref} is not pinned to a sha256 image digest"
             elif not COMMIT_SHA.search(ref):
                 yield number, f"{ref} is not pinned to a full-length commit SHA"
-        block_column = block_scalar_column(code)
+        if quote < 0 and flow_depth == 0:
+            block_column, pending = block_scalar(code, pending)
+        else:
+            # A block scalar cannot start inside a flow collection or a
+            # string.
+            pending = None
 
 
 def yaml_files(paths):

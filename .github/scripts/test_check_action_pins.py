@@ -164,6 +164,46 @@ class UnpinnedRefsTest(unittest.TestCase):
             [(2, TAG_PROBLEM), (3, TAG_PROBLEM), (4, TAG_PROBLEM)],
         )
 
+    def test_anchors_and_tags_before_a_flow_collection(self):
+        # A step written as a flow collection, with its anchor or tag before
+        # the `{` or `[`, also on the line before.
+        workflow = (
+            "steps:\n"
+            "  - &step {uses: actions/checkout@v4}\n"
+            "  - !!map {uses: actions/checkout@v4}\n"
+            "  - &s { name: x, uses: actions/checkout@v4 }\n"
+            "  - &a !!map { uses: actions/checkout@v4 }\n"
+            "  - !<tag:yaml.org,2002:map> &b { uses: actions/checkout@v4 }\n"
+            "  - !local [ uses: actions/checkout@v4 ]\n"
+            "  - &c\n"
+            "    !!map { uses: actions/checkout@v4 }\n"
+            f"  - &d {{ uses: actions/checkout@{SHA} }}\n"
+        )
+        self.assertEqual(
+            problems(workflow),
+            [(n, TAG_PROBLEM) for n in (2, 3, 4, 5, 6, 7, 9)],
+        )
+
+    def test_anchors_and_tags_before_a_block_scalar(self):
+        # The text of these block scalars is not YAML, and the key after
+        # the last one is.
+        workflow = (
+            "steps:\n"
+            "  - run: &script |\n"
+            "      uses: example\n"
+            "  - run: !!str >-\n"
+            "      uses: example\n"
+            "  - run: &s !!str |2-\n"
+            "      uses: example\n"
+            "  - &x |\n"
+            "    uses: example\n"
+            "  - run: &t\n"
+            "      !!str >+\n"
+            "      uses: example\n"
+            "    uses: actions/checkout@v4\n"
+        )
+        self.assertEqual(problems(workflow), [(13, TAG_PROBLEM)])
+
     def test_alias_and_explicit_keys_fail(self):
         # An alias step (`- *step`) is checked where its anchor is.
         workflow = (
