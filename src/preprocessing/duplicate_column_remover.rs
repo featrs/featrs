@@ -80,8 +80,13 @@ impl DuplicateColumnRemover {
     /// In both modes the columns must still share the same dtype; the
     /// null-permissive rule never makes columns of different dtypes
     /// duplicates.
+    ///
+    /// Changing this after `fit` requires a re-`fit`: the fitted selection is
+    /// cleared here so a stale plan cannot be reused.
     pub fn consider_nulls(mut self, b: bool) -> Self {
         self.consider_nulls = b;
+        self.fitted = false;
+        self.selected_columns = None;
         self
     }
 }
@@ -194,7 +199,7 @@ impl Transform<DataFrame> for DuplicateColumnRemover {
         })?;
         let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
         x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+            .map_err(|e| Error::InvalidInput(e.to_string()))
     }
 }
 
@@ -510,11 +515,11 @@ mod tests {
         let mut remover = DuplicateColumnRemover::new();
         remover.fit(df.clone()).unwrap();
 
-        // Transform input missing the selected column -> Computation error.
+        // Transform input missing the selected column -> InvalidInput error.
         let only_dup = df.select(["a_dup"]).unwrap();
         assert!(matches!(
             remover.transform(only_dup),
-            Err(Error::Computation(_))
+            Err(Error::InvalidInput(_))
         ));
     }
 
