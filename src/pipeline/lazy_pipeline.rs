@@ -42,6 +42,20 @@ impl<T> LazyTransformer for T where
 /// appends every step to the plan of the input `LazyFrame` and returns it
 /// without collecting.
 ///
+/// # Inversion
+///
+/// `LazyPipeline` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform), because its steps are
+/// `Box<dyn LazyTransformer>` ([`LazyTransformer`]): that trait object carries
+/// [`Fit`], eager [`Transform`], [`TransformLazy`] and [`FeatureNamesOut`] — but
+/// no inverse method — so a step's inverse cannot be called through it. The lazy
+/// path closes the remaining door:
+/// [`transform_lazy`](TransformLazy::transform_lazy) returns a `LazyFrame` query
+/// plan, not values, while [`InverseTransform`](crate::traits::InverseTransform)
+/// is defined over eager data, so there is no output to invert before the plan
+/// is collected. See the [module docs](crate::pipeline#inversion) for applying
+/// the per-step inverses in reverse order by hand.
+///
 /// # Validation
 ///
 /// `new` rejects an empty step list. `fit` rejects a `DataFrame` with 0 rows,
