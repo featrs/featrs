@@ -1,0 +1,277 @@
+//! Regression test for featrs#474: `CharacterNGramVectorizer::fit` must refuse
+//! a row that outgrows `max_terms` or `max_term_bytes` **before** it allocates
+//! that row's distinct keys, so one document cannot materialize a vocabulary
+//! orders of magnitude larger than the budget.
+//!
+//! A tracking global allocator records how many allocations `fit` performs and
+//! how much heap it holds at its peak, which is what the review measured. On
+//! the code before the fix, a row of 2,500,000 distinct bigrams performed
+//! 2,500,045 allocations and peaked at 274 MiB before rejecting on term
+//! 1,000,001, and a row at the 33,554,433-character work-budget boundary
+//! inserted all 33,554,432 of its keys and peaked over 3 GiB. With the
+//! vocabulary updated in place and both budgets checked before a key is
+//! allocated, the same rows stop at the 1,000,001st distinct term.
+//!
+//! The allocator is global to this test binary, so every test takes
+//! [`MEASURING`] for its whole body: an input a test builds is as much a
+//! foreign allocation as another test's `fit` would be.
+
+use featrs::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer;
+use featrs::traits::Fit;
+use featrs::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_TERM_BYTES, DEFAULT_MAX_TERMS};
+use polars::prelude::*;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
+
+/// Global allocator that counts allocation requests and tracks live bytes.
+struct Tracking;
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn record(bytes: usize) {
+    ALLOCATIONS.fetch_add(1, Relaxed);
+    let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
+    PEAK.fetch_max(live, Relaxed);
+}
+
+unsafe impl GlobalAlloc for Tracking {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            record(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Relaxed);
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let out = unsafe { System.realloc(ptr, layout, new_size) };
+        if !out.is_null() {
+            record(new_size);
+            LIVE.fetch_sub(layout.size(), Relaxed);
+        }
+        out
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Tracking = Tracking;
+
+/// Held for a test's whole body so a measurement window never observes another
+/// test's allocations.
+static MEASURING: Mutex<()> = Mutex::new(());
+
+/// The boundary row below is the longest one the old per-row work check
+/// admitted; it must still pass the work budget, which is now its own knob.
+const _: () = assert!(DEFAULT_MAX_NGRAM_WORK >= DEFAULT_MAX_TERM_BYTES / 4);
+
+fn measuring() -> MutexGuard<'static, ()> {
+    MEASURING
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// What one `fit` call allocated.
+struct Window {
+    allocations: usize,
+    peak_bytes: usize,
+}
+
+/// Run `fit` and report everything it allocated.
+fn measure(fit: impl FnOnce()) -> Window {
+    let start = LIVE.load(Relaxed);
+    ALLOCATIONS.store(0, Relaxed);
+    PEAK.store(start, Relaxed);
+    fit();
+    Window {
+        allocations: ALLOCATIONS.load(Relaxed),
+        peak_bytes: PEAK.load(Relaxed).saturating_sub(start),
+    }
+}
+
+/// A row of `chars` characters whose consecutive pairs are all distinct, built
+/// as an Euler circuit over the complete digraph on `alphabet` symbols: the
+/// walk uses every ordered pair at most once, so the row offers exactly
+/// `chars - 1` distinct bigrams while holding only `alphabet` distinct
+/// characters.
+///
+/// The circuit is collected from the walk's stack pops, which are the circuit
+/// reversed — still a circuit, because the digraph is symmetric.
+fn distinct_bigram_row(chars: usize, alphabet: usize) -> String {
+    assert!(
+        alphabet * alphabet > chars,
+        "the alphabet cannot supply {chars} distinct pairs"
+    );
+    let mut cursor = vec![0usize; alphabet];
+    let mut stack = Vec::with_capacity(alphabet + 1);
+    let mut row = String::with_capacity(chars * 3);
+    stack.push(0);
+    let mut produced = 0;
+    while produced < chars {
+        let node = *stack.last().expect("the stack drains only after the walk");
+        if cursor[node] < alphabet {
+            let next = cursor[node];
+            cursor[node] += 1;
+            stack.push(next);
+        } else {
+            stack.pop();
+            row.push(char::from_u32(0x4E00 + node as u32).expect("CJK block is valid"));
+            produced += 1;
+        }
+    }
+    row
+}
+
+fn one_row(text: &str) -> DataFrame {
+    DataFrame::new(1, vec![Column::from(Series::new("text".into(), &[text]))]).expect("frame")
+}
+
+/// The generator really does emit distinct pairs, so the rows below have the
+/// distinct-key counts their names claim.
+#[test]
+fn test_distinct_bigram_row_is_distinct() {
+    let _guard = measuring();
+    let row = distinct_bigram_row(5_000, 101);
+    let chars: Vec<char> = row.chars().collect();
+    assert_eq!(chars.len(), 5_000);
+    let pairs: HashSet<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+    assert_eq!(pairs.len(), 4_999);
+}
+
+/// The review's first measurement: a row with 2,500,000 distinct bigrams under
+/// the default budgets. It must stop at the 1,000,001st distinct term instead
+/// of allocating the row's whole key set — 2,500,045 allocations and 274 MiB
+/// before the fix.
+#[test]
+fn test_fit_refuses_row_past_max_terms_before_allocating_its_keys() {
+    let _guard = measuring();
+    let text = distinct_bigram_row(2_500_001, 8192);
+    let df = one_row(&text);
+    let mut v = CharacterNGramVectorizer::new()
+        .column("text")
+        .ngram_range(2, 2);
+    let window = measure(|| {
+        let err = v
+            .fit(df)
+            .expect_err("2,500,000 distinct terms is over the budget");
+        assert!(
+            err.to_string()
+                .contains(&format!("generate {} terms", DEFAULT_MAX_TERMS + 1)),
+            "{err}"
+        );
+    });
+    assert!(
+        window.allocations < DEFAULT_MAX_TERMS + 100,
+        "fit allocated {} times for a row that may hold {} keys",
+        window.allocations,
+        DEFAULT_MAX_TERMS
+    );
+    assert!(
+        window.peak_bytes < DEFAULT_MAX_TERM_BYTES,
+        "fit peaked at {} bytes, over the {} byte budget",
+        window.peak_bytes,
+        DEFAULT_MAX_TERM_BYTES
+    );
+}
+
+/// The review's second measurement: the longest row the old per-row work check
+/// admitted under `(2, 2)` — 33,554,432 bigrams, `2 * 33,554,432` characters of
+/// hashing. It must stop at the term budget instead of inserting all 33.5
+/// million keys (over 3 GiB before the fix). The row itself is gigabytes of
+/// input, so only the allocation count is asserted, not the peak.
+#[test]
+fn test_fit_refuses_boundary_row_before_allocating_its_keys() {
+    let _guard = measuring();
+    // The old work budget was `DEFAULT_MAX_TERM_BYTES / size_of::<char>()`
+    // characters; this row walks exactly that many.
+    let text = distinct_bigram_row(DEFAULT_MAX_TERM_BYTES / 4 / 2 + 1, 8192);
+    let df = one_row(&text);
+    let mut v = CharacterNGramVectorizer::new()
+        .column("text")
+        .ngram_range(2, 2);
+    let window = measure(|| {
+        let err = v
+            .fit(df)
+            .expect_err("33.5 million distinct terms is over the budget");
+        assert!(
+            err.to_string()
+                .contains(&format!("generate {} terms", DEFAULT_MAX_TERMS + 1)),
+            "{err}"
+        );
+    });
+    assert!(
+        window.allocations < DEFAULT_MAX_TERMS + 100,
+        "fit allocated {} times for a row that may hold {} keys",
+        window.allocations,
+        DEFAULT_MAX_TERMS
+    );
+}
+
+/// The review's third measurement: `.max_terms(100)` over a row of 50,000
+/// distinct bigrams allocated 50,025 times and 3.69 MiB before rejecting on
+/// term 101.
+#[test]
+fn test_fit_refuses_row_past_a_small_max_terms_before_allocating_its_keys() {
+    let _guard = measuring();
+    let text = distinct_bigram_row(50_001, 256);
+    let df = one_row(&text);
+    let mut v = CharacterNGramVectorizer::new()
+        .column("text")
+        .ngram_range(2, 2)
+        .max_terms(100);
+    let window = measure(|| {
+        let err = v.fit(df).expect_err("50,000 distinct terms is over 100");
+        assert!(err.to_string().contains("generate 101 terms"), "{err}");
+    });
+    assert!(
+        window.allocations < 200,
+        "fit allocated {} times for a 100-key budget",
+        window.allocations
+    );
+    assert!(
+        window.peak_bytes < 2 * 1024 * 1024,
+        "fit peaked at {} bytes for a 100-key budget",
+        window.peak_bytes
+    );
+}
+
+/// The review's fourth measurement: 256 private-use unigrams with a 1 KiB byte
+/// budget passed the old work check exactly (`256 <= 256`) and peaked at 28,592
+/// bytes — 28x the budget — before rejecting key 23. The byte budget is now
+/// charged per key, before the key exists.
+#[test]
+fn test_fit_refuses_row_past_max_term_bytes_without_the_row_map() {
+    let _guard = measuring();
+    let text: String = (0u32..256)
+        .map(|i| char::from_u32(0xE000 + i).expect("private use area"))
+        .collect();
+    let df = one_row(&text);
+    let mut v = CharacterNGramVectorizer::new()
+        .column("text")
+        .ngram_range(1, 1)
+        .max_term_bytes(1024);
+    let window = measure(|| {
+        let err = v.fit(df).expect_err("256 keys cannot fit in 1 KiB");
+        let msg = err.to_string();
+        assert!(msg.contains("key payload and hash-map storage"), "{msg}");
+        assert!(msg.contains("max_term_bytes budget of 1024"), "{msg}");
+    });
+    assert!(
+        window.allocations < 64,
+        "fit allocated {} times for a 1 KiB key budget",
+        window.allocations
+    );
+    assert!(
+        window.peak_bytes <= 8 * 1024,
+        "fit peaked at {} bytes for a 1 KiB key budget",
+        window.peak_bytes
+    );
+}
