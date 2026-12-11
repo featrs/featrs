@@ -92,16 +92,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while it is built and returns `Error::InvalidInput` when a corpus exceeds
   `max_terms` **distinct** n-grams or `max_term_bytes` bytes of keys, instead of
   collecting an unbounded map that `max_features` truncates only afterwards.
+  Both budgets are checked per n-gram, before the key is allocated: `fit`
+  updates the corpus vocabulary in place rather than counting each row into a
+  temporary map, so a single document can no longer allocate its whole key set
+  before a limit runs, and the byte charge covers the key's characters, the
+  allocator's overhead and the hash-map slots rather than the characters alone.
   The count budget is `util::DEFAULT_MAX_TERMS` and the byte budget is
   `util::DEFAULT_MAX_TERM_BYTES`; both count distinct terms, not n-gram
   occurrences across rows, so ordinary corpora such as 40,000 rows of
-  `"hello world"` (27 distinct terms, 1,080,000 occurrences) still fit under
-  the defaults. Because every key is an owned `Vec<char>`, the byte budget —
-  not the term count — is what bounds long n-grams: a 100 KB document under
-  `ngram_range(50_000, 50_000)` offers only 50,001 distinct keys but needs about
-  10 GB of key payload. The same budget bounds one document's enumeration work,
-  in characters. **Migration:** raise `.max_terms(n)` or `.max_term_bytes(n)`,
-  or shorten `ngram_range` (#417).
+  `"hello world"` (27 distinct terms, 1,080,000 occurrences) and a single 8.1 MB
+  document with 126 distinct terms still fit under the defaults. A third
+  budget, `max_ngram_work` (`util::DEFAULT_MAX_NGRAM_WORK`), bounds one
+  document's enumeration work in characters, so a wide `ngram_range` over a
+  long string is refused before it is walked; it no longer derives from
+  `max_term_bytes`, which is what used to reject small-vocabulary rows under a
+  tight byte budget. **Migration:** raise `.max_terms(n)`,
+  `.max_term_bytes(n)` or `.max_ngram_work(n)`, or shorten `ngram_range` (#417).
 - `ConstantColumnRemover::ignore_nulls` and `DuplicateColumnRemover::consider_nulls`
   clear the fitted plan. Calling either after `fit` makes `transform` return
   `Error::NotFitted` until the remover is fitted again, instead of applying the

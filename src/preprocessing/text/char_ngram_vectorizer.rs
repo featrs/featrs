@@ -9,13 +9,12 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_OUTPUT_CELLS, DEFAULT_MAX_TERM_BYTES, DEFAULT_MAX_TERMS, check_output_cells,
-    check_term_count,
+    DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS, DEFAULT_MAX_TERM_BYTES, DEFAULT_MAX_TERMS,
+    check_output_cells, check_term_count,
 };
 use polars::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 /// Which characters the n-grams are extracted from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,15 +61,25 @@ pub enum Analyzer {
 /// upper bound of `ngram_range`: the number of distinct n-grams of a document
 /// grows roughly with the square of its length. `max_features` caps the
 /// emitted vocabulary but not the work `fit` does to rank it, so `fit` bounds
-/// the intermediate vocabulary itself: it stops with [`Error::InvalidInput`]
-/// once it has collected more than [`max_terms`](Self::max_terms) distinct
-/// n-grams (default [`DEFAULT_MAX_TERMS`]), or once those keys hold more than
-/// [`max_term_bytes`](Self::max_term_bytes) bytes (default
-/// [`DEFAULT_MAX_TERM_BYTES`]). Both budgets count distinct terms, not
-/// occurrences across rows, so a corpus of many short documents is measured by
-/// the one vocabulary they share. `transform` separately rejects an output
-/// larger than [`max_output_cells`](Self::max_output_cells) before allocating
-/// it.
+/// the intermediate vocabulary itself, per key and before the key is
+/// allocated: it stops with [`Error::InvalidInput`] as soon as a document
+/// would add an n-gram beyond [`max_terms`](Self::max_terms) distinct terms
+/// (default [`DEFAULT_MAX_TERMS`]) or beyond the
+/// [`max_term_bytes`](Self::max_term_bytes) bytes those keys occupy (default
+/// [`DEFAULT_MAX_TERM_BYTES`]), counting each key's characters, allocator
+/// overhead and hash-map capacity. Both budgets measure the vocabulary the
+/// corpus shares, not occurrences: many short documents that repeat the same
+/// n-grams cost one key each, so 40,000 rows of `"hello world"` fit with 27
+/// terms. `max_features` does not lower this cost either — it truncates the
+/// vocabulary only after it has been ranked.
+///
+/// Key memory does not bound time, so a separate
+/// [`max_ngram_work`](Self::max_ngram_work) budget catches the other extreme:
+/// a document that would make `fit` copy too many characters while
+/// enumerating a wide range over a long string, even when it offers few
+/// distinct keys. It is rejected before the first n-gram is generated.
+/// `transform` separately rejects an output larger than
+/// [`max_output_cells`](Self::max_output_cells) before allocating it.
 ///
 /// # Example
 ///
@@ -107,6 +116,7 @@ pub struct CharacterNGramVectorizer {
     max_output_cells: usize,
     max_terms: usize,
     max_term_bytes: usize,
+    max_ngram_work: usize,
     vocabulary: Option<HashMap<String, u32>>,
     /// Terms in vocabulary-index order (`terms[i]` is the term whose vocabulary
     /// index is `i`), so `transform` emits columns deterministically instead of
@@ -212,22 +222,52 @@ impl CharacterNGramVectorizer {
     /// hold (default [`DEFAULT_MAX_TERM_BYTES`]).
     ///
     /// Every distinct n-gram is an owned `Vec<char>` key, so `fit` costs
-    /// `size_of::<char>()` bytes per key character plus the `Vec` and hash-map
-    /// entry headers — memory that a term *count* budget never sees. Under
-    /// `ngram_range(50_000, 50_000)` a 100 KB document offers only 50,001
-    /// distinct n-grams, but each key is 50,000 `char`s wide, so holding them
-    /// costs about 10 GB. A corpus whose distinct keys would pass this budget
-    /// is rejected with [`Error::InvalidInput`].
+    /// `size_of::<char>()` bytes per key character plus the allocator's
+    /// per-allocation header, the `Vec` header, the value and the hash-map
+    /// slot with its load-factor headroom — memory that a term *count* budget
+    /// never sees. Under `ngram_range(50_000, 50_000)` a 100 KB document
+    /// offers only 50,001 distinct n-grams, but each key costs about 200 KB,
+    /// so holding them would cost about 10 GB.
     ///
-    /// The same budget bounds the enumeration work of a single document: its
-    /// n-grams may copy at most `n / size_of::<char>()` characters before
-    /// `fit` stops, so a short document cannot spend quadratic hashing time on
-    /// a wide range. Together the two bounds keep a fit's peak key memory at
-    /// roughly twice this budget.
+    /// The budget is charged per key, and a key is only allocated once it
+    /// fits: a document whose next n-gram would put the vocabulary over the
+    /// budget is rejected with [`Error::InvalidInput`] before that key exists,
+    /// so a single row cannot outrun the limit and `fit` holds at most one
+    /// vocabulary's worth of keys. Repeated occurrences of a key that is
+    /// already in the vocabulary cost nothing.
+    ///
+    /// This bounds memory only. [`max_ngram_work`](Self::max_ngram_work)
+    /// bounds the time spent enumerating one document, which neither budget
+    /// measures.
     ///
     /// Calling this after `fit` discards the fitted vocabulary.
     pub fn max_term_bytes(mut self, n: usize) -> Self {
         self.max_term_bytes = n;
+        self.reset();
+        self
+    }
+
+    /// The largest number of characters one document's n-grams may copy while
+    /// `fit` enumerates them (default [`DEFAULT_MAX_NGRAM_WORK`]).
+    ///
+    /// This bounds **work**, not memory. It is the number of characters
+    /// `for_each_ngram` hands to the vocabulary builder — `Σ n` over the
+    /// document's n-grams — and it exists because a key budget cannot bound
+    /// time: `"a".repeat(1500)` under `ngram_range(1, 1500)` offers only 1,500
+    /// distinct keys, about 130 KB of them, yet it spends 563,625,500
+    /// characters of hashing to find them. A document over the budget is
+    /// rejected with [`Error::InvalidInput`] before its first n-gram is
+    /// generated, so the fit stops at once instead of running for minutes.
+    ///
+    /// The budget counts occurrences, not distinct keys: a repeated n-gram
+    /// inside one document spends it again, because the time is spent again.
+    /// Many rows share the corpus vocabulary and each gets the budget to
+    /// itself, so splitting a long document across rows is the way to fit it.
+    /// Raise the budget when the enumeration time is acceptable.
+    ///
+    /// Calling this after `fit` discards the fitted vocabulary.
+    pub fn max_ngram_work(mut self, n: usize) -> Self {
+        self.max_ngram_work = n;
         self.reset();
         self
     }
@@ -258,6 +298,7 @@ impl Default for CharacterNGramVectorizer {
             max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             max_terms: DEFAULT_MAX_TERMS,
             max_term_bytes: DEFAULT_MAX_TERM_BYTES,
+            max_ngram_work: DEFAULT_MAX_NGRAM_WORK,
             vocabulary: None,
             terms: Vec::new(),
         }
@@ -291,14 +332,31 @@ fn collapse_whitespace_runs(text: &str) -> String {
 /// N-grams are passed as slices so callers can count or look them up without
 /// materializing a `String` per occurrence.
 fn for_each_ngram(chars: &[char], lo: usize, hi: usize, mut f: impl FnMut(&[char])) {
+    // Infallible: the closure cannot stop the walk.
+    let _ = try_for_each_ngram(chars, lo, hi, |gram| {
+        f(gram);
+        Ok(())
+    });
+}
+
+/// Like [`for_each_ngram`], but stops at the first error `f` returns and
+/// propagates it, so a budget check inside the loop ends the row at once
+/// instead of walking the rest of it.
+fn try_for_each_ngram(
+    chars: &[char],
+    lo: usize,
+    hi: usize,
+    mut f: impl FnMut(&[char]) -> Result<()>,
+) -> Result<()> {
     let len = chars.len();
     let hi = hi.min(len);
     // `lo..=hi` is empty when `lo > hi`, so short strings simply yield nothing.
     for n in lo..=hi {
         for start in 0..=(len - n) {
-            f(&chars[start..start + n]);
+            f(&chars[start..start + n])?;
         }
     }
+    Ok(())
 }
 
 /// Feed every character n-gram of length `lo..=hi` in `text` to `f`.
@@ -361,29 +419,54 @@ fn ngram_char_count(len: usize, lo: usize, hi: usize) -> u128 {
         .saturating_sub(sum_sq_hi.saturating_sub(sum_sq_below))
 }
 
-/// Resident bytes charged for one distinct n-gram key: its `Vec<char>`
-/// payload, the `Vec` header, the `(document frequency, occurrences)` value
-/// and the hash-map control byte.
+/// What `fit` keeps for every distinct n-gram: how many documents produced it,
+/// how often the corpus produces it, and the last row that did. The last row
+/// is what lets a row update `stats` in place instead of accumulating a second
+/// map of its own, so repeats inside one row do not need a separate pass.
+type NgramStats = (u64, u64, usize);
+
+/// Bytes a distinct n-gram key costs in `stats`, charged before the key is
+/// allocated.
 ///
-/// The table's load-factor headroom is not charged, so the budget leaves room
-/// for it.
+/// Everything the map keeps alive for one entry is covered, not just the
+/// characters a term-count budget sees:
+///
+/// * the `char` payload, `len * size_of::<char>()`, rounded up to the
+///   allocator's 16-byte granularity plus its 16-byte chunk header;
+/// * the `Vec<char>` header, which sits inline in the map slot before the
+///   value;
+/// * hashbrown's control byte, and the `8/7` load factor that sizes the bucket
+///   array above the live entry count.
+///
+/// The charge is a slight over-estimate of what the allocator actually hands
+/// out, so the budget is a ceiling on resident bytes rather than on the
+/// characters alone.
 fn ngram_key_bytes(len: usize) -> usize {
-    len.saturating_mul(std::mem::size_of::<char>())
-        .saturating_add(std::mem::size_of::<(Vec<char>, (u64, u64))>())
-        .saturating_add(1)
+    const CHUNK_ALIGN: usize = 16;
+    const CHUNK_HEADER: usize = 16;
+    let payload = len
+        .saturating_mul(std::mem::size_of::<char>())
+        .saturating_add(CHUNK_ALIGN - 1)
+        & !(CHUNK_ALIGN - 1);
+    let slot = std::mem::size_of::<(Vec<char>, NgramStats)>() + 1;
+    let table = slot.saturating_mul(8).div_ceil(7);
+    payload.saturating_add(CHUNK_HEADER).saturating_add(table)
 }
 
-/// Reject `row` when its n-grams would copy more characters than
-/// `max_term_bytes` can hold, before any of them is generated.
-fn check_ngram_work(row: usize, chars: u128, max_term_bytes: usize) -> Result<()> {
-    let max_chars = max_term_bytes / std::mem::size_of::<char>();
-    if chars <= max_chars as u128 {
+/// Reject `row` when enumerating its n-grams would copy more characters than
+/// `max_work`, before any of them is generated.
+///
+/// This bounds time, not memory: the key budgets already refuse to allocate a
+/// key that does not fit, but they cannot see how many occurrences a row
+/// walks past before it finds a new one.
+fn check_ngram_work(row: usize, chars: u128, max_work: usize) -> Result<()> {
+    if chars <= max_work as u128 {
         return Ok(());
     }
     Err(Error::InvalidInput(format!(
-        "CharacterNGramVectorizer: row {row} would generate {chars} n-gram characters, over the \
-         max_term_bytes budget of {max_term_bytes} bytes ({max_chars} characters of key payload). \
-         Shorten the document or ngram_range, or raise the budget with .max_term_bytes(n)."
+        "CharacterNGramVectorizer: row {row} would enumerate {chars} n-gram characters, over the \
+         max_ngram_work budget of {max_work}. Split the document into rows, shorten ngram_range, \
+         or raise the budget with .max_ngram_work(n)."
     )))
 }
 
@@ -453,13 +536,18 @@ impl Fit<DataFrame> for CharacterNGramVectorizer {
         }
 
         // Bound the vocabulary as it grows, not a corpus-wide occurrence total:
-        // the map is what costs memory, and the cost of a key is its length in
-        // `char`s, not one term. `max_features` ranks a vocabulary that has to
-        // exist first, so it is not a fit-time bound; these two are.
+        // the map is what costs memory, and the cost of a key is what it holds,
+        // not one term. `max_features` ranks a vocabulary that has to exist
+        // first, so it is not a fit-time bound; these budgets are.
+        let (max_terms, max_term_bytes, max_work) =
+            (self.max_terms, self.max_term_bytes, self.max_ngram_work);
         let n_docs = x.height() as f64;
-        // One entry per distinct n-gram: (document frequency, total occurrences).
-        let mut stats: HashMap<Vec<char>, (u64, u64)> = HashMap::new();
-        // Resident bytes of the distinct keys in `stats`.
+        // One entry per distinct n-gram. A row updates this map in place rather
+        // than counting into a map of its own: a document's distinct keys can
+        // be orders of magnitude larger than the vocabulary budget, and a
+        // temporary map would allocate all of them before any limit ran.
+        let mut stats: HashMap<Vec<char>, NgramStats> = HashMap::new();
+        // Bytes charged for the distinct keys in `stats`.
         let mut key_bytes = 0usize;
         for (row, doc) in ca.iter().enumerate() {
             let Some(doc) = doc else { continue };
@@ -468,70 +556,62 @@ impl Fit<DataFrame> for CharacterNGramVectorizer {
             } else {
                 Cow::Borrowed(doc)
             };
-            let mut counts: HashMap<Vec<char>, u64> = HashMap::new();
-            // Characters this document's n-grams copy. A document that would
-            // spend more than the vocabulary budget holds is refused before it
-            // enumerates them, so a wide range over a long document cannot run
-            // for minutes or materialize its whole slot set.
-            let mut doc_chars = 0u128;
-            {
-                let mut count = |gram: &[char]| match counts.get_mut(gram) {
-                    Some(count) => *count += 1,
-                    None => {
-                        counts.insert(gram.to_vec(), 1);
+            // One n-gram at a time, straight into `stats`. A key that is
+            // already known costs no allocation; a new key is checked against
+            // both budgets *before* `to_vec` allocates it, so the row cannot
+            // collect past the limits and `fit` holds at most one vocabulary.
+            let mut push = |gram: &[char]| -> Result<()> {
+                if let Some((doc_freq, total_freq, last_row)) = stats.get_mut(gram) {
+                    *total_freq += 1;
+                    if *last_row != row {
+                        *last_row = row;
+                        *doc_freq += 1;
                     }
-                };
-                match self.analyzer {
-                    Analyzer::CharOnly => {
-                        // Normalized once: the work estimate and the
-                        // enumeration read the same characters.
-                        let normalized = collapse_whitespace_runs(&text);
-                        let chars: Vec<char> = normalized.chars().collect();
-                        doc_chars = doc_chars.saturating_add(ngram_char_count(chars.len(), lo, hi));
-                        check_ngram_work(row, doc_chars, self.max_term_bytes)?;
-                        for_each_ngram(&chars, lo, hi, &mut count);
-                    }
-                    Analyzer::CharWb => {
-                        for word in text.split_whitespace() {
-                            let mut padded = Vec::with_capacity(word.chars().count() + 2);
-                            padded.push(' ');
-                            padded.extend(word.chars());
-                            padded.push(' ');
-                            doc_chars =
-                                doc_chars.saturating_add(ngram_char_count(padded.len(), lo, hi));
-                            check_ngram_work(row, doc_chars, self.max_term_bytes)?;
-                            for_each_ngram(&padded, lo, hi, &mut count);
-                        }
-                    }
+                    return Ok(());
                 }
-            }
-            for (gram, count) in counts {
-                let cost = ngram_key_bytes(gram.len());
                 let distinct = stats.len();
-                match stats.entry(gram) {
-                    Entry::Occupied(mut e) => {
-                        let entry = e.get_mut();
-                        entry.0 += 1;
-                        entry.1 += count;
-                    }
-                    Entry::Vacant(e) => {
-                        check_term_count(
-                            "CharacterNGramVectorizer",
-                            Some(distinct + 1),
-                            self.max_terms,
-                        )?;
-                        key_bytes = key_bytes.saturating_add(cost);
-                        if key_bytes > self.max_term_bytes {
-                            return Err(Error::InvalidInput(format!(
-                                "CharacterNGramVectorizer: the {} distinct n-grams collected so \
-                                 far hold {key_bytes} bytes of keys, over the max_term_bytes \
-                                 budget of {}. Shorten ngram_range, drop documents, or raise the \
-                                 budget with .max_term_bytes(n).",
-                                distinct + 1,
-                                self.max_term_bytes
-                            )));
-                        }
-                        e.insert((1, count));
+                check_term_count(
+                    "CharacterNGramVectorizer",
+                    distinct.checked_add(1),
+                    max_terms,
+                )?;
+                let cost = ngram_key_bytes(gram.len());
+                let charged = key_bytes.saturating_add(cost);
+                if charged > max_term_bytes {
+                    return Err(Error::InvalidInput(format!(
+                        "CharacterNGramVectorizer: the {} distinct n-grams collected so far need \
+                         {charged} bytes of key payload and hash-map storage, over the \
+                         max_term_bytes budget of {max_term_bytes}. Shorten ngram_range, drop \
+                         documents, or raise the budget with .max_term_bytes(n).",
+                        distinct + 1,
+                    )));
+                }
+                stats.insert(gram.to_vec(), (1, 1, row));
+                key_bytes = charged;
+                Ok(())
+            };
+            match self.analyzer {
+                Analyzer::CharOnly => {
+                    // Normalized once: the work estimate and the enumeration
+                    // read the same characters.
+                    let normalized = collapse_whitespace_runs(&text);
+                    let chars: Vec<char> = normalized.chars().collect();
+                    check_ngram_work(row, ngram_char_count(chars.len(), lo, hi), max_work)?;
+                    try_for_each_ngram(&chars, lo, hi, &mut push)?;
+                }
+                Analyzer::CharWb => {
+                    // Padded word lengths are what the enumeration walks, so
+                    // the work estimate adds those, not the raw text length.
+                    let mut doc_chars = 0u128;
+                    for word in text.split_whitespace() {
+                        let mut padded = Vec::with_capacity(word.chars().count() + 2);
+                        padded.push(' ');
+                        padded.extend(word.chars());
+                        padded.push(' ');
+                        doc_chars =
+                            doc_chars.saturating_add(ngram_char_count(padded.len(), lo, hi));
+                        check_ngram_work(row, doc_chars, max_work)?;
+                        try_for_each_ngram(&padded, lo, hi, &mut push)?;
                     }
                 }
             }
@@ -539,10 +619,10 @@ impl Fit<DataFrame> for CharacterNGramVectorizer {
 
         let mut kept: Vec<(Vec<char>, u64)> = stats
             .into_iter()
-            .filter(|(_, (doc_freq, _))| {
+            .filter(|(_, (doc_freq, _, _))| {
                 *doc_freq >= self.min_df as u64 && *doc_freq as f64 / n_docs <= self.max_df
             })
-            .map(|(gram, (_, total_freq))| (gram, total_freq))
+            .map(|(gram, (_, total_freq, _))| (gram, total_freq))
             .collect();
         // Deterministic ranking: most frequent first, alphabetically on ties.
         kept.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1185,15 +1265,34 @@ mod tests {
     #[test]
     fn test_setter_invalidates_fitted_state() {
         let df = make_df(&["hello"]);
-        let mut v = CharacterNGramVectorizer::new()
-            .column("text")
-            .ngram_range(2, 2);
-        v.fit(df.clone()).unwrap();
-        assert_eq!(v.transform(df.clone()).unwrap().width(), 4);
+        let fitted = || {
+            let mut v = CharacterNGramVectorizer::new()
+                .column("text")
+                .ngram_range(2, 2);
+            v.fit(df.clone()).unwrap();
+            assert_eq!(v.transform(df.clone()).unwrap().width(), 4);
+            v
+        };
+        assert!(fitted().ngram_range(2, 3).transform(df.clone()).is_err());
+        assert!(fitted().max_terms(10).transform(df.clone()).is_err());
+        assert!(
+            fitted()
+                .max_term_bytes(1 << 20)
+                .transform(df.clone())
+                .is_err()
+        );
+        assert!(
+            fitted()
+                .max_ngram_work(1 << 20)
+                .transform(df.clone())
+                .is_err()
+        );
 
-        let v = v.ngram_range(2, 3);
-        let err = v.transform(df).unwrap_err().to_string();
-        assert!(err.contains("not fitted"), "{err}");
+        // `max_output_cells` is the exception: it bounds `transform`, so it
+        // leaves the fitted vocabulary alone.
+        let mut keeps = fitted().max_output_cells(1024);
+        keeps.fit(df.clone()).unwrap();
+        assert_eq!(keeps.transform(df).unwrap().width(), 4);
     }
 
     /// The closed-form character count matches what `for_each_ngram` copies.
@@ -1250,23 +1349,25 @@ mod tests {
     /// one exactly at the budget fits.
     #[test]
     fn test_fit_max_term_bytes_bounds_key_memory() {
-        // Two 10-character documents under (1, 10): 110 distinct keys holding
-        // 440 `char`s, so 440 * 4 bytes of payload plus one key/value/slot
-        // entry per key.
+        // Two 10-character documents under (1, 10): 110 distinct keys, 55 per
+        // document (11 - len keys of each length), so every length 1..=10 is
+        // charged eleven times.
         let df = make_df(&["abcdefghij", "klmnopqrst"]);
         let base = || {
             CharacterNGramVectorizer::new()
                 .column("text")
                 .ngram_range(1, 10)
         };
-        let per_key = std::mem::size_of::<(Vec<char>, (u64, u64))>() + 1;
-        let exact = 440 * std::mem::size_of::<char>() + 110 * per_key;
+        let exact: usize = 2
+            * (1..=10)
+                .map(|len| (11 - len) * ngram_key_bytes(len))
+                .sum::<usize>();
 
         let mut over = base().max_term_bytes(exact - 1);
         let err = over.fit(df.clone()).unwrap_err();
         assert!(matches!(&err, Error::InvalidInput(_)), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains("bytes of keys"), "{msg}");
+        assert!(msg.contains("key payload and hash-map storage"), "{msg}");
         assert!(
             msg.contains(&format!("max_term_bytes budget of {}", exact - 1)),
             "{msg}"
@@ -1277,11 +1378,70 @@ mod tests {
         assert_eq!(fits.transform(df).unwrap().width(), 110);
     }
 
-    /// #474: a document whose n-grams would copy more characters than the
-    /// `max_term_bytes` budget holds is refused before enumerating them.
+    /// #474: the byte budget bounds distinct keys, not the occurrence
+    /// characters a row walks past. 65 `"ab"` bigrams are 258 characters of
+    /// n-gram payload but only two keys, so a 1 KiB budget must accept them
+    /// and refuse a key set that really does outgrow it.
+    #[test]
+    fn test_fit_bounds_distinct_key_memory_not_row_occurrences() {
+        let doc = "ab".repeat(65);
+        let df = make_df(&[doc.as_str()]);
+        let base = || {
+            CharacterNGramVectorizer::new()
+                .column("text")
+                .ngram_range(2, 2)
+                .max_term_bytes(1024)
+        };
+
+        let mut fits = base();
+        fits.fit(df.clone()).unwrap();
+        let out = fits.transform(df).unwrap();
+        assert_eq!(out.width(), 2);
+        assert_eq!(column_sum(&out, "ab"), 65.0);
+
+        // 128 distinct one-character keys cost about 88 bytes each with their
+        // allocation and slot, so a 1 KiB budget refuses one before it is
+        // allocated — and the refusal names the key, not a character count.
+        let wide: String = (0u32..128)
+            .map(|i| char::from_u32(0xE000 + i).expect("private use area"))
+            .collect();
+        let df = make_df(&[wide.as_str()]);
+        let err = CharacterNGramVectorizer::new()
+            .column("text")
+            .ngram_range(1, 1)
+            .max_term_bytes(1024)
+            .fit(df)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("key payload and hash-map storage"), "{msg}");
+        assert!(msg.contains("max_term_bytes budget of 1024"), "{msg}");
+    }
+
+    /// #474 review: a single multi-megabyte document with a small vocabulary
+    /// is bounded by its keys, not by the characters its n-grams walk past.
+    /// The same text split across ten rows already fitted, so one row of it
+    /// must fit too.
+    #[test]
+    fn test_fit_accepts_multi_megabyte_low_vocabulary_document() {
+        let text = "the quick brown fox jumps over the lazy dog. ".repeat(180_000);
+        assert_eq!(text.len(), 8_100_000);
+        let df = make_df(&[text.as_str()]);
+        let mut v = CharacterNGramVectorizer::new().column("text");
+        v.fit(df.clone()).unwrap();
+        assert_eq!(
+            v.transform(df).unwrap().width(),
+            126,
+            "126 distinct n-grams under the default (2, 4) range"
+        );
+    }
+
+    /// #474: a tight byte budget is enforced on the keys, before the key is
+    /// allocated, so a document whose n-grams are long is refused on its
+    /// first key instead of after collecting a row's worth of them.
     #[test]
     fn test_fit_rejects_document_over_key_payload_budget() {
-        // 100 characters under (1, 100) copy Σ n(101 - n) = 171,700 characters.
+        // 100 characters under (1, 100): the first key alone is 100 `char`s
+        // of payload, over a 100-byte budget.
         let doc = "a".repeat(100);
         let df = make_df(&[doc.as_str()]);
         let err = CharacterNGramVectorizer::new()
@@ -1292,8 +1452,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(&err, Error::InvalidInput(_)), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains("171700 n-gram characters"), "{msg}");
-        assert!(msg.contains("max_term_bytes budget of 100 bytes"), "{msg}");
+        assert!(msg.contains("key payload and hash-map storage"), "{msg}");
+        assert!(msg.contains("max_term_bytes budget of 100"), "{msg}");
     }
 
     /// #474: 40,000 rows of `"hello world"` hold 1,080,000 n-gram occurrences
@@ -1326,9 +1486,10 @@ mod tests {
 
     /// #474: 100,000 characters under `(50_000, 50_000)` produce 50,001 slots —
     /// under `DEFAULT_MAX_TERMS`, so a term *count* budget admits them — but
-    /// every key is 50,000 `char`s wide: `counts` and `stats` would hold about
-    /// 50,001 * 50,000 * 4 bytes (~10 GB) of `Vec<char>` payload before any
-    /// feature is selected.
+    /// every key is 50,000 `char`s wide: the vocabulary alone would hold about
+    /// 10 GB of key payload. The work budget refuses the row before the first
+    /// key is built, because walking 50,001 n-grams of that width copies 2.5
+    /// billion characters.
     #[test]
     fn test_fit_rejects_long_ngrams_over_key_memory_budget() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -1353,13 +1514,18 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("2500050000 n-gram characters"), "{msg}");
         assert!(
-            msg.contains("max_term_bytes budget of 268435456 bytes"),
+            msg.contains(&format!(
+                "max_ngram_work budget of {}",
+                crate::util::DEFAULT_MAX_NGRAM_WORK
+            )),
             "{msg}"
         );
     }
 
     /// #417 control: 1,500 identical characters under `(1, 1500)` are still
-    /// refused, so the bound that motivated the guard did not go away.
+    /// refused, so the bound that motivated the guard did not go away — but it
+    /// is now a work budget of its own, not `max_term_bytes / 4`, so a tight
+    /// byte budget no longer rejects small vocabularies.
     #[test]
     fn test_fit_rejects_quadratic_ngram_work() {
         let text = "a".repeat(1500);
