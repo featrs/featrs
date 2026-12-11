@@ -3,6 +3,8 @@
 //! These utilities exist to keep the per-transformer code free of duplicated
 //! column-discovery, validation, and in-place replacement boilerplate.
 
+use std::collections::HashSet;
+
 use polars::prelude::{
     ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
 };
@@ -125,6 +127,31 @@ pub(crate) fn check_term_count(who: &str, terms: Option<usize>, max_terms: usize
              budget of {max_terms}. Reduce the generated terms."
         ))),
     }
+}
+
+/// Check names before appending columns because `DataFrame::with_column`
+/// would replace an existing column with the same name.
+pub(crate) fn check_generated_name_collisions(
+    input: &DataFrame,
+    generated: impl IntoIterator<Item = String>,
+    operation: &str,
+) -> Result<()> {
+    let mut used: HashSet<String> = input
+        .get_column_names()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    for name in generated {
+        if used.contains(&name) {
+            return Err(Error::InvalidInput(format!(
+                "{operation}: generated column '{name}' collides with an existing input \
+                 column or a previously generated column. Rename the conflicting column(s) \
+                 or choose different column names."
+            )));
+        }
+        used.insert(name);
+    }
+    Ok(())
 }
 
 /// The non-null, finite values of a `Float64` column.
