@@ -492,7 +492,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                     // expressed as a convex combination so it cannot overflow
                     // for finite inputs.
                     let w = *n as f64 / (*n as f64 + self.alpha);
-                    let encoded = w * mean + (1.0 - w) * global_mean;
+                    let encoded = w * mean + (self.alpha / (*n as f64 + self.alpha)) * global_mean;
                     if encoded.is_finite() {
                         Ok((c.clone(), encoded))
                     } else {
@@ -527,7 +527,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                         // Smooth toward the prior via a convex combination (see
                         // the mapping above).
                         let w = n_excl as f64 / (n_excl as f64 + self.alpha);
-                        let loo = w * base + (1.0 - w) * prior;
+                        let loo = w * base + (self.alpha / (n_excl as f64 + self.alpha)) * prior;
                         // The true leave-one-out mean of finite targets lies
                         // within [-f64::MAX, f64::MAX]. A non-finite result
                         // can only come from rounding past that bound, so
