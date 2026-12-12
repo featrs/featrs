@@ -329,7 +329,13 @@ impl ExponentiallyWeightedMovingAverage {
                                 if esd.is_none() {
                                     // Same expression as before the fallback existed, bit for bit.
                                     let next = (1.0 - alpha) * (evar + alpha * (d * d));
-                                    if next.is_finite() {
+                                    // A finite variance below f64::MIN_POSITIVE cannot carry a
+                                    // positive spread: d * d underflowed (issue #508), or the
+                                    // subnormal result lost the bits a representable d still has.
+                                    // Keep the standard deviation as the state instead. A true
+                                    // zero (constant series) stays on the variance path.
+                                    let positive = evar > 0.0 || d != 0.0;
+                                    if next.is_finite() && !(positive && next < f64::MIN_POSITIVE) {
                                         evar = next;
                                     } else {
                                         esd = Some(evar.sqrt());
@@ -824,6 +830,49 @@ mod tests {
         let std = ewm_stat(&[-1.7e308, 1.7e308, 1.7e308, 0.0], 0.5, EWMAStatistic::Std);
         close(std[2], 0.75_f64.sqrt() * 1.7e308);
         close(std[3], 0.4375_f64.sqrt() * 1.7e308);
+    }
+
+    #[test]
+    fn test_std_of_tiny_distinct_values_does_not_underflow() {
+        // Issue #508: (2e-200)^2 underflows to zero, so the variance update
+        // returned a finite zero instead of reaching the std fallback.
+        for v in [1.0_f64, 1e-200] {
+            let std = ewm_stat(&[-v, v], 0.5, EWMAStatistic::Std);
+            assert!(std[0].is_none());
+            assert_relative_eq!(
+                std[1].unwrap(),
+                v,
+                epsilon = 0.0,
+                max_relative = 4.0 * f64::EPSILON
+            );
+        }
+    }
+
+    #[test]
+    fn test_std_of_tiny_values_keeps_zero_spread_and_later_spread() {
+        // A constant series has zero spread; a single observation is undefined.
+        let constant = ewm_stat(&[1e-200, 1e-200, 1e-200], 0.5, EWMAStatistic::Std);
+        assert!(constant[0].is_none());
+        assert_eq!(constant[1], Some(0.0));
+        assert_eq!(constant[2], Some(0.0));
+        assert_eq!(ewm_stat(&[1e-200], 0.5, EWMAStatistic::Std), vec![None]);
+
+        // Past the first emitted row: std2 = v and mean2 = 0, so with v = 1e-200,
+        // std3 = sqrt(0.75) * v and std4 = sqrt(0.4375) * v.
+        let v = 1e-200;
+        let std = ewm_stat(&[-v, v, v, 0.0], 0.5, EWMAStatistic::Std);
+        assert_relative_eq!(
+            std[2].unwrap(),
+            0.75_f64.sqrt() * v,
+            epsilon = 0.0,
+            max_relative = 4.0 * f64::EPSILON
+        );
+        assert_relative_eq!(
+            std[3].unwrap(),
+            0.4375_f64.sqrt() * v,
+            epsilon = 0.0,
+            max_relative = 4.0 * f64::EPSILON
+        );
     }
 
     #[test]
