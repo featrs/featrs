@@ -38,6 +38,26 @@ impl Strategy {
     }
 }
 
+/// Mean of a nonempty slice using Neumaier-compensated summation.
+///
+/// A plain row-order sum loses small values when they are added next to
+/// large ones: `1e16 + 1.0 - 1e16` rounds to `0.0` (issue #498). The
+/// compensation keeps the rounding error, so the small value survives.
+fn compensated_mean(values: &[f64]) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut correction = 0.0_f64;
+    for &value in values {
+        let next = sum + value;
+        correction += if sum.abs() >= value.abs() {
+            (sum - next) + value
+        } else {
+            (value - next) + sum
+        };
+        sum = next;
+    }
+    (sum + correction) / values.len() as f64
+}
+
 /// Compute the median of a nonempty, sorted slice.
 pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
     let mid = values.len() / 2;
@@ -178,7 +198,7 @@ impl Fit<DataFrame> for SimpleImputer {
                             name
                         )));
                     }
-                    let mean = all_vals.iter().sum::<f64>() / all_vals.len() as f64;
+                    let mean = compensated_mean(&all_vals);
                     self.finite_fill(&name, "mean", mean)?
                 }
                 Strategy::Median => {
@@ -633,6 +653,27 @@ mod tests {
         assert_relative_eq!(got[1].unwrap(), 2.0, epsilon = 1e-9);
         assert_relative_eq!(got[2].unwrap(), 2.0, epsilon = 1e-9);
         assert_relative_eq!(got[3].unwrap(), 3.0);
+    }
+
+    #[test]
+    fn test_imputer_mean_cancellation_order_independent() {
+        // Regression for #498: the three values sum to one, but in row order
+        // `1e16 + 1.0` rounds back to `1e16`, so a plain sum yields 0.0 for
+        // the second order. The compensated mean must stay close to one
+        // third in either order and leave the observed values untouched.
+        for vals in [[1e16_f64, -1e16, 1.0], [1e16, 1.0, -1e16]] {
+            let x = Column::from(Series::new(
+                "x".into(),
+                &[Some(vals[0]), Some(vals[1]), Some(vals[2]), None],
+            ));
+            let df = DataFrame::new(4, vec![x]).unwrap();
+            let mut imp = SimpleImputer::mean();
+            imp.fit(df.clone()).unwrap();
+            let result = imp.transform(df).unwrap();
+            let got: Vec<Option<f64>> = result.column("x").unwrap().f64().unwrap().iter().collect();
+            assert_relative_eq!(got[3].unwrap(), 1.0 / 3.0, epsilon = 1e-15);
+            assert_eq!(&got[..3], &[Some(vals[0]), Some(vals[1]), Some(vals[2])]);
+        }
     }
 
     #[test]
