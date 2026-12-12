@@ -110,7 +110,7 @@ impl Fit<DataFrame> for VarianceThreshold {
                 ))
             })?;
             let finite = finite_f64_values(ca, "VarianceThreshold")?;
-            let Some(var) = finite.var(0) else {
+            let Some(var) = population_variance(&finite) else {
                 continue;
             };
             // A finite column whose sum overflows f64 yields a non-finite
@@ -187,6 +187,51 @@ impl FeatureNamesOut for VarianceThreshold {
             input_columns,
         )
     }
+}
+
+/// Population variance of the finite values in `ca`, or `None` when it holds
+/// fewer than two values.
+///
+/// The values are first shifted by the first finite value and only then are
+/// their deviations from the mean squared. For a column like
+/// `[offset, offset + 1]` with a huge common offset the shift is exact, so the
+/// small spread survives, whereas the one-pass `E[x^2] - E[x]^2` form cancels
+/// it away and can report a variance of zero. Both the mean and the sum of
+/// squared deviations use Neumaier-compensated summation, so a large number of
+/// terms does not accumulate rounding either.
+fn population_variance(ca: &ChunkedArray<Float64Type>) -> Option<f64> {
+    let n = ca.len();
+    if n < 2 {
+        return None;
+    }
+    let mut values = ca.iter().flatten();
+    let origin = values.next()?;
+    let shifted: Vec<f64> = std::iter::once(0.0)
+        .chain(values.map(|v| v - origin))
+        .collect();
+
+    let mean = compensated_sum(shifted.iter().copied()) / n as f64;
+    let squared_deviations = shifted.iter().map(|v| {
+        let d = v - mean;
+        d * d
+    });
+    Some(compensated_sum(squared_deviations) / n as f64)
+}
+
+/// Neumaier-compensated sum of `values`.
+fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut compensation = 0.0_f64;
+    for v in values {
+        let t = sum + v;
+        if sum.abs() >= v.abs() {
+            compensation += (sum - t) + v;
+        } else {
+            compensation += (v - t) + sum;
+        }
+        sum = t;
+    }
+    sum + compensation
 }
 
 #[cfg(test)]
@@ -307,6 +352,35 @@ mod tests {
         let result = vt.transform(df).unwrap();
 
         assert_eq!(result.get_column_names(), &["huge"]);
+    }
+
+    /// The two observations of `a` are one unit apart, so their population
+    /// variance is 0.25. A huge but exactly representable common offset must
+    /// not erase that spread, in either order, and a threshold below 0.25 must
+    /// still keep the column.
+    #[test]
+    fn test_variance_threshold_common_offset_keeps_real_spread() {
+        let offset = 4503599627370496.0_f64;
+        for pair in [[offset, offset + 1.0], [offset + 1.0, offset]] {
+            let x = DataFrame::new(
+                2,
+                vec![
+                    Column::from(Series::new("a".into(), &pair)),
+                    Column::from(Series::new("b".into(), &[0.0_f64, 2.0])),
+                ],
+            )
+            .unwrap();
+
+            let mut vt = VarianceThreshold::new(0.4);
+            vt.fit(x.clone()).unwrap();
+            let out = vt.transform(x).unwrap();
+            assert_eq!(out.get_column_names(), ["b"], "pair {pair:?}");
+
+            let mut below = VarianceThreshold::new(0.24);
+            below
+                .fit(DataFrame::new(2, vec![Column::from(Series::new("a".into(), &pair))]).unwrap())
+                .unwrap();
+        }
     }
 
     #[test]
