@@ -15,8 +15,10 @@
 //!   eviction.
 //! - [`CachedPipeline::cache_size`] and [`CachedPipeline::clear_cache`] —
 //!   inspect and drop the cache.
+//! - [`CachedPipeline::fit_transform`] — fit and transform in one pass, caching
+//!   the step outputs it produced on the way.
 
-use crate::pipeline::{Pipeline, ensure_non_empty_rows, ensure_step_output};
+use crate::pipeline::{Pipeline, ensure_non_empty_rows, ensure_step_output, wrap_step_error_for};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -79,8 +81,10 @@ const DEFAULT_MAX_CACHE_ENTRIES: usize = 16;
 ///
 /// `fit` fits the wrapped pipeline, clears the cache (a re-fit changes what the
 /// steps compute, so every stored output is stale) and records that the wrapper
-/// is fitted. `transform` before a successful `fit` returns
-/// [`Error::NotFitted`]. A 0-row frame is rejected by both phases.
+/// is fitted. [`fit_transform`](CachedPipeline::fit_transform) does both in one
+/// pass and leaves the wrapper in the same state, cache included. `transform`
+/// before a successful `fit` returns [`Error::NotFitted`]. A 0-row frame is
+/// rejected by both phases.
 ///
 /// # Example
 ///
@@ -197,11 +201,52 @@ impl CachedPipeline {
             let in_rows = current.height();
             current = step
                 .transform(current)
-                .map_err(|e| wrap_step_error(e, i, name))?;
+                .map_err(|e| wrap_step_error_for("CachedPipeline", e, i, name, "transform"))?;
             ensure_step_output(in_rows, &current, i, name, "transform")?;
             outputs.push(current.clone());
         }
         Ok(outputs)
+    }
+
+    /// Fit the wrapped pipeline and return the transformed output in one pass.
+    ///
+    /// Same output, errors and post-call cache state as `fit(x)` followed by
+    /// `transform(x)`, with each step's `transform` running once instead of
+    /// twice. This inherent method takes precedence over
+    /// [`FitTransform::fit_transform`] for method calls on a `CachedPipeline`;
+    /// generic code bound on [`FitTransform`] still uses the trait's default.
+    ///
+    /// The cache is cleared before the pass for the same reason `fit` clears it
+    /// — a re-fit makes every stored frame stale — and repopulated from this
+    /// pass, so a later `transform` of the same input replays. A cache *hit* is
+    /// unreachable here by construction: a successful `fit` leaves the cache
+    /// empty, and this call never reads the entries it is about to invalidate.
+    /// Only `transform` reads them.
+    ///
+    /// [`FitTransform::fit_transform`]: crate::traits::FitTransform::fit_transform
+    /// [`FitTransform`]: crate::traits::FitTransform
+    pub fn fit_transform(&mut self, x: DataFrame) -> Result<DataFrame> {
+        // Mirror `Fit::fit`: reset the flag and drop every entry before the
+        // steps can observe the new data.
+        self.fitted = false;
+        self.lock_cache().clear();
+        let inner = self.inner.as_mut().ok_or_else(no_pipeline_error)?;
+        ensure_non_empty_rows(&x, "CachedPipeline.fit")?;
+        let key = cache_key(&x);
+        let mut outputs = Vec::with_capacity(inner.steps().len());
+        // The wrapped pipeline names itself in fit and intermediate-transform
+        // errors and this wrapper in the final transform's, which is what `fit`
+        // followed by `transform` reports.
+        let pass = inner.fit_steps_with("Pipeline", "CachedPipeline", x, true, &mut |out| {
+            outputs.push(out.clone());
+        });
+        // `fit` succeeded once the loop reached the last transform, whether or
+        // not that transform did; the wrapper tracks the wrapped pipeline.
+        self.fitted = inner.is_fitted();
+        let output = pass?;
+        self.lock_cache()
+            .insert(key, outputs, self.max_cache_entries);
+        Ok(output)
     }
 }
 
@@ -250,18 +295,6 @@ fn no_pipeline_error() -> Error {
          CachedPipeline::new(pipeline); Default only creates the empty cache."
             .into(),
     )
-}
-
-fn wrap_step_error(e: Error, i: usize, name: &str) -> Error {
-    let msg = format!(
-        "CachedPipeline: step {} ('{}') failed during transform: {}",
-        i, name, e
-    );
-    match e {
-        Error::NotFitted(_) => Error::NotFitted(msg),
-        Error::InvalidInput(_) => Error::InvalidInput(msg),
-        Error::Computation(_) => Error::Computation(msg),
-    }
 }
 
 impl Fit<DataFrame> for CachedPipeline {
@@ -380,6 +413,7 @@ mod tests {
     use crate::pipeline::DataFrameTransformer;
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::scaler::StandardScaler;
+    use crate::traits::FitTransform;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -397,7 +431,7 @@ mod tests {
             })*
         };
     }
-    identity_feature_names!(CountingStep, FailingStep);
+    identity_feature_names!(CountingStep, FailingStep, FirstRowOnly);
 
     /// Counts the transforms that reached it, so a test can tell a cache hit
     /// (no extra run) from a recomputation.
@@ -873,5 +907,302 @@ mod tests {
             "{err}"
         );
         assert_eq!(cp.cache_size(), 0, "a failed step must not be cached");
+    }
+
+    /// Step that returns only its first row, so the pipeline's row-count check
+    /// fires at the intermediate transform the fit pass runs.
+    struct FirstRowOnly;
+
+    impl Fit<DataFrame> for FirstRowOnly {
+        type Output = ();
+
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for FirstRowOnly {
+        type Output = DataFrame;
+
+        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+            Ok(x.head(Some(1)))
+        }
+    }
+
+    /// Two counting steps in one wrapper, so a test can tell one pass from two.
+    fn counting_two_step_pipeline() -> (CachedPipeline, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let inner = Pipeline::new(vec![
+            (
+                "first".into(),
+                Box::new(CountingStep {
+                    runs: first.clone(),
+                }) as Box<dyn DataFrameTransformer>,
+            ),
+            (
+                "second".into(),
+                Box::new(CountingStep {
+                    runs: second.clone(),
+                }) as Box<dyn DataFrameTransformer>,
+            ),
+        ])
+        .unwrap();
+        (CachedPipeline::new(inner), first, second)
+    }
+
+    /// Scale-then-binarize, built fresh so each wrapper owns its fitted state.
+    fn two_step_pipeline() -> Pipeline {
+        Pipeline::new(vec![
+            ("scale".into(), Box::new(StandardScaler::new())),
+            ("binarize".into(), Box::new(Binarizer::new(0.0))),
+        ])
+        .unwrap()
+    }
+
+    /// The cached frames of `cp`, in step order, cloned out from under the lock.
+    fn cached_frames(cp: &CachedPipeline) -> Vec<DataFrame> {
+        let cache = cp.cache.lock().unwrap();
+        cache.entries.values().next().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn test_fit_transform_matches_fit_then_transform() {
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+
+        let mut two_pass = CachedPipeline::new(two_step_pipeline());
+        two_pass.fit(df.clone()).unwrap();
+        let expected = two_pass.transform(df.clone()).unwrap();
+
+        let mut one_pass = CachedPipeline::new(two_step_pipeline());
+        let got = one_pass.fit_transform(df.clone()).unwrap();
+
+        assert!(got.equals_missing(&expected), "{got:?} != {expected:?}");
+        // Not merely null-tolerant equality: same schema, values and order.
+        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+
+        // Both leave one entry holding both steps' outputs, and the entries
+        // hold the same frames.
+        assert_eq!(one_pass.cache_size(), two_pass.cache_size());
+        let (one, two) = (cached_frames(&one_pass), cached_frames(&two_pass));
+        assert_eq!(one.len(), 2, "one cached frame per step");
+        assert_eq!(one.len(), two.len());
+        for (a, b) in one.iter().zip(&two) {
+            assert!(a.equals_missing(b), "{a:?} != {b:?}");
+        }
+    }
+
+    #[test]
+    fn test_fit_transform_runs_each_step_once() {
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+
+        let (mut one_pass, first, second) = counting_two_step_pipeline();
+        one_pass.fit_transform(df.clone()).unwrap();
+        assert_eq!(
+            first.load(Ordering::SeqCst),
+            1,
+            "first step transforms once"
+        );
+        assert_eq!(
+            second.load(Ordering::SeqCst),
+            1,
+            "second step transforms once"
+        );
+        assert_eq!(one_pass.cache_size(), 1, "the pass cached its outputs");
+
+        // The two-pass form the inherent method replaces, for contrast: `fit`
+        // transforms the intermediates and `transform` runs every step, so the
+        // first step runs twice and the last one once.
+        let (mut two_pass, a, b) = counting_two_step_pipeline();
+        two_pass.fit(df.clone()).unwrap();
+        two_pass.transform(df).unwrap();
+        assert_eq!(
+            (a.load(Ordering::SeqCst), b.load(Ordering::SeqCst)),
+            (2, 1),
+            "fit followed by transform re-runs the intermediates"
+        );
+    }
+
+    #[test]
+    fn test_fit_transform_output_replays_from_the_cache() {
+        let (mut cp, first, second) = counting_two_step_pipeline();
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+
+        let fresh = cp.fit_transform(df.clone()).unwrap();
+        let replayed = cp.transform(df).unwrap();
+
+        assert_eq!(first.load(Ordering::SeqCst), 1, "the pass filled the cache");
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+        assert_frames_equal(&fresh, &replayed);
+    }
+
+    #[test]
+    fn test_fit_transform_clears_stale_entries_instead_of_replaying_them() {
+        let (mut cp, runs) = counting_pipeline();
+        let first_input = f64_frame(&[1.0, 2.0, 3.0]);
+        cp.fit(first_input.clone()).unwrap();
+        assert_eq!(
+            values(&cp.transform(first_input).unwrap()),
+            vec![1.0, 2.0, 3.0]
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Same schema and height, different values: the key alone hits the stale
+        // entry, so a `fit_transform` that read the cache would answer with the
+        // old frame and leave the step at one run.
+        let got = cp.fit_transform(f64_frame(&[4.0, 5.0, 6.0])).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "a re-fit must not replay");
+        assert_eq!(values(&got), vec![4.0, 5.0, 6.0]);
+        assert_eq!(
+            cp.cache_size(),
+            1,
+            "the stale entry is replaced, not added to"
+        );
+    }
+
+    #[test]
+    fn test_fit_transform_last_step_failure_matches_fit_then_transform() {
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+        let build = || {
+            CachedPipeline::new(
+                Pipeline::new(vec![
+                    (
+                        "scale".into(),
+                        Box::new(StandardScaler::new()) as Box<dyn DataFrameTransformer>,
+                    ),
+                    (
+                        "boom".into(),
+                        Box::new(FailingStep) as Box<dyn DataFrameTransformer>,
+                    ),
+                ])
+                .unwrap(),
+            )
+        };
+
+        let mut two_pass = build();
+        two_pass.fit(df.clone()).unwrap();
+        let expected = two_pass.transform(df.clone()).unwrap_err();
+
+        let mut one_pass = build();
+        let got = one_pass.fit_transform(df.clone()).unwrap_err();
+
+        assert_eq!(got.to_string(), expected.to_string(), "same message");
+        assert!(matches!(got, Error::Computation(_)), "{got:?}");
+        // `fit` finished before the final transform failed, so both wrappers
+        // stay fitted and hold no entry.
+        assert_eq!(one_pass.cache_size(), 0);
+        assert_eq!(two_pass.cache_size(), 0);
+        assert!(matches!(
+            one_pass.transform(df).unwrap_err(),
+            Error::Computation(_)
+        ));
+    }
+
+    #[test]
+    fn test_fit_transform_intermediate_failure_matches_fit() {
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+        let build = || {
+            CachedPipeline::new(
+                Pipeline::new(vec![
+                    (
+                        "drop".into(),
+                        Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>,
+                    ),
+                    (
+                        "scale".into(),
+                        Box::new(StandardScaler::new()) as Box<dyn DataFrameTransformer>,
+                    ),
+                ])
+                .unwrap(),
+            )
+        };
+
+        let mut two_pass = build();
+        let expected = two_pass.fit(df.clone()).unwrap_err();
+
+        let mut one_pass = build();
+        let got = one_pass.fit_transform(df.clone()).unwrap_err();
+
+        assert_eq!(got.to_string(), expected.to_string(), "same message");
+        assert!(matches!(got, Error::InvalidInput(_)), "{got:?}");
+        assert!(
+            got.to_string()
+                .contains("Pipeline: step 0 ('drop') failed during intermediate transform"),
+            "{got}"
+        );
+        // The fit failed, so the wrapper is not fitted and nothing is cached.
+        assert_eq!(one_pass.cache_size(), 0);
+        assert!(matches!(
+            one_pass.transform(df).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+    }
+
+    #[test]
+    fn test_fit_transform_rejects_a_zero_row_frame_like_fit() {
+        let (mut cp, runs) = counting_pipeline();
+        let empty = f64_frame(&[]);
+        let expected = cp.fit(empty.clone()).unwrap_err();
+        let got = cp.fit_transform(empty).unwrap_err();
+
+        assert_eq!(got.to_string(), expected.to_string(), "same message");
+        assert!(matches!(got, Error::InvalidInput(_)), "{got:?}");
+        assert!(got.to_string().contains("CachedPipeline.fit"), "{got}");
+
+        // No step ran and the wrapper is not fitted, as with `fit`.
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(cp.cache_size(), 0);
+        assert!(matches!(
+            cp.transform(f64_frame(&[1.0])).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+    }
+
+    #[test]
+    fn test_fit_transform_on_default_reports_the_missing_pipeline() {
+        let mut cp = CachedPipeline::default();
+        let err = cp.fit_transform(f64_frame(&[1.0, 2.0, 3.0])).unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("no wrapped pipeline"), "{err}");
+        assert_eq!(cp.cache_size(), 0);
+    }
+
+    #[test]
+    fn test_fit_transform_with_the_cache_disabled() {
+        let (cp, runs) = counting_pipeline();
+        let mut cp = cp.max_cache_entries(0);
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+
+        let got = cp.fit_transform(df.clone()).unwrap();
+        assert_frames_equal(&got, &df);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(cp.cache_size(), 0, "a disabled cache stores nothing");
+
+        cp.transform(df).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "and never replays");
+    }
+
+    #[test]
+    fn test_generic_fit_transform_still_uses_the_trait_default() {
+        let (mut cp, first, second) = counting_two_step_pipeline();
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+
+        // `fit` then `transform`: the intermediate runs twice, the last step
+        // once, because the generic bound cannot reach the inherent method.
+        let via_trait = FitTransform::fit_transform(&mut cp, df.clone()).unwrap();
+        assert_frames_equal(&via_trait, &df);
+        assert_eq!(
+            (first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)),
+            (2, 1)
+        );
+
+        // The inherent method adds one pass, not two.
+        let direct = cp.fit_transform(df).unwrap();
+        assert_frames_equal(&direct, &via_trait);
+        assert_eq!(
+            (first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)),
+            (3, 2)
+        );
     }
 }
