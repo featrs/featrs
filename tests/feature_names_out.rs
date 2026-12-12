@@ -399,6 +399,43 @@ fn pipeline_threads_names_through_every_step() {
 }
 
 #[test]
+fn pipeline_rejects_zero_column_output_in_schema_plan() {
+    let df = frame(2, vec![str_col("text", &["", ""])]);
+    let mut pipeline = Pipeline::new(vec![(
+        "tokens".into(),
+        Box::new(CountVectorizer::new().column("text")),
+    )])
+    .unwrap();
+    pipeline.fit(df.clone()).unwrap();
+
+    let planned = pipeline.feature_names_out(&names(&df));
+    let transformed = pipeline.transform(df).map(|out| names(&out));
+    for (phase, result) in [("transform", transformed), ("feature_names_out", planned)] {
+        let Err(Error::InvalidInput(message)) = &result else {
+            panic!("{phase}: expected a zero-column error, got {result:?}");
+        };
+        assert!(message.contains("step 0 ('tokens')"), "{message}");
+        assert!(message.contains("0 columns"), "{message}");
+    }
+}
+
+#[test]
+fn pipeline_plan_preserves_nonempty_vectorizer_output_order() {
+    let df = text_df();
+    let mut pipeline = Pipeline::new(vec![(
+        "tokens".into(),
+        Box::new(CountVectorizer::new().column("text")),
+    )])
+    .unwrap();
+    pipeline.fit(df.clone()).unwrap();
+
+    let planned = pipeline.feature_names_out(&names(&df)).unwrap();
+    let actual = names(&pipeline.transform(df).unwrap());
+    assert!(actual.len() > 1);
+    assert_eq!(planned, actual);
+}
+
+#[test]
 fn column_transformer_names_include_the_passthrough_remainder() {
     let df = numeric_df();
     let mut ct = ColumnTransformer::new(
