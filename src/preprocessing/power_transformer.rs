@@ -202,7 +202,9 @@ fn log_likelihood(vals: &[f64], lambda: f64, method: PowerMethod) -> f64 {
 
     let log_terms: f64 = match method {
         PowerMethod::BoxCox => vals.iter().map(|v| v.ln()).sum(),
-        PowerMethod::YeoJohnson => vals.iter().map(|v| v.signum() * (v.abs() + 1.0).ln()).sum(),
+        // `ln_1p(|v|)` rather than `ln(|v| + 1)`: for tiny `|v|` the sum
+        // rounds to exactly 1.0 and the term collapses to 0 (see `yeo_johnson`).
+        PowerMethod::YeoJohnson => vals.iter().map(|v| v.signum() * v.abs().ln_1p()).sum(),
     };
 
     let ll = -0.5 * n * var.ln() + (lambda - 1.0) * log_terms;
