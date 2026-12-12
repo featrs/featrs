@@ -173,7 +173,7 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
         // even then an intended integer count can miss by up to a relative
         // `f32::EPSILON`; shrink by that much before rounding up.
         let exact = f64::from(self.percentile) * n as f64 / 100.0;
-        let keep = (exact - f64::from(f32::EPSILON) * exact.abs().max(1.0)).ceil() as usize;
+        let keep = exact.ceil() as usize;
         let keep = keep.clamp(1, n);
         let selected: Vec<String> = scores
             .iter()
