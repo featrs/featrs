@@ -474,6 +474,13 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
                 "SelectKBest.fit received a DataFrame with 0 columns.".into(),
             ));
         }
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "SelectKBest.fit received a DataFrame with 0 rows. \
+                 Provide at least one row."
+                    .into(),
+            ));
+        }
         if self.k == 0 {
             return Err(Error::InvalidInput(
                 "SelectKBest: k must be greater than 0, got 0. \n\
@@ -1059,6 +1066,23 @@ mod tests {
         assert!(
             err.to_string().contains("k must be greater than 0"),
             "error message should mention k"
+        );
+    }
+
+    #[test]
+    fn test_select_kbest_zero_rows_rejected() {
+        let mut skb = SelectKBest::new(1, Box::new(FRegression::new()));
+        let features = make_features().slice(0, 0);
+        let target = DataFrame::new(6, vec![make_target_col()])
+            .unwrap()
+            .slice(0, 0);
+
+        let result = skb.fit(features, target);
+
+        assert!(result.is_err(), "zero rows should be rejected at fit time");
+        assert!(
+            result.unwrap_err().to_string().contains("0 rows"),
+            "error message should mention the zero row count"
         );
     }
 
