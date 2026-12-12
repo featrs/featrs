@@ -2,6 +2,7 @@
 //! by ranking values against a fitted quantile reference grid.
 use polars::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
+use std::cmp::Ordering;
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
@@ -149,7 +150,7 @@ impl Fit<DataFrame> for QuantileTransformer {
                 )));
             }
 
-            vals.sort_by(|a, b| a.total_cmp(b));
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
 
             let references = compute_quantile_references(&vals, n_quantiles);
 
@@ -385,7 +386,7 @@ fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q
         return 1.0;
     }
 
-    let lo = match references.binary_search_by(|r| r.total_cmp(&v)) {
+    let lo = match references.binary_search_by(|r| r.partial_cmp(&v).unwrap_or(Ordering::Equal)) {
         Ok(i) => {
             return i as f64 / (n_q - 1) as f64;
         }
