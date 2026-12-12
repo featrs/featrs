@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SelectPercentile` computes its feature count without rounding an exact
+  boundary up, so 28% of 25 scored columns keeps seven columns instead of
+  eight. The old expression divided by 100 before multiplying and produced
+  `7.000000000000001`, which `ceil` raised to eight (#492).
 - `StandardScaler::with_mean` and `with_std`, `RobustScaler::with_centering`
   and `with_scaling`, and `QuantileTransformer::n_quantiles` now clear the
   fitted state when called after `fit`, so the transformer must be refit,

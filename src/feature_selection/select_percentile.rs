@@ -167,7 +167,13 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
         });
 
         let n = scores.len();
-        let keep = ((f64::from(self.percentile) / 100.0) * n as f64).ceil() as usize;
+        // Multiply before dividing: `(28.0 / 100.0) * 25.0` rounds to
+        // `7.000000000000001` and keeps eight columns, while
+        // `28.0 * 25.0 / 100.0` is exactly seven. `percentile` is an `f32`, so
+        // even then an intended integer count can miss by up to a relative
+        // `f32::EPSILON`; shrink by that much before rounding up.
+        let exact = f64::from(self.percentile) * n as f64 / 100.0;
+        let keep = (exact - f64::from(f32::EPSILON) * exact.abs().max(1.0)).ceil() as usize;
         let keep = keep.clamp(1, n);
         let selected: Vec<String> = scores
             .iter()
@@ -345,6 +351,43 @@ mod tests {
         sp.fit(features.clone(), make_target()).unwrap();
 
         assert_eq!(sp.transform(features).unwrap().width(), 3);
+    }
+
+    #[test]
+    fn test_percentile_exact_boundary_does_not_round_up() {
+        // 28% of 25 scored columns is exactly 7. The count used to be
+        // computed as `(28 / 100) * 25 == 7.000000000000001`, which kept 8.
+        // 27% (6.75) and 29% (7.25) stay on either side of the boundary.
+        let columns = (0..25)
+            .map(|i| {
+                Column::from(Series::new(
+                    format!("x{i}").into(),
+                    &[0.0_f64, 1.0, 2.0, 3.0],
+                ))
+            })
+            .collect();
+        let features = DataFrame::new(4, columns).unwrap();
+        let target = DataFrame::new(
+            4,
+            vec![Column::from(Series::new(
+                "y".into(),
+                &[0.0_f64, 0.0, 1.0, 1.0],
+            ))],
+        )
+        .unwrap();
+
+        for (p, expected) in [(27.0f32, 7), (28.0, 7), (29.0, 8)] {
+            let mut sp = SelectPercentile::new().percentile(p);
+
+            sp.fit(features.clone(), target.clone()).unwrap();
+
+            assert_eq!(sp.scores().unwrap().len(), 25);
+            assert_eq!(
+                sp.transform(features.clone()).unwrap().width(),
+                expected,
+                "p = {p}"
+            );
+        }
     }
 
     #[test]
