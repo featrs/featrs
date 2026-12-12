@@ -190,7 +190,7 @@ impl FeatureNamesOut for VarianceThreshold {
 }
 
 /// Population variance of the finite values in `ca`, or `None` when it holds
-/// fewer than two values.
+/// no values.
 ///
 /// The values are first shifted by the first finite value and only then are
 /// their deviations from the mean squared. For a column like
@@ -208,9 +208,6 @@ fn population_variance(ca: &ChunkedArray<Float64Type>) -> Option<f64> {
     // Count the values actually shifted in, not `ca.len()`: `flatten()`
     // skips any nulls, so the two differ if a null ever reaches here.
     let n = shifted.len();
-    if n < 2 {
-        return None;
-    }
 
     let mean = compensated_sum(shifted.iter().copied()) / n as f64;
     let squared_deviations = shifted.iter().map(|v| {
@@ -385,6 +382,54 @@ mod tests {
             let kept = below.transform(single).unwrap();
             assert_eq!(kept.get_column_names(), ["a"], "pair {pair:?}");
         }
+    }
+
+    #[test]
+    fn test_variance_threshold_one_row_at_zero() {
+        // A single finite value has population variance 0.0, so at threshold 0.0
+        // it is retained (variance >= threshold -> 0.0 >= 0.0 -> true -> keep).
+        let col = Column::from(Series::new("x".into(), &[7.0_f64]));
+        let df = DataFrame::new(1, vec![col]).unwrap();
+
+        let mut vt = VarianceThreshold::new(0.0);
+        vt.fit(df.clone()).unwrap();
+        let result = vt.transform(df).unwrap();
+
+        assert_eq!(result.width(), 1);
+        assert_eq!(result.get_column_names()[0].as_str(), "x");
+    }
+
+    #[test]
+    fn test_variance_threshold_one_finite_after_filter() {
+        // Column with one finite value after null/non-finite filtering at threshold 0.0.
+        // The column [1.0, null, NaN, inf] has finite values [1.0] -> variance = 0.0 -> retained at threshold 0.0.
+        let col = Column::from(Series::new(
+            "single_finite".into(),
+            &[Some(1.0f64), None, Some(f64::NAN), Some(f64::INFINITY)],
+        ));
+        let df = DataFrame::new(4, vec![col]).unwrap();
+
+        let mut vt = VarianceThreshold::new(0.0);
+        vt.fit(df.clone()).unwrap();
+        let result = vt.transform(df).unwrap();
+
+        assert_eq!(result.width(), 1);
+        assert_eq!(result.get_column_names()[0].as_str(), "single_finite");
+    }
+
+    #[test]
+    fn test_variance_threshold_one_finite_at_positive_threshold_dropped() {
+        // Same column but at positive threshold: variance 0.0 < threshold -> dropped,
+        // and fit returns Err because no features meet the threshold.
+        let col = Column::from(Series::new(
+            "single_finite".into(),
+            &[Some(1.0f64), None, Some(f64::NAN), Some(f64::INFINITY)],
+        ));
+        let df = DataFrame::new(4, vec![col]).unwrap();
+
+        let mut vt = VarianceThreshold::new(0.1);
+        let err = vt.fit(df).unwrap_err();
+        assert!(err.to_string().contains("no features meet the variance threshold"));
     }
 
     #[test]
