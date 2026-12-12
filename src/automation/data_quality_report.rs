@@ -638,7 +638,13 @@ fn mean_and_spread(vals: &[f64]) -> (f64, f64, f64) {
 /// copy of `vals`.
 fn numeric_stats(vals: &[f64], sorted: &[f64]) -> NumericStats {
     let n = vals.len() as f64;
-    let (mean, variance, std) = mean_and_spread(vals);
+    // Equal endpoints identify a constant column. Averaging can round away
+    // from the common value (e.g. three copies of 0.1), creating a false spread.
+    let (mean, variance, std) = if sorted[0] == sorted[sorted.len() - 1] {
+        (sorted[0], 0.0, 0.0)
+    } else {
+        mean_and_spread(vals)
+    };
 
     // The standardized moments divide by a power of the standard deviation, so
     // they are undefined for a constant column (and for magnitudes that
@@ -1373,6 +1379,21 @@ mod tests {
         assert_relative_eq!(s.std, 0.0);
         assert!(s.skew.is_nan());
         assert!(s.kurtosis.is_nan());
+    }
+
+    #[test]
+    fn test_fractional_constant_column_has_no_rounding_spread() {
+        // `sum() / n` rounds three copies of `0.1` to `0.10000000000000002`,
+        // which used to leave a non-zero variance and a skew of -1 (#497).
+        for n in [2, 3, 5] {
+            let vals = vec![0.1_f64; n];
+            let r = report(&df(vec![col("k", &vals)]));
+            let s = column(&r, "k").statistics.as_ref().unwrap();
+            assert_eq!(s.mean, 0.1, "n={n}");
+            assert_eq!(s.std, 0.0, "n={n}");
+            assert!(s.skew.is_nan(), "n={n}");
+            assert!(s.kurtosis.is_nan(), "n={n}");
+        }
     }
 
     #[test]
