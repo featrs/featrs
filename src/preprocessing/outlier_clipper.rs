@@ -82,9 +82,12 @@ struct ClipParam {
 /// - **Zero-spread columns pass through unchanged**: with no spread to
 ///   learn from (IQR `== 0`, `std == 0`, or `MAD == 0`), the bounds would
 ///   collapse onto a single point and clamp every value onto it, so the
-///   column is left untouched instead. This includes constant columns
-///   (where the collapse would have been a no-op anyway) and non-constant
-///   columns such as `[0, 0, 0, 0, 1000]`, whose `1000` must survive.
+///   column is left untouched instead. Constant columns are detected
+///   from the training values themselves (all values equal), not from
+///   the derived spread, so floating-point drift in e.g. the z-score
+///   mean/std cannot make a constant column clip new values. This also
+///   covers non-constant columns such as `[0, 0, 0, 0, 1000]`, whose
+///   `1000` must survive.
 /// - **Degenerate bound arithmetic passes through**: if computing a bound
 ///   overflows (e.g. the z-score variance on extreme-magnitude values near
 ///   `f64::MAX` makes the mean and standard deviation `±inf`, so `lo`/`hi`
@@ -246,32 +249,36 @@ impl Fit<DataFrame> for OutlierClipper {
 
             vals.sort_by(|a, b| a.total_cmp(b));
 
-            let (lo, hi) = match method {
-                ClipMethod::IQR { k } => {
-                    let q1 = percentile_sorted(&vals, 25.0);
-                    let q3 = percentile_sorted(&vals, 75.0);
-                    let iqr = q3 - q1;
-                    (q1 - k * iqr, q3 + k * iqr)
-                }
-                ClipMethod::ZScore { k } => {
-                    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-                    let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()
-                        / vals.len() as f64;
-                    let std = var.sqrt();
-                    (mean - k * std, mean + k * std)
-                }
-                ClipMethod::MAD { k } => {
-                    let median = percentile_sorted(&vals, 50.0);
-                    let mut devs: Vec<f64> = vals.iter().map(|v| (v - median).abs()).collect();
-                    devs.sort_by(|a, b| a.total_cmp(b));
-                    let mad = percentile_sorted(&devs, 50.0);
-                    let spread = 1.4826 * mad;
-                    (median - k * spread, median + k * spread)
+            let (lo, hi) = if vals.first() == vals.last() {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            } else {
+                match method {
+                    ClipMethod::IQR { k } => {
+                        let q1 = percentile_sorted(&vals, 25.0);
+                        let q3 = percentile_sorted(&vals, 75.0);
+                        let iqr = q3 - q1;
+                        (q1 - k * iqr, q3 + k * iqr)
+                    }
+                    ClipMethod::ZScore { k } => {
+                        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+                        let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()
+                            / vals.len() as f64;
+                        let std = var.sqrt();
+                        (mean - k * std, mean + k * std)
+                    }
+                    ClipMethod::MAD { k } => {
+                        let median = percentile_sorted(&vals, 50.0);
+                        let mut devs: Vec<f64> = vals.iter().map(|v| (v - median).abs()).collect();
+                        devs.sort_by(|a, b| a.total_cmp(b));
+                        let mad = percentile_sorted(&devs, 50.0);
+                        let spread = 1.4826 * mad;
+                        (median - k * spread, median + k * spread)
+                    }
                 }
             };
 
-            // Two degenerate cases must not yield point bounds that flatten
-            // the whole column:
+            // Degenerate cases must not yield bounds that flatten the whole
+            // column:
             // - arithmetic overflow (the z-score variance overflows on
             //   extreme-magnitude values, making mean and std ±inf so lo or
             //   hi becomes NaN) — f64::clamp panics on a NaN range;
@@ -279,7 +286,10 @@ impl Fit<DataFrame> for OutlierClipper {
             //   collapses the bounds onto a single point and would clamp
             //   every value onto it — e.g. an IQR of 0 on [0,0,0,0,1000]
             //   would destroy the 1000.
-            // Both degrade to a pass-through instead, matching the "no
+            // Constant columns are handled above; floating-point roundoff in
+            // the mean/std can still leave a tiny but non-zero spread for a
+            // constant column, so equality is checked on the input values.
+            // All degrade to a pass-through instead, matching the "no
             // outliers" definition.
             let (lo, hi) = if lo.is_nan() || hi.is_nan() || lo == hi {
                 (f64::NEG_INFINITY, f64::INFINITY)
@@ -509,6 +519,91 @@ mod tests {
         for v in col_values(&result, "a") {
             assert_relative_eq!(v, 3.0, epsilon = 1e-12);
         }
+    }
+
+    #[test]
+    fn constant_column_zscore_passes_through_on_separate_frame() {
+        // Regression for issue #491: floating-point drift in the mean/std can
+        // make a constant column look like it has tiny spread, so the
+        // zero-spread guard must key off the training values themselves.
+        for n in [2, 3] {
+            let train = DataFrame::new(
+                n,
+                vec![Column::from(Series::new("x".into(), vec![0.1_f64; n]))],
+            )
+            .unwrap();
+            let test = DataFrame::new(
+                2,
+                vec![Column::from(Series::new("x".into(), &[0.0_f64, 1.0]))],
+            )
+            .unwrap();
+            let mut clipper = OutlierClipper::new().method(ClipMethod::ZScore { k: 3.0 });
+            clipper.fit(train).unwrap();
+            let out = clipper.transform(test).unwrap();
+            let x = out.column("x").unwrap().f64().unwrap();
+            assert_eq!([x.get(0), x.get(1)], [Some(0.0), Some(1.0)], "n = {n}");
+        }
+    }
+
+    #[test]
+    fn constant_column_other_methods_pass_through_on_separate_frame() {
+        for method in [
+            ClipMethod::IQR { k: 1.5 },
+            ClipMethod::ZScore { k: 3.0 },
+            ClipMethod::MAD { k: 3.0 },
+        ] {
+            for n in [2, 3, 5] {
+                let train = DataFrame::new(
+                    n,
+                    vec![Column::from(Series::new("x".into(), vec![0.1_f64; n]))],
+                )
+                .unwrap();
+                let test = DataFrame::new(
+                    2,
+                    vec![Column::from(Series::new("x".into(), &[0.0_f64, 1.0]))],
+                )
+                .unwrap();
+                let mut clipper = OutlierClipper::new().method(method);
+                clipper.fit(train).unwrap();
+                let out = clipper.transform(test).unwrap();
+                let x = out.column("x").unwrap().f64().unwrap();
+                assert_eq!(
+                    [x.get(0), x.get(1)],
+                    [Some(0.0), Some(1.0)],
+                    "method={method:?} n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn varying_column_still_clips_on_separate_frame() {
+        let train = DataFrame::new(
+            20,
+            vec![Column::from(Series::new(
+                "x".into(),
+                (1..=19)
+                    .map(|i| i as f64)
+                    .chain([100.0])
+                    .collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+        let test = DataFrame::new(
+            3,
+            vec![Column::from(Series::new(
+                "x".into(),
+                &[0.0_f64, 10.0, 200.0],
+            ))],
+        )
+        .unwrap();
+        let mut clipper = OutlierClipper::new().method(ClipMethod::ZScore { k: 3.0 });
+        clipper.fit(train).unwrap();
+        let out = clipper.transform(test).unwrap();
+        let x = out.column("x").unwrap().f64().unwrap();
+        assert_relative_eq!(x.get(0).unwrap(), 0.0, epsilon = 1e-9);
+        assert_relative_eq!(x.get(1).unwrap(), 10.0, epsilon = 1e-9);
+        assert_relative_eq!(x.get(2).unwrap(), 75.48565405076837, epsilon = 1e-9);
     }
 
     #[test]
