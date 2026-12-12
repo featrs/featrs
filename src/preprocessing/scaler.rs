@@ -380,10 +380,10 @@ impl MinMaxScaler {
 
     /// Set the output feature range (default `(0.0, 1.0)`).
     ///
-    /// The minimum must be smaller than the maximum; [`Fit::fit`] rejects
-    /// any other range. A range set after `fit` is only used by the next
-    /// `fit`: `transform` and `inverse_transform` keep the range the scaler
-    /// was fitted with.
+    /// The minimum must be smaller than the maximum and their difference
+    /// must be finite; [`Fit::fit`] rejects any other range. A range set
+    /// after `fit` is only used by the next `fit`: `transform` and
+    /// `inverse_transform` keep the range the scaler was fitted with.
     pub fn feature_range(mut self, range: (f64, f64)) -> Self {
         self.feature_range = range;
         self
@@ -413,11 +413,16 @@ impl Fit<DataFrame> for MinMaxScaler {
         let r_min = self.feature_range.0;
         let r_max = self.feature_range.1;
         // The NaN checks cover a range endpoint that is not a number, which no
-        // comparison would reject.
-        if r_min >= r_max || r_min.is_nan() || r_max.is_nan() {
+        // comparison would reject. The width check rejects an infinite
+        // endpoint, and a finite pair whose difference overflows: dividing
+        // that infinite width by the input span would store an infinite scale
+        // and map the column minimum to NaN (#499).
+        let range_width = r_max - r_min;
+        if r_min >= r_max || r_min.is_nan() || r_max.is_nan() || !range_width.is_finite() {
             return Err(Error::InvalidInput(format!(
                 "MinMaxScaler: feature_range ({}, {}) is invalid. \
-                 The minimum must be smaller than the maximum.",
+                 The minimum must be smaller than the maximum, and the \
+                 difference between them must be finite.",
                 r_min, r_max
             )));
         }
@@ -469,7 +474,18 @@ impl Fit<DataFrame> for MinMaxScaler {
                 )));
             }
 
-            let scale = (r_max - r_min) / span;
+            let scale = range_width / span;
+            // A finite width over a tiny span can still overflow the scale
+            // (e.g. `1e308 / 1e-15`): storing it would map the column
+            // minimum to NaN, the same failure as an overflowing width.
+            if scale.is_infinite() {
+                return Err(Error::InvalidInput(format!(
+                    "MinMaxScaler: column '{}' scale overflowed or is not finite \
+                     for feature_range ({}, {}). The feature range is too wide \
+                     for the column span to represent as an f64 scale.",
+                    name, r_min, r_max
+                )));
+            }
             params.push(MinMaxParam {
                 name: name.clone(),
                 min: col_min,
@@ -1453,6 +1469,76 @@ mod tests {
         assert!(
             !scaler.fitted,
             "a failed fit must leave the scaler unfitted"
+        );
+    }
+
+    /// Regression for #499: a finite feature range whose width overflows f64
+    /// used to store an infinite scale, mapping the column minimum to NaN and
+    /// the remaining values to infinity. Such a range is now rejected at fit,
+    /// while a wide but representable range maps the endpoints and midpoint to
+    /// finite values.
+    #[test]
+    fn test_minmax_scaler_feature_range_overflow() {
+        let x = Column::from(Series::new("x".into(), &[-1.0f64, 0.0, 1.0]));
+        let df = DataFrame::new(3, vec![x]).unwrap();
+
+        let bound = 1e307f64;
+        let mut scaler = MinMaxScaler::new().feature_range((-bound, bound));
+        scaler.fit(df.clone()).unwrap();
+        let out = scaler.transform(df.clone()).unwrap();
+        let vals = column_values(&out, "x");
+        assert_eq!(vals.len(), 3);
+        for (got, want) in vals.iter().zip([-bound, 0.0, bound]) {
+            assert!(
+                got.is_finite(),
+                "feature_range (-{bound}, {bound}) produced non-finite {got}"
+            );
+            assert_relative_eq!(*got, want, max_relative = 1e-12);
+        }
+
+        for range in [
+            (-1e308, 1e308),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 1.0),
+        ] {
+            let mut scaler = MinMaxScaler::new().feature_range(range);
+            let err = scaler.fit(df.clone()).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "feature_range {range:?} must be InvalidInput, got {err}"
+            );
+            assert!(
+                err.to_string().contains("feature_range"),
+                "error should name feature_range, got {err}"
+            );
+            assert!(
+                !scaler.fitted,
+                "a rejected range must leave the scaler unfitted"
+            );
+        }
+    }
+
+    /// A finite feature range can still overflow the stored scale when the
+    /// column span is tiny: `1e308 / 1e-15` is infinite, which would map the
+    /// column minimum to NaN. Such a combination is rejected at fit.
+    #[test]
+    fn test_minmax_scaler_feature_range_scale_overflow() {
+        let x = Column::from(Series::new("x".into(), &[0.0f64, 1e-15]));
+        let df = DataFrame::new(2, vec![x]).unwrap();
+
+        let mut scaler = MinMaxScaler::new().feature_range((0.0, 1e308));
+        let err = scaler.fit(df).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(_)),
+            "overflowing scale must be InvalidInput, got {err}"
+        );
+        assert!(
+            err.to_string().contains("feature_range"),
+            "error should name feature_range, got {err}"
+        );
+        assert!(
+            !scaler.fitted,
+            "a rejected scale must leave the scaler unfitted"
         );
     }
 
