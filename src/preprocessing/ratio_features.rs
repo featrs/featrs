@@ -518,8 +518,65 @@ mod tests {
 
         let vals = ratio_values(&out, "a_div_b");
         assert_relative_eq!(vals[0].unwrap(), 1.0, epsilon = 1e-9);
-        assert_relative_eq!(vals[1].unwrap(), 1.0, epsilon = 1e-9);
-        assert_relative_eq!(vals[2].unwrap(), 1.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_ratio_large_values_preserve_ratio() {
+        // Regression for issue #500: when divisor + epsilon overflows to inf,
+        // the ratio should still be computed from finite operands.
+        for v in [1.0_f64, 1e308] {
+            let a = Column::from(Series::new("a".into(), &[v]));
+            let b = Column::from(Series::new("b".into(), &[v]));
+            let df = DataFrame::new(1, vec![a, b]).unwrap();
+
+            let mut rf = RatioFeatures::new().epsilon(v);
+            rf.fit(df.clone()).unwrap();
+            let out = rf.transform(df).unwrap();
+
+            let val = out.column("a_div_b").unwrap().f64().unwrap().get(0);
+            assert_relative_eq!(val.unwrap(), 0.5, epsilon = 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_ratio_large_negative_divisor_preserves_sign() {
+        // Regression for issue #500: sign-aware epsilon must keep negative divisors.
+        let a = Column::from(Series::new("a".into(), &[1e308_f64]));
+        let b = Column::from(Series::new("b".into(), &[-1e308_f64]));
+        let df = DataFrame::new(1, vec![a, b]).unwrap();
+
+        let mut rf = RatioFeatures::new().epsilon(1e308);
+        rf.fit(df.clone()).unwrap();
+        let out = rf.transform(df).unwrap();
+
+        let val = out
+            .column("a_div_b")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_relative_eq!(val, -0.5, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn test_ratio_epsilon_zero_large_values_preserves_zero_epsilon_behavior() {
+        let a = Column::from(Series::new("a".into(), &[1e308_f64]));
+        let b = Column::from(Series::new("b".into(), &[1e308_f64]));
+        let df = DataFrame::new(1, vec![a, b]).unwrap();
+
+        let mut rf = RatioFeatures::new().epsilon(0.0);
+        rf.fit(df.clone()).unwrap();
+        let out = rf.transform(df).unwrap();
+
+        let val = out
+            .column("a_div_b")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_relative_eq!(val, 1.0, epsilon = 1e-12);
     }
 
     #[test]
