@@ -1,6 +1,7 @@
 //! A constant column has zero spread, so its standardized moments are
 //! undefined and must not come out as a signed number (#497).
 
+use approx::assert_relative_eq;
 use featrs::prelude::DataQualityReport;
 use polars::prelude::*;
 
@@ -37,14 +38,17 @@ fn test_small_but_genuine_spread_keeps_finite_moments() {
 
 #[test]
 fn test_skew_controls_keep_their_values() {
-    // Values recorded on `upstream/main` at 0616116, before the fix.
+    // Values recorded on `upstream/main` at 0616116, before the fix. The last
+    // bit of a `powi(3)` sum depends on the target and the standard library,
+    // so compare relatively: Linux and macOS produce ...1533 where Windows
+    // produces ...1535 for the positive control's skew.
     let positive = stats_for(vec![0.0, 1.0, 2.0, 10.0]);
-    assert_eq!(positive.std, 3.960744879438715);
-    assert_eq!(positive.skew, 1.0456200510281535);
-    assert_eq!(positive.kurtosis, 2.250710306185616);
+    assert_relative_eq!(positive.std, 3.960744879438715, epsilon = 1e-12);
+    assert_relative_eq!(positive.skew, 1.0456200510281535, epsilon = 1e-12);
+    assert_relative_eq!(positive.kurtosis, 2.250710306185616, epsilon = 1e-12);
 
     let negative = stats_for(vec![-10.0, 0.0, 1.0, 2.0]);
-    assert_eq!(negative.std, 4.815340071064556);
-    assert_eq!(negative.skew, -1.0806098772534487);
-    assert_eq!(negative.kurtosis, 2.276916035193002);
+    assert_relative_eq!(negative.std, 4.815340071064556, epsilon = 1e-12);
+    assert_relative_eq!(negative.skew, -1.0806098772534487, epsilon = 1e-12);
+    assert_relative_eq!(negative.kurtosis, 2.276916035193002, epsilon = 1e-12);
 }
