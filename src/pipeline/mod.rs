@@ -436,6 +436,11 @@ impl FeatureNamesOut for Pipeline {
             names = transformer
                 .feature_names_out(&names)
                 .map_err(|e| wrap_step_error(e, i, name, "feature_names_out"))?;
+            if names.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "Pipeline: step {i} ('{name}') failed during feature_names_out: returned 0 columns."
+                )));
+            }
         }
         Ok(names)
     }
