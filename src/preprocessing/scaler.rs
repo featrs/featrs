@@ -380,10 +380,10 @@ impl MinMaxScaler {
 
     /// Set the output feature range (default `(0.0, 1.0)`).
     ///
-    /// The minimum must be smaller than the maximum; [`Fit::fit`] rejects
-    /// any other range. A range set after `fit` is only used by the next
-    /// `fit`: `transform` and `inverse_transform` keep the range the scaler
-    /// was fitted with.
+    /// The minimum must be smaller than the maximum and their difference
+    /// must be finite; [`Fit::fit`] rejects any other range. A range set
+    /// after `fit` is only used by the next `fit`: `transform` and
+    /// `inverse_transform` keep the range the scaler was fitted with.
     pub fn feature_range(mut self, range: (f64, f64)) -> Self {
         self.feature_range = range;
         self
@@ -474,7 +474,18 @@ impl Fit<DataFrame> for MinMaxScaler {
                 )));
             }
 
-            let scale = (r_max - r_min) / span;
+            let scale = range_width / span;
+            // A finite width over a tiny span can still overflow the scale
+            // (e.g. `1e308 / 1e-15`): storing it would map the column
+            // minimum to NaN, the same failure as an overflowing width.
+            if scale.is_infinite() {
+                return Err(Error::InvalidInput(format!(
+                    "MinMaxScaler: column '{}' scale overflowed or is not finite \
+                     for feature_range ({}, {}). The feature range is too wide \
+                     for the column span to represent as an f64 scale.",
+                    name, r_min, r_max
+                )));
+            }
             params.push(MinMaxParam {
                 name: name.clone(),
                 min: col_min,
@@ -1505,6 +1516,30 @@ mod tests {
                 "a rejected range must leave the scaler unfitted"
             );
         }
+    }
+
+    /// A finite feature range can still overflow the stored scale when the
+    /// column span is tiny: `1e308 / 1e-15` is infinite, which would map the
+    /// column minimum to NaN. Such a combination is rejected at fit.
+    #[test]
+    fn test_minmax_scaler_feature_range_scale_overflow() {
+        let x = Column::from(Series::new("x".into(), &[0.0f64, 1e-15]));
+        let df = DataFrame::new(2, vec![x]).unwrap();
+
+        let mut scaler = MinMaxScaler::new().feature_range((0.0, 1e308));
+        let err = scaler.fit(df).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(_)),
+            "overflowing scale must be InvalidInput, got {err}"
+        );
+        assert!(
+            err.to_string().contains("feature_range"),
+            "error should name feature_range, got {err}"
+        );
+        assert!(
+            !scaler.fitted,
+            "a rejected scale must leave the scaler unfitted"
+        );
     }
 
     #[test]
