@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which transformed every intermediate step twice. Output, errors, and the
   fitted state are unchanged. Code that is generic over `FitTransform` still
   uses the trait default (#389).
+- `CachedPipeline` has an inherent `fit_transform` that fits and transforms in
+  one pass, so each step's `transform` runs once instead of twice. Output,
+  errors, fitted state, and the cache contents afterwards match `fit(x)`
+  followed by `transform(x)`; the pass clears the cache like `fit` does and
+  repopulates it with the frames it produced. Code that is generic over
+  `FitTransform` still uses the trait default (#389).
 
 ### Changed (breaking)
 
