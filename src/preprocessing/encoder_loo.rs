@@ -90,12 +90,14 @@ use std::collections::HashMap;
 ///   category (equivalent to the full-sample mean if no others contribute).
 /// - `alpha` must be finite and non-negative; `fit` returns
 ///   [`Error::InvalidInput`] otherwise.
-/// - All statistics are accumulated as running means (never raw sums), so
-///   very large target values (e.g. `f64::MAX`) do not overflow to infinity.
-///   This includes mixed-sign extremes such as `[f64::MAX, -f64::MAX]` (whose
-///   mean is `0.0`): the running-mean update never relies on the raw difference
-///   of two opposite-sign extreme values, so such a column is accepted instead
-///   of being rejected as non-finite.
+/// - All statistics are accumulated with Neumaier-compensated sums in
+///   power-of-two scaled units, so very large target values (e.g. `f64::MAX`)
+///   cannot overflow a raw sum and small residuals survive when large targets
+///   cancel. This includes mixed-sign extremes such as `[f64::MAX, -f64::MAX]`
+///   (whose mean is `0.0`), which are accepted instead of being rejected as
+///   non-finite. The scale depends only on the row count, so a row's own value
+///   — including a null or non-finite one — never changes the units used to
+///   encode it.
 ///
 /// # Example
 ///
