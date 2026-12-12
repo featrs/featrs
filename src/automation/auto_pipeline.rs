@@ -851,7 +851,7 @@ fn target_encoder_step(
             "AutoPipeline.fit: target encoding requires the configured target column.".to_string(),
         )
     })?;
-    let target_series = y
+    let original_target = y
         .columns()
         .first()
         .ok_or_else(|| {
@@ -859,13 +859,29 @@ fn target_encoder_step(
                 "AutoPipeline.fit: target encoding requires a non-empty target.".to_string(),
             )
         })?
-        .as_materialized_series()
-        .cast(&DataType::Float64)
-        .map_err(|error| {
-            Error::InvalidInput(format!(
-                "AutoPipeline.fit: the target must be numeric for target encoding: {error}"
-            ))
-        })?;
+        .as_materialized_series();
+    let target_series = original_target.cast(&DataType::Float64).map_err(|error| {
+        Error::InvalidInput(format!(
+            "AutoPipeline.fit: the target must be numeric for target encoding: {error}"
+        ))
+    })?;
+    // Keep the established numeric encoding for labels that remain distinct.
+    // Reject a lossy cast instead of silently turning two classes into one.
+    if original_target.dtype().is_integer() {
+        let count = |series: &Series| {
+            series.drop_nulls().n_unique().map_err(|error| {
+                Error::Computation(format!(
+                    "AutoPipeline.fit: failed to count target classes for target encoding: {error}"
+                ))
+            })
+        };
+        if count(original_target)? != count(&target_series)? {
+            return Err(Error::InvalidInput(
+                "AutoPipeline.fit: distinct target classes collapse when converted to Float64 for target encoding."
+                    .to_string(),
+            ));
+        }
+    }
     let target_frame =
         DataFrame::new(y.height(), vec![Column::from(target_series)]).map_err(|error| {
             Error::Computation(format!(
