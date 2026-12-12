@@ -40,15 +40,11 @@
 //!
 //! # Name collisions
 //!
-//! Generated names use the `_div_` separator (e.g. `a_div_b`). If an input
-//! column already carries a generated name — for example the input already
-//! contains a column literally named `a_div_b` — [`transform`](Transform::transform)
-//! returns [`Error::InvalidInput`] instead of silently overwriting it.
-//! Similarly, input column names that themselves contain `_div_` (e.g.
-//! `p_div_q`) can make two distinct pairs produce the same generated name;
-//! that is also rejected. Rename such columns before fitting.
-
-use std::collections::HashSet;
+//! Generated names use the `_div_` separator (e.g. `a_div_b`).
+//! [`fit`](Fit::fit) returns [`Error::InvalidInput`] if a generated name
+//! matches an input column or another generated name. Rename the conflicting
+//! columns before fitting. [`transform`](Transform::transform) also checks
+//! for collisions against the input it receives.
 
 use polars::prelude::*;
 
@@ -58,15 +54,12 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_term_count, pair_count, require_f64_columns, series_div,
+    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, pair_count,
+    require_f64_columns, series_div,
 };
 
 /// Suffix inserted between the two source column names to form a ratio
 /// column name (e.g. `a_div_b`).
-///
-/// Note: if an input column name itself contains `_div_`, generated names
-/// may be ambiguous and are rejected at transform time. Rename such inputs
-/// before fitting.
 const NAME_SEP: &str = "_div_";
 
 /// Create ratio features (`a / b`) from pairs of numeric columns.
@@ -192,16 +185,25 @@ impl RatioFeatures {
         )
     }
 
-    /// The `(i, j)` index pairs into the fitted column list, in output order:
+    /// The source column names and generated name for each pair, in output order:
     /// `j > i`, each followed by its reciprocal `(j, i)` when enabled.
-    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let n = self.fitted_columns.len();
-        (0..n).flat_map(move |i| {
-            (i + 1..n).flat_map(move |j| {
-                let reciprocal = self.include_reciprocal.then_some((j, i));
-                std::iter::once((i, j)).chain(reciprocal)
+    fn named_pairs<'a>(
+        &'a self,
+        columns: &'a [String],
+    ) -> impl Iterator<Item = (&'a str, &'a str, String)> + 'a {
+        let n = columns.len();
+        (0..n)
+            .flat_map(move |i| {
+                (i + 1..n).flat_map(move |j| {
+                    let reciprocal = self.include_reciprocal.then_some((j, i));
+                    std::iter::once((i, j)).chain(reciprocal)
+                })
             })
-        })
+            .map(|(i, j)| {
+                let left = columns[i].as_str();
+                let right = columns[j].as_str();
+                (left, right, format!("{left}{NAME_SEP}{right}"))
+            })
     }
 }
 
@@ -260,6 +262,11 @@ impl Fit<DataFrame> for RatioFeatures {
         fitted.sort();
         fitted.dedup();
         self.check_term_budget(fitted.len())?;
+        check_generated_name_collisions(
+            &x,
+            self.named_pairs(&fitted).map(|(_, _, name)| name),
+            "RatioFeatures.fit",
+        )?;
         self.fitted_columns = fitted;
         self.fitted = true;
         Ok(())
@@ -300,37 +307,16 @@ impl Transform<DataFrame> for RatioFeatures {
         }
         self.check_term_budget(n)?;
 
-        // Reject name collisions up front: `DataFrame::with_column` silently
-        // REPLACES an existing column with the same name, so without this
-        // check a collision would silently destroy input data. The `used`
-        // set starts with the input columns and also catches two distinct
-        // pairs that produce the same generated name (possible when input
-        // names contain `_div_`).
-        let mut used: HashSet<String> = out
-            .get_column_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for (i, j) in self.pairs() {
-            let out_name = format!(
-                "{}{}{}",
-                self.fitted_columns[i], NAME_SEP, self.fitted_columns[j]
-            );
-            if !used.insert(out_name.clone()) {
-                return Err(Error::InvalidInput(format!(
-                    "{who}.transform: generated column '{out_name}' collides with an \
-                     existing input column or a previously generated column. Rename the \
-                     conflicting column(s) or choose different column names."
-                )));
-            }
-        }
+        check_generated_name_collisions(
+            &out,
+            self.named_pairs(&self.fitted_columns)
+                .map(|(_, _, name)| name),
+            "RatioFeatures.transform",
+        )?;
 
-        for (i, j) in self.pairs() {
-            let name_i = &self.fitted_columns[i];
-            let name_j = &self.fitted_columns[j];
-
+        for (name_i, name_j, out_name) in self.named_pairs(&self.fitted_columns) {
             let s_i = out
-                .column(name_i.as_str())
+                .column(name_i)
                 .map_err(|e| {
                     Error::InvalidInput(format!(
                         "{who}.transform: column '{name_i}' not found. The transformer was \
@@ -340,7 +326,7 @@ impl Transform<DataFrame> for RatioFeatures {
                 })?
                 .as_materialized_series();
             let s_j = out
-                .column(name_j.as_str())
+                .column(name_j)
                 .map_err(|e| {
                     Error::InvalidInput(format!(
                         "{who}.transform: column '{name_j}' not found. The transformer was \
@@ -351,7 +337,6 @@ impl Transform<DataFrame> for RatioFeatures {
                 .as_materialized_series();
 
             let mut ratio = series_div(s_i, s_j, self.epsilon, who)?;
-            let out_name = format!("{name_i}{NAME_SEP}{name_j}");
             ratio.rename(out_name.as_str().into());
 
             out.with_column(ratio.into())
@@ -369,13 +354,8 @@ impl FeatureNamesOut for RatioFeatures {
         ensure_required_present(input_columns, &self.fitted_columns, "RatioFeatures")?;
         self.check_term_budget(self.fitted_columns.len())?;
         let generated: Vec<String> = self
-            .pairs()
-            .map(|(i, j)| {
-                format!(
-                    "{}{}{}",
-                    self.fitted_columns[i], NAME_SEP, self.fitted_columns[j]
-                )
-            })
+            .named_pairs(&self.fitted_columns)
+            .map(|(_, _, name)| name)
             .collect();
         ensure_generated_fresh(input_columns, &generated, "RatioFeatures")?;
         Ok(with_generated_names(input_columns, generated))
@@ -660,7 +640,38 @@ mod tests {
     }
 
     #[test]
-    fn test_ratio_name_collision_errors() {
+    fn test_ratio_fit_rejects_input_name_collision() {
+        let clean = make_two_col_df();
+        let mut colliding = clean.clone();
+        colliding
+            .with_column(Series::new("a_div_b".into(), &[7.0_f64, 8.0, 9.0]).into())
+            .unwrap();
+
+        let mut rf = RatioFeatures::new();
+        rf.fit(clean.clone()).unwrap();
+        let err = rf.fit(colliding).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(msg) if msg.contains("RatioFeatures.fit: generated column 'a_div_b'"))
+        );
+        assert!(matches!(rf.transform(clean), Err(Error::NotFitted(_))));
+    }
+
+    #[test]
+    fn test_ratio_fit_rejects_reciprocal_name_collision() {
+        let mut df = make_two_col_df();
+        df.with_column(Series::new("b_div_a".into(), ["u", "v", "w"]).into())
+            .unwrap();
+
+        RatioFeatures::new().fit(df.clone()).unwrap();
+        let err = RatioFeatures::new()
+            .include_reciprocal(true)
+            .fit(df)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(msg) if msg.contains("'b_div_a'")));
+    }
+
+    #[test]
+    fn test_ratio_transform_rejects_input_name_collision() {
         // Input already contains a column literally named a_div_b.
         let a = Column::from(Series::new("a".into(), &[1.0_f64, 2.0, 3.0]));
         let b = Column::from(Series::new("b".into(), &[4.0_f64, 5.0, 6.0]));
@@ -668,7 +679,7 @@ mod tests {
         let df = DataFrame::new(3, vec![a, b, clash]).unwrap();
 
         let mut rf = RatioFeatures::new().columns(&["a", "b"]);
-        rf.fit(df.clone()).unwrap();
+        rf.fit(make_two_col_df()).unwrap();
         let err = rf.transform(df).unwrap_err();
         assert!(
             matches!(err, Error::InvalidInput(_)),
@@ -698,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ratio_generated_name_collision_errors() {
+    fn test_ratio_fit_rejects_generated_name_collision() {
         // Two distinct pairs produce the same generated name because the
         // input names contain the separator: (a, b_div_c) and (a_div_b, c)
         // both map to a_div_b_div_c. Must error, not overwrite.
@@ -710,8 +721,7 @@ mod tests {
 
         // fitted lexicographic: [a, a_div_b, b_div_c, c]
         let mut rf = RatioFeatures::new().columns(&["a", "a_div_b", "b_div_c", "c"]);
-        rf.fit(df.clone()).unwrap();
-        let err = rf.transform(df).unwrap_err();
+        let err = rf.fit(df).unwrap_err();
         assert!(
             matches!(err, Error::InvalidInput(_)),
             "generated-vs-generated name collision must error"
