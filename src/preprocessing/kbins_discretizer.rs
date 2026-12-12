@@ -210,7 +210,15 @@ fn uniform_edges(sorted: &[f64], k: usize) -> Vec<f64> {
     let max = sorted[sorted.len() - 1];
     let span = max - min;
     let mut edges: Vec<f64> = (0..=k)
-        .map(|i| min + span * (i as f64) / (k as f64))
+        .map(|i| {
+            let t = i as f64 / k as f64;
+            if span.is_finite() {
+                min + span * (i as f64) / (k as f64)
+            } else {
+                // A finite column whose span overflows: the weighted form stays finite.
+                min * (1.0 - t) + max * t
+            }
+        })
         .collect();
     // Pin the endpoints so the last edge is exactly the observed maximum
     // (`span * k / k` does not always round back to `span`).
@@ -243,7 +251,13 @@ fn edges_from_centers(values: &[f64], centers: &[f64]) -> Vec<f64> {
     let mut edges = Vec::with_capacity(centers.len() + 1);
     edges.push(min);
     for pair in centers.windows(2) {
-        edges.push((pair[0] + pair[1]) / 2.0);
+        let mid = (pair[0] + pair[1]) / 2.0;
+        // Halve first when the sum of two finite centers overflows.
+        edges.push(if mid.is_finite() {
+            mid
+        } else {
+            pair[0] / 2.0 + pair[1] / 2.0
+        });
     }
     edges.push(max);
     edges
@@ -284,9 +298,17 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
         let mut changed = iter == 0;
         for (i, &v) in values.iter().enumerate() {
             let mut best = 0;
-            let mut best_d = f64::INFINITY;
+            let mut best_d = (true, f64::INFINITY);
             for (ci, &c) in centers.iter().enumerate() {
-                let d = (v - c).abs();
+                // Exact distance when finite. When `v - c` overflows, compare halved
+                // distances instead, ranked after every finite one (halving would
+                // round subnormals, so it is only the fallback).
+                let full = (v - c).abs();
+                let d = if full.is_finite() {
+                    (false, full)
+                } else {
+                    (true, (v / 2.0 - c / 2.0).abs())
+                };
                 if d < best_d {
                     best_d = d;
                     best = ci;
@@ -308,8 +330,22 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
             counts[assignment[i]] += 1;
         }
         for (ci, c) in centers.iter_mut().enumerate() {
-            if counts[ci] > 0 {
-                *c = sums[ci] / counts[ci] as f64;
+            if counts[ci] == 0 {
+                continue;
+            }
+            *c = sums[ci] / counts[ci] as f64;
+            if !c.is_finite() {
+                // The sum of finite values overflowed: take the mean as a running
+                // convex combination, which stays finite.
+                let mut mean = 0.0;
+                let mut n = 0.0;
+                for (i, &v) in values.iter().enumerate() {
+                    if assignment[i] == ci {
+                        n += 1.0;
+                        mean = mean * ((n - 1.0) / n) + v / n;
+                    }
+                }
+                *c = mean;
             }
         }
     }
@@ -1033,5 +1069,51 @@ mod tests {
     fn test_effective_bins_none_before_fit() {
         let kb = KBinsDiscretizer::new().n_bins(3);
         assert_eq!(kb.effective_bins("x"), None);
+    }
+
+    #[test]
+    fn test_uniform_edges_for_a_span_beyond_f64_max() {
+        // Issue #285: max - min overflowed, every interior edge was NaN and every value fell
+        // in bin 0. Edges are now -1.5e308, -0.9e308, -0.3e308, 0.3e308, 0.9e308, 1.5e308.
+        let x = make_df(&[-1.5e308, -0.5e308, 0.0, 1e308, 1.5e308]);
+        let mut bins = KBinsDiscretizer::new().encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let out = bins.transform(x).unwrap();
+        assert_eq!(
+            col_vals(&out, "x"),
+            [Some(0.0), Some(1.0), Some(2.0), Some(4.0), Some(4.0)]
+        );
+        assert_eq!(bins.effective_bins("x"), Some(5));
+    }
+
+    #[test]
+    fn test_kmeans_compares_subnormal_distances_without_halving() {
+        // Halving 2^-1074-scale values rounds them; the edge between centers 0 and
+        // (bits 2 + bits 3) / 2 must stay at bits 1, so a value with bits 1 is in bin 1.
+        let bits = |b: &[u64]| make_df(&b.iter().map(|&b| f64::from_bits(b)).collect::<Vec<_>>());
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(2)
+            .strategy(BinStrategy::KMeans)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(bits(&[0, 2, 3])).unwrap();
+        let out = bins.transform(bits(&[0, 1, 3])).unwrap();
+        assert_eq!(col_vals(&out, "x"), [Some(0.0), Some(1.0), Some(1.0)]);
+    }
+
+    #[test]
+    fn test_kmeans_separates_clusters_beyond_f64_max() {
+        // Issue #285: centroid sums and distances overflowed and every value fell in bin 0.
+        let x = make_df(&[-1.5e308, -1.4e308, -1.3e308, 1.3e308, 1.4e308, 1.5e308]);
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(2)
+            .strategy(BinStrategy::KMeans)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let out = bins.transform(x).unwrap();
+        let zero_one = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0].map(Some);
+        assert_eq!(col_vals(&out, "x"), zero_one);
+        // Centers -1.4e308 and 1.4e308 meet at a finite midpoint, so 0 is in the upper bin.
+        let probe = bins.transform(make_df(&[-1.0, 0.0])).unwrap();
+        assert_eq!(col_vals(&probe, "x"), [Some(0.0), Some(1.0)]);
     }
 }
