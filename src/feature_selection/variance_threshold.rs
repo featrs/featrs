@@ -200,15 +200,17 @@ impl FeatureNamesOut for VarianceThreshold {
 /// squared deviations use Neumaier-compensated summation, so a large number of
 /// terms does not accumulate rounding either.
 fn population_variance(ca: &ChunkedArray<Float64Type>) -> Option<f64> {
-    let n = ca.len();
-    if n < 2 {
-        return None;
-    }
     let mut values = ca.iter().flatten();
     let origin = values.next()?;
     let shifted: Vec<f64> = std::iter::once(0.0)
         .chain(values.map(|v| v - origin))
         .collect();
+    // Count the values actually shifted in, not `ca.len()`: `flatten()`
+    // skips any nulls, so the two differ if a null ever reaches here.
+    let n = shifted.len();
+    if n < 2 {
+        return None;
+    }
 
     let mean = compensated_sum(shifted.iter().copied()) / n as f64;
     let squared_deviations = shifted.iter().map(|v| {
@@ -377,9 +379,11 @@ mod tests {
             assert_eq!(out.get_column_names(), ["b"], "pair {pair:?}");
 
             let mut below = VarianceThreshold::new(0.24);
-            below
-                .fit(DataFrame::new(2, vec![Column::from(Series::new("a".into(), &pair))]).unwrap())
-                .unwrap();
+            let single =
+                DataFrame::new(2, vec![Column::from(Series::new("a".into(), &pair))]).unwrap();
+            below.fit(single.clone()).unwrap();
+            let kept = below.transform(single).unwrap();
+            assert_eq!(kept.get_column_names(), ["a"], "pair {pair:?}");
         }
     }
 
