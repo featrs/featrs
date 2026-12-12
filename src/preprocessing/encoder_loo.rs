@@ -274,14 +274,11 @@ impl Default for LeaveOneOutEncoder {
 
 /// Compute `(a - b) / n` for finite `a` and `b` without overflowing.
 ///
-/// The running-mean update `mean += (v - mean) / n` and the leave-one-out
-/// base `mean + (mean - y_i) / n_excl` both need this quantity. The raw
-/// difference `a - b` overflows to infinity when the operands are extreme and
-/// of opposite sign (e.g. `f64::MAX - -f64::MAX`) even though the scaled
-/// result is representable. The direct form is used whenever it is finite, so
-/// ordinary inputs take exactly the same arithmetic path as before; only an
-/// overflowing difference falls back to scaling each operand first, where
-/// `|a / n| + |b / n| <= f64::MAX` for `n >= 2`.
+/// Retained for numerical-stability tests and local arithmetic where a
+/// difference of two means is needed. The encoder's fitted means use
+/// compensated sums instead of incremental updates so the result does not
+/// depend on row order.
+#[cfg(test)]
 fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
     let direct = (a - b) / n;
     if direct.is_finite() {
@@ -289,6 +286,30 @@ fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
     } else {
         a / n - b / n
     }
+}
+
+/// Mean of usable (non-null, finite) values using a Neumaier-compensated sum
+/// with power-of-two scaling. This preserves small residuals when large
+/// targets cancel and does not depend on row order.
+fn compensated_mean(values: &[Option<f64>]) -> (f64, u64) {
+    let scale = 2.0 * values.len().max(1).next_power_of_two() as f64;
+    let mut sum = 0.0_f64;
+    let mut correction = 0.0_f64;
+    let mut tiny_sum = 0.0_f64;
+    let mut n = 0u64;
+    for v in values.iter().flatten().filter(|v| v.is_finite()) {
+        if v.abs() < f64::MIN_POSITIVE * scale {
+            tiny_sum += *v;
+        } else {
+            compensated_add(&mut sum, &mut correction, *v / scale);
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return (0.0, 0);
+    }
+    let mean = ((sum + correction) / n as f64) * scale + tiny_sum / n as f64;
+    (mean.clamp(-f64::MAX, f64::MAX), n)
 }
 
 /// Add `value` to the Neumaier-compensated sum `(sum, correction)`.
@@ -405,20 +426,12 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             ))
         })?;
 
-        // Global target mean over all usable (non-null, finite) rows,
-        // accumulated incrementally so running sums of very large target
-        // values cannot overflow to infinity. The update goes through
-        // `scaled_difference` so opposite-sign extremes (`f64::MAX` after
-        // `-f64::MAX`) do not overflow in `v - global_mean` either.
+        // Global target mean over all usable (non-null, finite) rows.
+        // Use a compensated (Neumaier) sum with power-of-two scaling so
+        // extreme/cancelling targets (e.g. [1e16, -1e16, 1.0]) do not lose the
+        // small residual and the result does not depend on row order.
         let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
-        let mut global_mean = 0.0;
-        let mut global_n = 0u64;
-        for opt in &y_vals {
-            if let Some(v) = opt.filter(|v| v.is_finite()) {
-                global_n += 1;
-                global_mean += scaled_difference(v, global_mean, global_n as f64);
-            }
-        }
+        let (global_mean, global_n) = compensated_mean(&y_vals);
         if global_n == 0 {
             return Err(Error::InvalidInput(
                 "LeaveOneOutEncoder.fit: target column contains no non-null, non-NaN values. \
@@ -463,21 +476,29 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                 ))
             })?;
 
-            // Per-category running mean and count over usable (finite,
-            // non-null) target rows, accumulated incrementally so large
-            // targets cannot overflow a sum (see `scaled_difference` for the
-            // mixed-sign case).
-            let mut stats: HashMap<String, (f64, u64)> = HashMap::new();
-            for (opt_cat, opt_y) in ca.iter().zip(y_vals.iter()) {
+            // Per-category compensated means over usable (finite, non-null)
+            // target rows. Compensated sums preserve small residuals when
+            // large targets cancel and keep the result independent of row
+            // order.
+            let keys: Vec<Option<&str>> = ca.iter().collect();
+            let mut cat_sums: HashMap<String, (f64, f64, f64, u64)> = HashMap::new();
+            let scale = 2.0 * y_vals.len().max(1).next_power_of_two() as f64;
+            for (opt_cat, opt_y) in keys.iter().zip(y_vals.iter()) {
                 let (Some(cat), Some(v)) = (opt_cat, opt_y) else {
                     continue;
                 };
                 if !v.is_finite() {
                     continue;
                 }
-                let (mean, n) = stats.entry(cat.to_string()).or_insert((0.0, 0u64));
-                *n += 1;
-                *mean += scaled_difference(*v, *mean, *n as f64);
+                let entry = cat_sums
+                    .entry((*cat).to_string())
+                    .or_insert((0.0, 0.0, 0.0, 0u64));
+                if v.abs() < f64::MIN_POSITIVE * scale {
+                    entry.2 += *v;
+                } else {
+                    compensated_add(&mut entry.0, &mut entry.1, *v / scale);
+                }
+                entry.3 += 1;
             }
 
             // Full-sample per-category means, used at transform time for data
@@ -485,9 +506,11 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // A String column with no usable (finite, non-null) target rows
             // still gets registered with an empty mapping so its output is
             // consistently `Float64` (non-null values -> global mean).
-            let mapping: HashMap<String, f64> = stats
+            let mapping: HashMap<String, f64> = cat_sums
                 .iter()
-                .map(|(c, (mean, n))| {
+                .map(|(c, (sum, correction, tiny_sum, n))| {
+                    let mean = (((*sum + *correction) / *n as f64) * scale + *tiny_sum / *n as f64)
+                        .clamp(-f64::MAX, f64::MAX);
                     // encoded = (n * mean + alpha * global_mean) / (n + alpha),
                     // expressed as a convex combination so it cannot overflow
                     // for finite inputs.
@@ -1631,6 +1654,34 @@ mod tests {
         match enc.transform_unseen(x) {
             Err(Error::NotFitted(_)) => {}
             other => panic!("expected NotFitted, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn test_unseen_mean_stable_under_target_reordering() {
+        // Regression for issue #504: extreme cancelling targets must not make
+        // the full-sample mean depend on row order.
+        let x = DataFrame::new(
+            3,
+            vec![Column::from(Series::new("city".into(), &["a", "a", "a"]))],
+        )
+        .unwrap();
+        let new = DataFrame::new(
+            2,
+            vec![Column::from(Series::new("city".into(), &["a", "b"]))],
+        )
+        .unwrap();
+        for values in [[1e16_f64, -1e16, 1.0], [1e16, 1.0, -1e16]] {
+            let mut enc = LeaveOneOutEncoder::new();
+            enc.fit(
+                x.clone(),
+                DataFrame::new(3, vec![Column::from(Series::new("y".into(), &values))]).unwrap(),
+            )
+            .unwrap();
+            let out = enc.transform_unseen(new.clone()).unwrap();
+            let v = out.column("city").unwrap().f64().unwrap();
+            assert_relative_eq!(v.get(0).unwrap(), 1.0 / 3.0, epsilon = 1e-9);
+            assert_relative_eq!(v.get(1).unwrap(), 1.0 / 3.0, epsilon = 1e-9);
         }
     }
 }
