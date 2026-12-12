@@ -3,7 +3,7 @@
 //! [`RollingAggregator`] computes rolling mean, std, min, max, sum
 //! over a fixed window. Analogous to `df.rolling()` in pandas.
 
-use super::statistics::{window_mean, window_std_dev};
+use super::statistics::{window_mean, window_std_dev, window_sum};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -90,7 +90,7 @@ impl RollingAggregator {
                     } else {
                         match self.function {
                             RollingFn::Mean => Some(window_mean(window)),
-                            RollingFn::Sum => Some(window.iter().flatten().copied().sum()),
+                            RollingFn::Sum => Some(window_sum(window)),
                             // NaN values are ignored for Min and Max, matching
                             // `ExpandingAggregator`. A window whose values are
                             // all NaN therefore yields NaN, not the former
@@ -334,6 +334,40 @@ mod tests {
         assert_eq!(mean(f64::INFINITY, 1.0), f64::INFINITY);
         assert_eq!(mean(f64::NEG_INFINITY, 1e300), f64::NEG_INFINITY);
         assert!(mean(f64::INFINITY, f64::NEG_INFINITY).is_nan());
+    }
+
+    #[test]
+    fn test_rolling_sum_keeps_the_residual_and_survives_overflow() {
+        let sum = |vals: &[Option<f64>], window: usize| {
+            let col = Column::from(Series::new("x".into(), vals));
+            let df = DataFrame::new(vals.len(), vec![col]).unwrap();
+            let mut r = RollingAggregator::new(&["x"], window, RollingFn::Sum);
+            r.fit(df.clone()).unwrap();
+            let out = r.transform(df).unwrap();
+            out.column(&format!("x_sum_{window}"))
+                .unwrap()
+                .f64()
+                .unwrap()
+                .get(window - 1)
+        };
+        // The residual survives a full window; the plain sum rounds it away.
+        assert_eq!(sum(&[Some(1e16), Some(1.0), Some(-1e16)], 3), Some(1.0));
+        // An exact total above f64::MAX is a genuine infinity, not a clamped value.
+        let max = f64::MAX;
+        assert_eq!(sum(&[Some(max), Some(max)], 2), Some(f64::INFINITY));
+        // The rescaling path recovers the finite total of a cancelling window.
+        assert_eq!(sum(&[Some(max), Some(max), Some(-max)], 3), Some(max));
+        // Non-finite inputs still propagate as a plain sum would.
+        assert_eq!(
+            sum(&[Some(f64::INFINITY), Some(1.0)], 2),
+            Some(f64::INFINITY)
+        );
+        assert!(
+            sum(&[Some(f64::INFINITY), Some(f64::NEG_INFINITY)], 2)
+                .unwrap()
+                .is_nan()
+        );
+        assert!(sum(&[Some(f64::NAN), Some(1.0)], 2).unwrap().is_nan());
     }
 
     #[test]
