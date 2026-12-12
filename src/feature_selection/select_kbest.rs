@@ -41,6 +41,7 @@ pub trait ScoreFunction: Send + Sync {
 /// observed class has just one row, the F-statistic is undefined and the
 /// feature scores zero. Deviations outside the finite `f64` range are rejected
 /// with [`Error::InvalidInput`]; center or scale the feature before scoring.
+/// A target containing NaN or infinity is rejected the same way.
 ///
 /// Requires the target column to be [`Float64`](DataType::Float64).
 pub struct FClassif;
@@ -69,6 +70,13 @@ impl ScoreFunction for FClassif {
             ))
         })?;
         let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
+        if y_vals.iter().flatten().any(|target| !target.is_finite()) {
+            return Err(Error::InvalidInput(format!(
+                "FClassif: target column '{}' contains non-finite values (NaN or \
+                 infinity); class labels must be finite. Impute or drop those rows first.",
+                y.name()
+            )));
+        }
         let mut classes: Vec<f64> = y_ca.iter().flatten().collect();
         classes.sort_by(|a, b| a.total_cmp(b));
         classes.dedup();
@@ -627,6 +635,23 @@ mod tests {
         let noise_score = scores.iter().find(|(name, _)| name == "noise").unwrap().1;
         assert!(linear_score.is_finite(), "linear scored {linear_score}");
         assert!(linear_score > noise_score);
+    }
+
+    #[test]
+    fn test_f_classif_rejects_non_finite_targets() {
+        // A NaN or infinite target never matches any class under the epsilon
+        // comparison, which left an empty group and an index panic.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let signal = Column::from(Series::new("signal".into(), &[0.0f64, 1.0, 2.0, 3.0]));
+            let target = Column::from(Series::new("t".into(), &[0.0f64, 0.0, 1.0, bad]));
+            let features = DataFrame::new(4, vec![signal]).unwrap();
+
+            let err = FClassif.score(&features, &target).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(ref msg) if msg.contains("non-finite")),
+                "expected InvalidInput for {bad}, got {err:?}"
+            );
+        }
     }
 
     #[test]
