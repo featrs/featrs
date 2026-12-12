@@ -4,7 +4,7 @@
 //! deviation over a growing window: at each row `i` the statistic is
 //! computed over all rows `0..=i`. Analogous to `df.expanding()` in pandas.
 
-use super::statistics::RunningStdDev;
+use super::statistics::{RunningStdDev, RunningSum};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present, with_generated_names};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -99,10 +99,9 @@ impl ExpandingAggregator {
             .f64()
             .map_err(|_| Error::InvalidInput("column must be f64".into()))?;
         let mut seen: usize = 0;
-        let mut sum = 0.0_f64;
+        let mut sum = RunningSum::new();
         let mut min: Option<f64> = None;
         let mut max: Option<f64> = None;
-        let mut mean = 0.0_f64;
         let mut std_dev = RunningStdDev::new();
 
         let mut out: Vec<Option<f64>> = Vec::with_capacity(ca.len());
@@ -116,17 +115,9 @@ impl ExpandingAggregator {
                     ExpandingFn::Max => {
                         max = Some(max.map_or(x, |cur| cur.max(x)));
                     }
-                    ExpandingFn::Mean => {
-                        let delta = x - mean;
-                        let count = seen as f64;
-                        mean = if delta.is_infinite() && x.is_finite() && mean.is_finite() {
-                            // The weighted terms fit even when the difference overflows.
-                            mean / (count / (count - 1.0)) + x / count
-                        } else {
-                            mean + delta / count
-                        };
-                    }
-                    ExpandingFn::Sum => sum += x,
+                    // Mean and sum share one compensated accumulator, so the mean
+                    // keeps a contribution that the running total would round away.
+                    ExpandingFn::Mean | ExpandingFn::Sum => sum.push(x),
                     ExpandingFn::Std => std_dev.push(x, seen),
                 }
             }
@@ -135,8 +126,8 @@ impl ExpandingAggregator {
                 None => None,
                 Some(_) if seen < self.min_periods => None,
                 Some(_) => match self.function {
-                    ExpandingFn::Mean => Some(mean),
-                    ExpandingFn::Sum => Some(sum),
+                    ExpandingFn::Mean => Some(sum.mean(seen)),
+                    ExpandingFn::Sum => Some(sum.total()),
                     ExpandingFn::Min => min,
                     ExpandingFn::Max => max,
                     ExpandingFn::Std => Some(std_dev.population_std_dev(seen)),
@@ -371,6 +362,54 @@ mod tests {
         assert_eq!(expanded.get(0), Some(3.0));
         assert_eq!(expanded.get(1), Some(3.0));
         assert_eq!(expanded.get(2), Some(3.0));
+    }
+
+    #[test]
+    fn test_expanding_sum_keeps_the_residual_and_survives_overflow() {
+        let sum_of = |vals: &[f64]| {
+            let frame = make_df(vals);
+            let mut aggregator = ExpandingAggregator::new(&["x"], ExpandingFn::Sum);
+            aggregator.fit(frame.clone()).unwrap();
+            let output = aggregator.transform(frame).unwrap();
+            output
+                .column("x_expanding_sum")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+        let max = f64::MAX;
+        assert_eq!(
+            sum_of(&[1e16, 1.0, -1e16]),
+            vec![Some(1e16), Some(1e16), Some(1.0)]
+        );
+        // The prefix total overflows; the cancelling prefix comes back finite.
+        assert_eq!(
+            sum_of(&[max, max, -max]),
+            vec![Some(max), Some(f64::INFINITY), Some(max)]
+        );
+        // Non-finite inputs still propagate as a plain sum would.
+        assert_eq!(
+            sum_of(&[f64::INFINITY, 1.0]),
+            vec![Some(f64::INFINITY), Some(f64::INFINITY)]
+        );
+        let mixed = sum_of(&[f64::INFINITY, f64::NEG_INFINITY]);
+        assert_eq!(mixed[0], Some(f64::INFINITY));
+        assert!(mixed[1].unwrap().is_nan());
+    }
+
+    #[test]
+    fn test_expanding_mean_divides_parts_that_would_overflow() {
+        let max = f64::MAX;
+        let frame = make_df(&[max, max, -max]);
+        let mut aggregator = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
+        aggregator.fit(frame.clone()).unwrap();
+        let output = aggregator.transform(frame).unwrap();
+        let mean = output.column("x_expanding_mean").unwrap().f64().unwrap();
+        assert_eq!(mean.get(0), Some(max));
+        assert_eq!(mean.get(1), Some(max));
+        assert_eq!(mean.get(2), Some(max / 3.0));
     }
 
     #[test]
