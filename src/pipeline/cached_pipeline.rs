@@ -33,12 +33,11 @@ const DEFAULT_MAX_CACHE_ENTRIES: usize = 16;
 
 /// A [`Pipeline`] that caches the output of each of its steps.
 ///
-/// The first `transform` of an input runs every step and stores each step's
-/// output; a later `transform` of an input with the same cache key returns the
-/// stored final output without touching the transformers. A cache miss — a
-/// different key, or an entry that was evicted — simply recomputes, so the
-/// output is always the one the wrapped pipeline would have produced for the
-/// input the key was computed from.
+/// On a cache miss (a new key or an evicted entry), `transform` runs every
+/// step on the current frame and caches each step's output. On a cache hit,
+/// it returns the final output computed for the original frame without
+/// running any steps. A frame with the same schema and row count hits that
+/// entry even if its values differ.
 ///
 /// # Inversion
 ///
