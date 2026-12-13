@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Changing the column selection, epsilon, or reciprocal setting of a fitted
+  `RatioFeatures`, or the interaction or bias setting of a fitted
+  `PolynomialFeatures`, now requires a fresh fit before using the new settings.
+  Reapplying equivalent settings keeps the existing fit (#281, #282, #296).
 - `CharacterNGramVectorizer::fit` under `Analyzer::CharWb` counts the padded
   characters of every word in a document before generating any n-gram. The work
   check used to run after each word and enumerate it immediately, so a short
