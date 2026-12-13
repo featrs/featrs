@@ -134,6 +134,13 @@ fn box_cox(x: f64, lambda: f64) -> f64 {
 /// not round away the magnitude of small inputs: for `|x|` below machine
 /// epsilon, `1.0 + x == 1.0`, which would collapse the result to zero.
 fn yeo_johnson(x: f64, lambda: f64) -> f64 {
+    // For subnormal `|x|` the product `lambda * ln_1p(|x|)` can round to zero
+    // and collapse the result to `±0.0`, losing sign and magnitude. Both
+    // branches are the identity to first order near zero, so return them
+    // unchanged instead.
+    if x.is_subnormal() {
+        return x;
+    }
     if x >= 0.0 {
         if lambda.abs() < 1e-10 {
             x.ln_1p()
@@ -163,6 +170,12 @@ fn box_cox_inverse(y: f64, lambda: f64) -> Option<f64> {
 /// forward transform used: `x >= 0` always maps to `y >= 0`, and `x < 0`
 /// always maps to `y < 0`.
 fn yeo_johnson_inverse(y: f64, lambda: f64) -> Option<f64> {
+    // Mirror of `yeo_johnson`: a subnormal `y` would underflow when
+    // multiplied by `lambda`, so return it unchanged (the inverse is the
+    // identity to first order near zero).
+    if y.is_subnormal() {
+        return Some(y);
+    }
     if y >= 0.0 {
         if lambda.abs() < 1e-10 {
             return Some(y.exp_m1());
@@ -609,6 +622,63 @@ mod tests {
                     "positive value not preserved in relative terms: {y:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_yeo_johnson_preserves_subnormal_values() {
+        // Regression for #501: with a negative lambda the product
+        // `lambda * ln_1p(x)` underflows to zero for subnormal `x`, which used
+        // to lose the sign and magnitude of the input.
+        let train = DataFrame::new(
+            5,
+            vec![Column::from(Series::new(
+                "x".into(),
+                &[1.0f64, 2.0, 3.0, 10.0, 50.0],
+            ))],
+        )
+        .unwrap();
+        let mut t = PowerTransformer::new().standardize(false);
+        t.fit(train).unwrap();
+
+        let tiny = f64::from_bits(1);
+        for v in [tiny, -tiny] {
+            let x = DataFrame::new(1, vec![Column::from(Series::new("x".into(), &[v]))]).unwrap();
+            let out = t.transform(x).unwrap();
+            let y = column_values(&out, "x")[0];
+            assert_eq!(
+                y.to_bits(),
+                v.to_bits(),
+                "subnormal {v:e} must pass through unchanged, got {y:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_yeo_johnson_inverse_preserves_subnormal_values() {
+        // Regression for #501: `y * lambda` underflows for subnormal `y`, so
+        // the inverse used to return `±0.0` instead of the input.
+        let train = DataFrame::new(
+            5,
+            vec![Column::from(Series::new(
+                "x".into(),
+                &[1.0f64, 2.0, 3.0, 10.0, 50.0],
+            ))],
+        )
+        .unwrap();
+        let mut t = PowerTransformer::new().standardize(false);
+        t.fit(train).unwrap();
+
+        let tiny = f64::from_bits(1);
+        for v in [tiny, -tiny] {
+            let y = DataFrame::new(1, vec![Column::from(Series::new("x".into(), &[v]))]).unwrap();
+            let out = t.inverse_transform(y).unwrap();
+            let got = column_values(&out, "x")[0];
+            assert_eq!(
+                got.to_bits(),
+                v.to_bits(),
+                "subnormal {v:e} must invert to itself, got {got:e}"
+            );
         }
     }
 
