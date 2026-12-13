@@ -258,6 +258,8 @@ impl CharacterNGramVectorizer {
     /// characters of hashing to find them. A document over the budget is
     /// rejected with [`Error::InvalidInput`] before its first n-gram is
     /// generated, so the fit stops at once instead of running for minutes.
+    /// Under [`Analyzer::CharWb`] the total covers every padded word, so a
+    /// short first word cannot let the vocabulary check run early.
     ///
     /// The budget counts occurrences, not distinct keys: a repeated n-gram
     /// inside one document spends it again, because the time is spent again.
@@ -600,17 +602,22 @@ impl Fit<DataFrame> for CharacterNGramVectorizer {
                     try_for_each_ngram(&chars, lo, hi, &mut push)?;
                 }
                 Analyzer::CharWb => {
-                    // Padded word lengths are what the enumeration walks, so
-                    // the work estimate adds those, not the raw text length.
+                    // Count every padded word before enumerating any of them.
+                    // Checking after each word let a short prefix fit the
+                    // budget, so the vocabulary limit could fire first and send
+                    // the caller to `max_terms` for a document that was already
+                    // over the work budget.
                     let mut doc_chars = 0u128;
+                    for word in text.split_whitespace() {
+                        let padded_len = word.chars().count().saturating_add(2);
+                        doc_chars = doc_chars.saturating_add(ngram_char_count(padded_len, lo, hi));
+                    }
+                    check_ngram_work(row, doc_chars, max_work)?;
                     for word in text.split_whitespace() {
                         let mut padded = Vec::with_capacity(word.chars().count() + 2);
                         padded.push(' ');
                         padded.extend(word.chars());
                         padded.push(' ');
-                        doc_chars =
-                            doc_chars.saturating_add(ngram_char_count(padded.len(), lo, hi));
-                        check_ngram_work(row, doc_chars, max_work)?;
                         try_for_each_ngram(&padded, lo, hi, &mut push)?;
                     }
                 }
