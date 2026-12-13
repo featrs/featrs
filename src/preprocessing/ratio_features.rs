@@ -518,6 +518,8 @@ mod tests {
 
         let vals = ratio_values(&out, "a_div_b");
         assert_relative_eq!(vals[0].unwrap(), 1.0, epsilon = 1e-9);
+        assert_relative_eq!(vals[1].unwrap(), 1.0, epsilon = 1e-9);
+        assert_relative_eq!(vals[2].unwrap(), 1.0, epsilon = 1e-9);
     }
 
     #[test]
