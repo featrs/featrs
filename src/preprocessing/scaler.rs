@@ -10,7 +10,7 @@ use polars::prelude::*;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, require_lazy_f64_columns};
+use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -285,7 +285,7 @@ impl TransformLazy for StandardScaler {
             "StandardScaler",
         )?;
         for p in params {
-            let scaled = (col(p.name.as_str()) - lit(p.mean)) / lit(p.std);
+            let scaled = (literal_column(&p.name) - lit(p.mean)) / lit(p.std);
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
         Ok(out)
@@ -556,7 +556,7 @@ impl TransformLazy for MinMaxScaler {
             "MinMaxScaler",
         )?;
         for p in params {
-            let scaled = ((col(p.name.as_str()) - lit(p.min)) * lit(p.scale)) + lit(p.r_min);
+            let scaled = ((literal_column(&p.name) - lit(p.min)) * lit(p.scale)) + lit(p.r_min);
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
         Ok(out)
