@@ -52,3 +52,57 @@ fn prior_weight() {
         );
     }
 }
+
+#[test]
+fn equal_extreme_targets_stay_finite() {
+    // With n = 1 and alpha = 1e-16, `n + alpha` rounds to 1, so the weights
+    // round to (1.0, 1e-16): their sum exceeds 1 and the positive prior
+    // contribution pushes the blend past f64::MAX. Both targets are finite,
+    // so fit, training transform and unseen transform must stay finite.
+    let x = df!("city" => ["a", "b"]).unwrap();
+    let y = df!("y" => [f64::MAX, f64::MAX]).unwrap();
+    for alpha in [0.0_f64, 1e-16, 1.0] {
+        let mut enc = LeaveOneOutEncoder::new().alpha(alpha);
+        enc.fit(x.clone(), y.clone()).unwrap();
+
+        let train = enc.transform(x.clone()).unwrap();
+        let train_vals: Vec<Option<f64>> = train
+            .column("city")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect();
+        assert_eq!(
+            train_vals,
+            vec![Some(f64::MAX); 2],
+            "training alpha={alpha}"
+        );
+
+        let unseen = enc.transform_unseen(x.clone()).unwrap();
+        let unseen_vals: Vec<Option<f64>> = unseen
+            .column("city")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect();
+        assert_eq!(unseen_vals, vec![Some(f64::MAX); 2], "unseen alpha={alpha}");
+    }
+
+    // Two rows in one category exercise the leave-one-out blend as well.
+    let x = df!("city" => ["a", "a"]).unwrap();
+    for alpha in [0.0_f64, 1e-16, 1.0] {
+        let mut enc = LeaveOneOutEncoder::new().alpha(alpha);
+        enc.fit(x.clone(), y.clone()).unwrap();
+        let train = enc.transform(x.clone()).unwrap();
+        let vals: Vec<Option<f64>> = train
+            .column("city")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect();
+        assert_eq!(vals, vec![Some(f64::MAX); 2], "loo blend alpha={alpha}");
+    }
+}

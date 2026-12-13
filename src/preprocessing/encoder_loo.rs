@@ -489,19 +489,21 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                 .iter()
                 .map(|(c, (mean, n))| {
                     // encoded = (n * mean + alpha * global_mean) / (n + alpha),
-                    // expressed as a convex combination so it cannot overflow
-                    // for finite inputs.
+                    // expressed as a convex combination. The prior weight is
+                    // computed directly (not as `1.0 - w`) so a tiny alpha is
+                    // not rounded away when `w` rounds to 1.0.
                     let w = *n as f64 / (*n as f64 + self.alpha);
                     let encoded = w * mean + (self.alpha / (*n as f64 + self.alpha)) * global_mean;
-                    if encoded.is_finite() {
-                        Ok((c.clone(), encoded))
-                    } else {
-                        Err(Error::InvalidInput(format!(
-                            "LeaveOneOutEncoder.fit: column '{name}' would encode to a \
-                             non-finite value for category '{c}' (n = {n}). Target values \
-                             or alpha are too large; scale the target or reduce alpha."
-                        )))
-                    }
+                    // When `n + alpha` rounds to `n` (e.g. n = 1, alpha =
+                    // 1e-16) the two weights round to a sum slightly above 1,
+                    // so the blend can round past f64::MAX even though both
+                    // inputs are finite. The exact blend is a convex
+                    // combination of the inputs, so bound it to their finite
+                    // range instead of rejecting finite targets.
+                    Ok((
+                        c.clone(),
+                        encoded.clamp(mean.min(global_mean), mean.max(global_mean)),
+                    ))
                 })
                 .collect::<Result<HashMap<String, f64>>>()?;
 
