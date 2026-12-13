@@ -30,6 +30,7 @@
 //! | [`feature_selection`] | `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` |
 //! | [`traits`] | Core `Fit`, `Transform`, `FitTransform` traits and error types |
 //! | [`time_series`] | Lag features, rolling windows, difference, cyclical encoding |
+//! | [`util`] | Helpers for finding, validating, and replacing `Float64` columns, plus default limits for feature generation |
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
