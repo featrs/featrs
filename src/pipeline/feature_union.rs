@@ -172,10 +172,10 @@ impl FeatureUnion {
 impl Default for FeatureUnion {
     /// Create an empty union with no transformers.
     ///
-    /// An empty union is not usable: [`Fit::fit`] rejects it as invalid input
-    /// and [`Transform::transform`] reports that no output columns were
-    /// produced. Prefer [`FeatureUnion::new`], which rejects the empty case up
-    /// front.
+    /// [`Fit::fit`] returns [`Error::InvalidInput`] for an empty union.
+    /// The union remains unfitted, so [`Transform::transform`] returns
+    /// [`Error::NotFitted`]. Prefer [`FeatureUnion::new`], which rejects
+    /// the empty case up front.
     fn default() -> Self {
         Self {
             transformers: Vec::new(),

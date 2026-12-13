@@ -310,6 +310,12 @@ impl Fit<DataFrame> for PowerTransformer {
                 let mean = transformed.iter().sum::<f64>() / n;
                 let var = transformed.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
                 let std = var.sqrt();
+                if !mean.is_finite() || !std.is_finite() {
+                    return Err(Error::Computation(format!(
+                        "PowerTransformer: column '{name}' has non-finite mean or standard \
+                         deviation after the power transform (lambda={lambda})."
+                    )));
+                }
                 if std < f64::EPSILON {
                     return Err(Error::Computation(format!(
                         "PowerTransformer: column '{name}' has zero variance after the power \
@@ -319,6 +325,12 @@ impl Fit<DataFrame> for PowerTransformer {
                 }
                 (mean, std)
             } else {
+                if transformed.iter().any(|value| !value.is_finite()) {
+                    return Err(Error::Computation(format!(
+                        "PowerTransformer: column '{name}' has non-finite values after the power \
+                         transform (lambda={lambda})."
+                    )));
+                }
                 (0.0, 1.0)
             };
 
@@ -695,6 +707,36 @@ mod tests {
             result.is_err(),
             "constant column must error when standardize=true (zero variance)"
         );
+    }
+
+    #[test]
+    fn test_fit_rejects_non_finite_standardization_statistics() {
+        let df = df!("x" => [-1e150, -1e150, -1e150, -1e150, 1e150]).unwrap();
+        let mut transformer = PowerTransformer::new();
+
+        let err = transformer.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::Computation(ref message)
+            if message.contains("column 'x'") && message.contains("non-finite")));
+        assert!(matches!(
+            transformer.transform(df),
+            Err(Error::NotFitted(_))
+        ));
+    }
+
+    #[test]
+    fn test_fit_rejects_non_finite_power_values_with_or_without_standardization() {
+        let df = df!("x" => [1e300, 2e300, 3e300, 4e300, 5e300]).unwrap();
+
+        for standardize in [false, true] {
+            let mut transformer = PowerTransformer::new().standardize(standardize);
+            let err = transformer.fit(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::Computation(ref message)
+                if message.contains("column 'x'") && message.contains("non-finite")));
+            assert!(matches!(
+                transformer.transform(df.clone()),
+                Err(Error::NotFitted(_))
+            ));
+        }
     }
 
     #[test]

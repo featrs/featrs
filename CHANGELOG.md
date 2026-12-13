@@ -123,6 +123,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CharacterNGramVectorizer::fit` under `Analyzer::CharWb` counts the padded
+  characters of every word in a document before generating any n-gram. The work
+  check used to run after each word and enumerate it immediately, so a short
+  first word fit the budget and the vocabulary limit fired first: `"c ab"` under
+  `.max_ngram_work(3)` and `.max_terms(1)` reported `max_terms` for a document
+  that already exceeded the work budget. Both word orders now report
+  `max_ngram_work`, and a document whose padded words total exactly the budget
+  still fits and observes `max_terms` (#512).
+- `SelectPercentile` computes its feature count without rounding an exact
+  boundary up, so 28% of 25 scored columns keeps seven columns instead of
+  eight. The old expression divided by 100 before multiplying and produced
+  `7.000000000000001`, which `ceil` raised to eight (#492).
 - `StandardScaler::with_mean` and `with_std`, `RobustScaler::with_centering`
   and `with_scaling`, and `QuantileTransformer::n_quantiles` now clear the
   fitted state when called after `fit`, so the transformer must be refit,
@@ -292,16 +304,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changing their public construction API (#84).
 
 - `CachedPipeline` in `src/pipeline/cached_pipeline.rs` wraps a `Pipeline` and
-  caches every step's output, so transforming an input the cache has already
-  seen replays the stored frames instead of re-running the steps. The cache key
-  is a fingerprint of the input schema (column names + dtypes) and row count —
-  cheap to compute on every call, but blind to values, so any other frame of the
-  same shape and height hits the entry too and `clear_cache()` is required
-  before transforming one. Up to
-  `max_cache_entries` inputs are remembered (16 by default) with FIFO eviction;
-  `0` disables caching entirely. `cache_size()` reports the current count, a
-  re-fit clears the cache, and the wrapper's output always matches the wrapped
-  `Pipeline::transform` for the input it was computed from (#75).
+  caches each step's output by input schema (column names and dtypes) and row
+  count. On a cache hit, `transform` returns the final output computed for the
+  original frame even if the current frame has different values. Call
+  `clear_cache()` before transforming a different frame with the same schema
+  and row count. The cache holds up to `max_cache_entries` inputs (16 by
+  default) with FIFO eviction. `0` disables caching entirely. `cache_size()`
+  reports the current count, and a re-fit clears the cache (#75).
 
 - `ConditionalPipeline` in `src/pipeline/conditional_pipeline.rs` routes each
   column to a transformer by [`ColumnPredicate`]: dtype (`IsFloat64`, `IsInt`,
