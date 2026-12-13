@@ -1748,12 +1748,65 @@ mod tests {
 
     #[test]
     fn test_transform_unseen_order_invariant_across_multilevel_cancellation() {
-        let orders = [
-            vec![1e300_f64, 1e100, 1.0, -1e100, -1e300],
-            vec![1e300_f64, -1e300, 1e100, -1e100, 1.0],
-        ];
-        let mut results = Vec::new();
-        for targets in &orders {
+        fn permutations(values: Vec<f64>) -> Vec<Vec<f64>> {
+            fn permute(values: &mut Vec<f64>, start: usize, out: &mut Vec<Vec<f64>>) {
+                if start == values.len() {
+                    out.push(values.clone());
+                    return;
+                }
+                for i in start..values.len() {
+                    values.swap(start, i);
+                    permute(values, start + 1, out);
+                    values.swap(start, i);
+                }
+            }
+            let mut out = Vec::new();
+            permute(&mut values.clone(), 0, &mut out);
+            out
+        }
+        fn encode_unseen(targets: &[f64]) -> Vec<f64> {
+            let x = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new(
+                    "cat".into(),
+                    vec!["a"; targets.len()],
+                ))],
+            )
+            .unwrap();
+            let y = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new("y".into(), targets))],
+            )
+            .unwrap();
+            let mut enc = LeaveOneOutEncoder::new().alpha(0.0);
+            enc.fit(x, y).unwrap();
+            let unseen = DataFrame::new(
+                2,
+                vec![Column::from(Series::new("cat".into(), &["a", "unknown"]))],
+            )
+            .unwrap();
+            enc.transform_unseen(unseen)
+                .unwrap()
+                .column("cat")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect()
+        }
+
+        // Every permutation of the maintainer's two levels of cancellation
+        // (`1e300` with `1e100`, then either with `1.0`): the `1.0` residual
+        // must survive in `transform_unseen` for both the known category
+        // "a" and an unknown category (the global mean) regardless of the
+        // training row order, and in the leave-one-out training path below.
+        for targets in permutations(vec![1e300_f64, 1e100, 1.0, -1e100, -1e300]) {
+            assert_eq!(
+                encode_unseen(&targets),
+                vec![0.2, 0.2],
+                "transform_unseen must preserve the unit for {targets:?}"
+            );
+
             let x = DataFrame::new(
                 targets.len(),
                 vec![Column::from(Series::new(
@@ -1768,33 +1821,42 @@ mod tests {
             )
             .unwrap();
             let mut enc = LeaveOneOutEncoder::new().alpha(0.0);
-            enc.fit(x, y).unwrap();
-
-            let unseen = DataFrame::new(
-                2,
-                vec![Column::from(Series::new("cat".into(), &["a", "unknown"]))],
-            )
-            .unwrap();
-            let out = enc.transform_unseen(unseen).unwrap();
-            let vals: Vec<f64> = out
+            enc.fit(x.clone(), y).unwrap();
+            let loo: Vec<f64> = enc
+                .transform(x)
+                .unwrap()
                 .column("cat")
                 .unwrap()
                 .f64()
                 .unwrap()
                 .into_no_null_iter()
                 .collect();
-            assert!(
-                (vals[0] - 0.2).abs() < 1e-12,
-                "known category expected 0.2 for {targets:?}, got {}",
-                vals[0]
-            );
-            assert!(
-                (vals[1] - 0.2).abs() < 1e-12,
-                "unknown category expected 0.2 for {targets:?}, got {}",
-                vals[1]
-            );
-            results.push(vals);
+            for (own, got) in targets.iter().zip(&loo) {
+                // The other four targets sum to `1.0 - own`.
+                assert_relative_eq!(*got, (1.0 - own) / 4.0, epsilon = 0.0, max_relative = 1e-12);
+            }
         }
-        assert_eq!(results[0], results[1]);
+
+        // The negative unit and a third level of cancellation behave the same.
+        for (targets, expected) in [
+            (
+                vec![-1e300_f64, -1e100, -1.0, 1e100, 1e300],
+                vec![-0.2, -0.2],
+            ),
+            (
+                vec![-1e300_f64, 1e300, -1e100, 1e100, -1.0],
+                vec![-0.2, -0.2],
+            ),
+            (
+                vec![1e300_f64, 1e200, 1e100, 1.0, -1e100, -1e200, -1e300],
+                vec![1.0 / 7.0, 1.0 / 7.0],
+            ),
+            (
+                vec![1e300_f64, -1e300, 1e200, -1e200, 1e100, -1e100, 1.0],
+                vec![1.0 / 7.0, 1.0 / 7.0],
+            ),
+        ] {
+            assert_eq!(encode_unseen(&targets), expected, "order {targets:?}");
+        }
     }
 }
