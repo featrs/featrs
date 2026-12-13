@@ -530,14 +530,19 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                         // the mapping above).
                         let w = n_excl as f64 / (n_excl as f64 + self.alpha);
                         let loo = w * base + (self.alpha / (n_excl as f64 + self.alpha)) * prior;
-                        // The true leave-one-out mean of finite targets lies
-                        // within [-f64::MAX, f64::MAX]. A non-finite result
-                        // can only come from rounding past that bound, so
-                        // clamp it instead of collapsing the row to the prior.
+                        // The exact blend is a convex combination of `base`
+                        // and `prior`, so it lies between them. When
+                        // `n_excl + alpha` rounds to `n_excl` the rounded
+                        // weights sum to slightly more than 1, which can push
+                        // the result past the larger input (to infinity at
+                        // `f64::MAX`) even though both inputs are finite.
+                        // Bound it to the finite input range, as in the
+                        // full-sample mapping above, instead of rejecting or
+                        // collapsing the row to the prior.
                         if loo.is_nan() {
                             Some(prior)
                         } else {
-                            Some(loo.clamp(-f64::MAX, f64::MAX))
+                            Some(loo.clamp(base.min(prior), base.max(prior)))
                         }
                     } else {
                         Some(prior)

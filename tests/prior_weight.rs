@@ -106,3 +106,42 @@ fn equal_extreme_targets_stay_finite() {
         assert_eq!(vals, vec![Some(f64::MAX); 2], "loo blend alpha={alpha}");
     }
 }
+
+#[test]
+fn equal_large_targets_stay_within_input_range() {
+    // Same regression for the negative extreme and for large finite values
+    // below `f64::MAX`: there the rounded weights (1.0, 1e-16) produce a
+    // finite result slightly *past* the equal inputs (e.g. 1e308 becomes
+    // 1.0000000000000002e308, and -f64::MAX becomes -inf). The exact blend
+    // of two equal finite inputs is that input, in fit, in the training
+    // leave-one-out transform, and in `transform_unseen` (seen or unseen).
+    let vals_of = |df: &DataFrame| -> Vec<Option<f64>> {
+        df.column("city").unwrap().f64().unwrap().iter().collect()
+    };
+    for v in [f64::MAX, -f64::MAX, 1e308, -1e308] {
+        let y = df!("y" => [v, v]).unwrap();
+        for cats in [["a", "b"], ["a", "a"]] {
+            let x = df!("city" => cats).unwrap();
+            for alpha in [0.0_f64, 1e-16, 1.0] {
+                let mut enc = LeaveOneOutEncoder::new().alpha(alpha);
+                enc.fit(x.clone(), y.clone()).unwrap();
+                assert_eq!(
+                    vals_of(&enc.transform(x.clone()).unwrap()),
+                    vec![Some(v); 2],
+                    "training v={v} cats={cats:?} alpha={alpha}"
+                );
+                assert_eq!(
+                    vals_of(&enc.transform_unseen(x.clone()).unwrap()),
+                    vec![Some(v); 2],
+                    "unseen v={v} cats={cats:?} alpha={alpha}"
+                );
+                let new = df!("city" => ["zzz"]).unwrap();
+                assert_eq!(
+                    vals_of(&enc.transform_unseen(new).unwrap()),
+                    vec![Some(v)],
+                    "unseen-category v={v} cats={cats:?} alpha={alpha}"
+                );
+            }
+        }
+    }
+}
