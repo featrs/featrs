@@ -43,6 +43,11 @@ impl Strategy {
 /// A plain row-order sum loses small values when they are added next to
 /// large ones: `1e16 + 1.0 - 1e16` rounds to `0.0` (issue #498). The
 /// compensation keeps the rounding error, so the small value survives.
+///
+/// `sum + correction` can overflow to infinity even when its mean is
+/// finite (e.g. sum `M`, correction `3t` for `[M, -M, M, t, t, t]` with
+/// `M = f64::MAX`). When the total overflows but both components are
+/// finite, divide each component by the count before combining them.
 fn compensated_mean(values: &[f64]) -> f64 {
     let mut sum = 0.0_f64;
     let mut correction = 0.0_f64;
@@ -55,7 +60,13 @@ fn compensated_mean(values: &[f64]) -> f64 {
         };
         sum = next;
     }
-    (sum + correction) / values.len() as f64
+    let count = values.len() as f64;
+    let total = sum + correction;
+    if total.is_infinite() && sum.is_finite() && correction.is_finite() {
+        sum / count + correction / count
+    } else {
+        total / count
+    }
 }
 
 /// Compute the median of a nonempty, sorted slice.
@@ -674,6 +685,34 @@ mod tests {
             assert_relative_eq!(got[3].unwrap(), 1.0 / 3.0, epsilon = 1e-15);
             assert_eq!(&got[..3], &[Some(vals[0]), Some(vals[1]), Some(vals[2])]);
         }
+    }
+
+    #[test]
+    fn test_imputer_mean_compensated_total_overflow_fits() {
+        // `M + 3t` overflows before division even though the mean is
+        // finite: the compensated sum is `M` and the correction is `3t`,
+        // so `sum + correction` is `inf` and fit would reject the column.
+        // The components must be divided by the count before combining.
+        let m = f64::MAX;
+        let t = 2.0_f64.powi(969);
+        let x = Column::from(Series::new(
+            "x".into(),
+            &[Some(m), Some(-m), Some(m), Some(t), Some(t), Some(t), None],
+        ));
+        let df = DataFrame::new(7, vec![x]).unwrap();
+        let mut imp = SimpleImputer::mean();
+        imp.fit(df.clone()).unwrap();
+        let result = imp.transform(df).unwrap();
+        let got: Vec<Option<f64>> = result.column("x").unwrap().f64().unwrap().iter().collect();
+        let fill = got[6].unwrap();
+        assert!(fill.is_finite(), "expected finite fill, got {fill}");
+        // True mean is (M + 3t) / 6; dividing the components first gives
+        // M / 6 + t / 2, within a few ulps of it.
+        assert_relative_eq!(fill, m / 6.0 + t / 2.0, max_relative = 1e-12);
+        assert_eq!(
+            &got[..6],
+            &[Some(m), Some(-m), Some(m), Some(t), Some(t), Some(t)]
+        );
     }
 
     #[test]
