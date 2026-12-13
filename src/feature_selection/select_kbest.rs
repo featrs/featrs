@@ -70,10 +70,10 @@ impl ScoreFunction for FClassif {
             ))
         })?;
         let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
-        if y_vals.iter().flatten().any(|target| !target.is_finite()) {
+        if let Some(bad) = y_vals.iter().flatten().find(|target| !target.is_finite()) {
             return Err(Error::InvalidInput(format!(
-                "FClassif: target column '{}' contains non-finite values (NaN or \
-                 infinity); class labels must be finite. Impute or drop those rows first.",
+                "FClassif: target column '{}' contains a non-finite value ({bad}); \
+                 class labels must be finite. Impute or drop those rows first.",
                 y.name()
             )));
         }
@@ -628,7 +628,7 @@ mod tests {
 
             let err = FClassif.score(&features, &target).unwrap_err();
             assert!(
-                matches!(err, Error::InvalidInput(ref msg) if msg.contains("non-finite")),
+                matches!(err, Error::InvalidInput(ref msg) if msg.contains(&format!("({bad})"))),
                 "expected InvalidInput for {bad}, got {err:?}"
             );
         }
