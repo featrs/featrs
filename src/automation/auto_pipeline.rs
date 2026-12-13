@@ -129,6 +129,8 @@ impl AutoScalerConfig {
 ///
 /// Mirrors the builders of [`AutoImputer`]. Kept as plain data so
 /// [`AutoPipelineConfig`] stays cloneable and a pipeline can be re-fitted.
+/// See [`AutoImputer::high_null_threshold`] and [`AutoImputer::skew_threshold`]
+/// for valid values and how to disable either heuristic.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoImputerConfig {
     /// Force one imputation strategy for every imputed column.
