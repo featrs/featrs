@@ -90,10 +90,10 @@ use std::collections::HashMap;
 ///   category (equivalent to the full-sample mean if no others contribute).
 /// - `alpha` must be finite and non-negative; `fit` returns
 ///   [`Error::InvalidInput`] otherwise.
-/// - All statistics are accumulated with Neumaier-compensated sums in
-///   power-of-two scaled units, so very large target values (e.g. `f64::MAX`)
-///   cannot overflow a raw sum and small residuals survive when large targets
-///   cancel. This includes mixed-sign extremes such as `[f64::MAX, -f64::MAX]`
+/// - All statistics are accumulated with exact Shewchuk floating-point
+///   expansions in power-of-two scaled units, so very large target values
+///   (e.g. `f64::MAX`) cannot overflow a raw sum and small residuals survive
+///   arbitrary levels of cancellation regardless of row order. This includes mixed-sign extremes such as `[f64::MAX, -f64::MAX]`
 ///   (whose mean is `0.0`), which are accepted instead of being rejected as
 ///   non-finite. The scale depends only on the row count, so a row's own value
 ///   — including a null or non-finite one — never changes the units used to
@@ -290,67 +290,126 @@ fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
     }
 }
 
-/// Mean of usable (non-null, finite) values using a Neumaier-compensated sum
-/// with power-of-two scaling. This preserves small residuals when large
-/// targets cancel and does not depend on row order.
+/// Exact adaptive floating-point expansion accumulator (Shewchuk / Python `math.fsum`).
+/// Maintains non-overlapping error-free `TwoSum` partials so small residuals survive
+/// arbitrary levels of cancellation (e.g. `[1e300, 1e100, 1.0, -1e100, -1e300]`)
+/// independently of input order.
+#[derive(Clone, Default)]
+struct ExactSum {
+    partials: Vec<f64>,
+}
+
+impl ExactSum {
+    fn add(&mut self, mut x: f64) {
+        let mut i = 0;
+        for j in 0..self.partials.len() {
+            let mut y = self.partials[j];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                self.partials[i] = lo;
+                i += 1;
+            }
+            x = hi;
+        }
+        self.partials.truncate(i);
+        if x != 0.0 {
+            self.partials.push(x);
+        }
+    }
+
+    fn merge(&mut self, other: &ExactSum) {
+        for &p in &other.partials {
+            self.add(p);
+        }
+    }
+
+    fn total(&self) -> f64 {
+        let mut n = self.partials.len();
+        let mut hi = 0.0_f64;
+        if n > 0 {
+            n -= 1;
+            hi = self.partials[n];
+            while n > 0 {
+                n -= 1;
+                let x = hi;
+                let y = self.partials[n];
+                hi = x + y;
+                let lo = y - (hi - x);
+                if lo != 0.0 {
+                    if n > 0 {
+                        let next = self.partials[n - 1];
+                        if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
+                            let y2 = lo * 2.0;
+                            let x2 = hi + y2;
+                            if y2 == x2 - hi {
+                                hi = x2;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        hi
+    }
+}
+
+/// Mean of usable (non-null, finite) values using an exact Shewchuk expansion
+/// with power-of-two scaling. This preserves small residuals across arbitrary
+/// levels of cancellation and does not depend on row order.
 fn compensated_mean(values: &[Option<f64>]) -> (f64, u64) {
     let scale = 2.0 * values.len().max(1).next_power_of_two() as f64;
-    let mut sum = 0.0_f64;
-    let mut correction = 0.0_f64;
-    let mut tiny_sum = 0.0_f64;
+    let mut sum = ExactSum::default();
+    let mut tiny_sum = ExactSum::default();
     let mut n = 0u64;
     for v in values.iter().flatten().filter(|v| v.is_finite()) {
         if v.abs() < f64::MIN_POSITIVE * scale {
-            tiny_sum += *v;
+            tiny_sum.add(*v);
         } else {
-            compensated_add(&mut sum, &mut correction, *v / scale);
+            sum.add(*v / scale);
         }
         n += 1;
     }
     if n == 0 {
         return (0.0, 0);
     }
-    let mean = ((sum + correction) / n as f64) * scale + tiny_sum / n as f64;
+    let mean = (sum.total() / n as f64) * scale + tiny_sum.total() / n as f64;
     (mean.clamp(-f64::MAX, f64::MAX), n)
 }
 
-/// Add `value` to the Neumaier-compensated sum `(sum, correction)`.
-fn compensated_add(sum: &mut f64, correction: &mut f64, value: f64) {
-    let next = *sum + value;
-    *correction += if sum.abs() >= value.abs() {
-        (*sum - next) + value
-    } else {
-        (value - next) + *sum
-    };
-    *sum = next;
-}
-
 /// For each row, the mean and count of the usable (finite, non-null) targets of
-/// the OTHER rows with the same key. Compensated sums of the rows before and
+/// the OTHER rows with the same key. Exact expansion sums of the rows before and
 /// after the row are combined, so the row's own target never enters the result
 /// (subtracting it from a full sum would let an extreme own value cancel the
-/// others away) and small residuals survive when large targets cancel. Rows
-/// with a null key get `(0.0, 0)`.
+/// others away) and small residuals survive arbitrary levels of cancellation.
+/// Rows with a null key get `(0.0, 0)`.
 fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)> {
     // Sum in power-of-two units set by the row count alone, as TargetEncoder does, so no
     // sum of finite targets can overflow and no target value or nullness changes the
     // units. Targets that would round in those units are summed unscaled instead.
     let scale = 2.0 * ys.len().max(1).next_power_of_two() as f64;
     let running = |order: &mut dyn Iterator<Item = usize>| {
-        // (sum, correction) in scaled units, the unscaled tiny sum, and the count.
-        let mut state: HashMap<&str, (f64, f64, f64, u64)> = HashMap::new();
-        let mut out = vec![(0.0_f64, 0.0_f64, 0.0_f64, 0u64); ys.len()];
+        // Exact scaled sum, exact unscaled tiny sum, and count.
+        let mut state: HashMap<&str, (ExactSum, ExactSum, u64)> = HashMap::new();
+        let mut out: Vec<(ExactSum, ExactSum, u64)> =
+            vec![(ExactSum::default(), ExactSum::default(), 0u64); ys.len()];
         for i in order {
             let Some(key) = keys[i] else { continue };
-            let entry = state.entry(key).or_insert((0.0, 0.0, 0.0, 0));
-            out[i] = *entry;
+            let entry = state
+                .entry(key)
+                .or_insert_with(|| (ExactSum::default(), ExactSum::default(), 0));
+            out[i] = entry.clone();
             if let Some(v) = ys[i].filter(|v| v.is_finite()) {
                 if v.abs() < f64::MIN_POSITIVE * scale {
-                    entry.2 += v;
+                    entry.1.add(v);
                 } else {
-                    compensated_add(&mut entry.0, &mut entry.1, v / scale);
+                    entry.0.add(v / scale);
                 }
-                entry.3 += 1;
+                entry.2 += 1;
             }
         }
         out
@@ -360,14 +419,14 @@ fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)>
     before
         .into_iter()
         .zip(after)
-        .map(|((s_b, c_b, t_b, n_b), (s_a, c_a, t_a, n_a))| {
+        .map(|((mut s_b, mut t_b, n_b), (s_a, t_a, n_a))| {
             let n = n_b + n_a;
             if n == 0 {
                 return (0.0, 0);
             }
-            let (mut sum, mut correction) = (s_b, c_b + c_a);
-            compensated_add(&mut sum, &mut correction, s_a);
-            let mean = ((sum + correction) / n as f64) * scale + (t_b + t_a) / n as f64;
+            s_b.merge(&s_a);
+            t_b.merge(&t_a);
+            let mean = (s_b.total() / n as f64) * scale + t_b.total() / n as f64;
             (mean.clamp(-f64::MAX, f64::MAX), n)
         })
         .collect()
@@ -483,7 +542,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // large targets cancel and keep the result independent of row
             // order.
             let keys: Vec<Option<&str>> = ca.iter().collect();
-            let mut cat_sums: HashMap<String, (f64, f64, f64, u64)> = HashMap::new();
+            let mut cat_sums: HashMap<String, (ExactSum, ExactSum, u64)> = HashMap::new();
             let scale = 2.0 * y_vals.len().max(1).next_power_of_two() as f64;
             for (opt_cat, opt_y) in keys.iter().zip(y_vals.iter()) {
                 let (Some(cat), Some(v)) = (opt_cat, opt_y) else {
@@ -494,13 +553,13 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                 }
                 let entry = cat_sums
                     .entry((*cat).to_string())
-                    .or_insert((0.0, 0.0, 0.0, 0u64));
+                    .or_insert_with(|| (ExactSum::default(), ExactSum::default(), 0u64));
                 if v.abs() < f64::MIN_POSITIVE * scale {
-                    entry.2 += *v;
+                    entry.1.add(*v);
                 } else {
-                    compensated_add(&mut entry.0, &mut entry.1, *v / scale);
+                    entry.0.add(*v / scale);
                 }
-                entry.3 += 1;
+                entry.2 += 1;
             }
 
             // Full-sample per-category means, used at transform time for data
@@ -510,8 +569,8 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // consistently `Float64` (non-null values -> global mean).
             let mapping: HashMap<String, f64> = cat_sums
                 .iter()
-                .map(|(c, (sum, correction, tiny_sum, n))| {
-                    let mean = (((*sum + *correction) / *n as f64) * scale + *tiny_sum / *n as f64)
+                .map(|(c, (sum, tiny_sum, n))| {
+                    let mean = ((sum.total() / *n as f64) * scale + tiny_sum.total() / *n as f64)
                         .clamp(-f64::MAX, f64::MAX);
                     // encoded = (n * mean + alpha * global_mean) / (n + alpha),
                     // expressed as a convex combination so it cannot overflow
@@ -1685,5 +1744,57 @@ mod tests {
             assert_relative_eq!(v.get(0).unwrap(), 1.0 / 3.0, epsilon = 1e-9);
             assert_relative_eq!(v.get(1).unwrap(), 1.0 / 3.0, epsilon = 1e-9);
         }
+    }
+
+    #[test]
+    fn test_transform_unseen_order_invariant_across_multilevel_cancellation() {
+        let orders = [
+            vec![1e300_f64, 1e100, 1.0, -1e100, -1e300],
+            vec![1e300_f64, -1e300, 1e100, -1e100, 1.0],
+        ];
+        let mut results = Vec::new();
+        for targets in &orders {
+            let x = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new(
+                    "cat".into(),
+                    vec!["a"; targets.len()],
+                ))],
+            )
+            .unwrap();
+            let y = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new("y".into(), targets.as_slice()))],
+            )
+            .unwrap();
+            let mut enc = LeaveOneOutEncoder::new().alpha(0.0);
+            enc.fit(x, y).unwrap();
+
+            let unseen = DataFrame::new(
+                2,
+                vec![Column::from(Series::new("cat".into(), &["a", "unknown"]))],
+            )
+            .unwrap();
+            let out = enc.transform_unseen(unseen).unwrap();
+            let vals: Vec<f64> = out
+                .column("cat")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect();
+            assert!(
+                (vals[0] - 0.2).abs() < 1e-12,
+                "known category expected 0.2 for {targets:?}, got {}",
+                vals[0]
+            );
+            assert!(
+                (vals[1] - 0.2).abs() < 1e-12,
+                "unknown category expected 0.2 for {targets:?}, got {}",
+                vals[1]
+            );
+            results.push(vals);
+        }
+        assert_eq!(results[0], results[1]);
     }
 }
