@@ -123,6 +123,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MutualInformationSelector` with `MITask::Regression` scores a feature with
+  fewer than three usable rows `0.0`. The estimator scores any two distinct
+  points `ψ(2) - ψ(1) = 1` nat whatever their relationship to the target, so a
+  mostly missing column with two usable rows used to outrank, and be selected
+  over, a fully observed feature that carries real signal (#278).
 - `CharacterNGramVectorizer::fit` under `Analyzer::CharWb` counts the padded
   characters of every word in a document before generating any n-gram. The work
   check used to run after each word and enumerate it immediately, so a short
