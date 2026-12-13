@@ -169,9 +169,7 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
         let n = scores.len();
         // Multiply before dividing: `(28.0 / 100.0) * 25.0` rounds to
         // `7.000000000000001` and keeps eight columns, while
-        // `28.0 * 25.0 / 100.0` is exactly seven. `percentile` is an `f32`, so
-        // even then an intended integer count can miss by up to a relative
-        // `f32::EPSILON`; shrink by that much before rounding up.
+        // `28.0 * 25.0 / 100.0` is exactly seven.
         let exact = f64::from(self.percentile) * n as f64 / 100.0;
         let keep = exact.ceil() as usize;
         let keep = keep.clamp(1, n);
