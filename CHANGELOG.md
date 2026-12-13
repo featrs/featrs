@@ -123,6 +123,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CharacterNGramVectorizer::fit` under `Analyzer::CharWb` counts the padded
+  characters of every word in a document before generating any n-gram. The work
+  check used to run after each word and enumerate it immediately, so a short
+  first word fit the budget and the vocabulary limit fired first: `"c ab"` under
+  `.max_ngram_work(3)` and `.max_terms(1)` reported `max_terms` for a document
+  that already exceeded the work budget. Both word orders now report
+  `max_ngram_work`, and a document whose padded words total exactly the budget
+  still fits and observes `max_terms` (#512).
 - `SelectPercentile` computes its feature count without rounding an exact
   boundary up, so 28% of 25 scored columns keeps seven columns instead of
   eight. The old expression divided by 100 before multiplying and produced
