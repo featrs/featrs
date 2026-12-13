@@ -429,7 +429,10 @@ mod tests {
 
         let mut vt = VarianceThreshold::new(0.1);
         let err = vt.fit(df).unwrap_err();
-        assert!(err.to_string().contains("no features meet the variance threshold"));
+        assert!(
+            err.to_string()
+                .contains("no features meet the variance threshold")
+        );
     }
 
     #[test]
