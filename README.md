@@ -44,6 +44,9 @@ let scaled = scaler.transform(data)?;
 | | `Winsorizer` | Clip extreme values at configurable quantiles (outlier capping) |
 | | `OutlierClipper` | Clip outliers via IQR, Z-score, or MAD statistical fences |
 | | `KBinsDiscretizer` | Bin continuous features into `n_bins` discrete bins (uniform, quantile, or k-means) as ordinal or one-hot |
+| **Distribution Transforms** | `LogTransformer` | Apply `ln`, `log1p`, `log2`, `log10`, or a logarithm with a custom base |
+| | `PowerTransformer` | Apply Yeo-Johnson or Box-Cox with a power fitted per column by maximum likelihood |
+| | `QuantileTransformer` | Map values to a uniform or normal distribution using fitted quantiles |
 | **Normalization** | `Normalizer` | Row-wise L1, L2, or Max normalization |
 | | `Binarizer` | Threshold-based binarization; in Float64 columns, nulls and NaN pass through as null |
 | **Encoding** | `OneHotEncoder` | Create binary dummy columns for categories; unseen categories error by default (`HandleUnknown`) |
@@ -62,6 +65,8 @@ let scaled = scaler.transform(data)?;
 | | `AutoImputer` | Pick the imputation strategy per column from the column's null fraction and skew |
 | | `MissingIndicator` | Binary columns marking where values were missing |
 | **Feature Generation** | `PolynomialFeatures` | Generate polynomial and interaction features |
+| | `InteractionFeatures` | Append pairwise products of `Float64` columns, optionally including squares |
+| | `RatioFeatures` | Append pairwise ratios of `Float64` columns, optionally in both directions |
 | | `Lagger` | Create lag features for time-series forecasting |
 | | `RollingAggregator` | Rolling window mean, std, min, max, sum |
 | | `ExpandingAggregator` | Expanding (cumulative) window mean, sum, min, max, std |
@@ -79,6 +84,8 @@ let scaled = scaler.transform(data)?;
 | | `ConditionalPipeline` | Route each column to a transformer by dtype, name pattern, or custom predicate |
 | | `CachedPipeline` | Cache each step's output and replay it for a repeated input |
 | **Selection** | `VarianceThreshold` | Remove low-variance features |
+| | `ConstantColumnRemover` | Drop columns of any dtype with at most one distinct non-null value by default |
+| | `DuplicateColumnRemover` | Keep the first of each group of columns with identical dtypes and values |
 | | `SelectKBest` | Select top-k features by statistical test (ANOVA F) |
 | | `SelectPercentile` | Select the top N% of features by statistical test |
 | | `CorrelationThreshold` | Drop features highly correlated with others |
