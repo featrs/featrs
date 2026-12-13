@@ -508,13 +508,11 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
 
         // Ties keep the input-column order, whichever order the scorer
         // returned its pairs in; -0.0 and 0.0 are the same score.
-        let positions: Vec<&str> = x.get_column_names().iter().map(|n| n.as_str()).collect();
-        let position_of = |name: &str| {
-            positions
-                .iter()
-                .position(|&n| n == name)
-                .unwrap_or(usize::MAX)
-        };
+        let mut positions = std::collections::HashMap::with_capacity(x.width());
+        for (i, name) in x.get_column_names().iter().enumerate() {
+            positions.entry(name.as_str()).or_insert(i);
+        }
+        let position_of = |name: &str| positions.get(name).copied().unwrap_or(usize::MAX);
         let normalized = |v: f64| if v == 0.0 { 0.0 } else { v };
         scores.sort_by(|a, b| {
             normalized(b.1)
