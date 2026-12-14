@@ -68,8 +68,11 @@ pub trait FitPartial<X> {
     /// # Errors
     ///
     /// [`Error::InvalidInput`](super::Error::InvalidInput) if no batch with
-    /// rows was seen, and otherwise the same errors `fit` returns for the
-    /// concatenated batches, such as a constant column.
+    /// rows was seen, and otherwise the errors `fit` returns for the
+    /// concatenated batches, such as a constant column. One exception: the
+    /// running mean does not overflow, so for values near `f64::MAX`
+    /// `finalize_fit` can succeed, or report a later check, where `fit`
+    /// reports that the mean overflowed.
     fn finalize_fit(&mut self) -> Result<()>;
 
     /// Drop the running statistics and the fitted parameters, so the next

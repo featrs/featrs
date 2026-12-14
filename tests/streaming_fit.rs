@@ -238,6 +238,37 @@ fn partial_fit_after_finalize_continues_the_fit() {
     );
 }
 
+/// Changing `with_mean` or `with_std` between batches clears a finished fit
+/// but keeps the batches, like `MinMaxScaler::feature_range`, and the next
+/// `finalize_fit` uses the new setting.
+#[test]
+fn standard_scaler_settings_mid_stream_keep_the_batches() {
+    let parts = batches(3_000, 3);
+    let whole = concat(&parts);
+    let probe = parts[0].clone();
+
+    let mut scaler = StandardScaler::new();
+    scaler.partial_fit(parts[0].clone()).unwrap();
+    scaler.finalize_fit().unwrap();
+    let mut scaler = scaler.with_std(false);
+    assert!(matches!(
+        scaler.transform(probe.clone()),
+        Err(Error::NotFitted(_))
+    ));
+    scaler.partial_fit(parts[1].clone()).unwrap();
+    let mut scaler = scaler.with_mean(false).with_std(true);
+    scaler.partial_fit(parts[2].clone()).unwrap();
+    scaler.finalize_fit().unwrap();
+
+    let mut eager = StandardScaler::new().with_mean(false);
+    eager.fit(whole).unwrap();
+    assert_close(
+        &scaler.transform(probe.clone()).unwrap(),
+        &eager.transform(probe).unwrap(),
+        1e-9,
+    );
+}
+
 /// `fit_batches`, `fit` and `reset_partial_fit` each start a new fit.
 #[test]
 fn fits_start_over() {

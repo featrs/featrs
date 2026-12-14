@@ -61,9 +61,15 @@ impl StandardScaler {
     /// Drop the fitted state, and any batched fit in progress, so a failed
     /// fit cannot reuse stale parameters.
     fn reset_fit(&mut self) {
+        self.clear_fitted();
+        self.partial = None;
+    }
+
+    /// Drop the fitted parameters but keep a batched fit in progress. Its
+    /// running statistics do not depend on `with_mean` or `with_std`.
+    fn clear_fitted(&mut self) {
         self.fitted = false;
         self.params = None;
-        self.partial = None;
     }
 
     /// Create a new `StandardScaler`.
@@ -82,20 +88,24 @@ impl StandardScaler {
     /// Whether to center the data by subtracting the mean (default: `true`).
     ///
     /// Calling this after `fit` clears the fitted state, so the scaler must be
-    /// refit before `transform` or `inverse_transform`.
+    /// refit before `transform` or `inverse_transform`. A batched fit in
+    /// progress keeps its batches, and the next `finalize_fit` uses the new
+    /// setting.
     pub fn with_mean(mut self, value: bool) -> Self {
         self.with_mean = value;
-        self.reset_fit();
+        self.clear_fitted();
         self
     }
 
     /// Whether to scale the data to unit variance (default: `true`).
     ///
     /// Calling this after `fit` clears the fitted state, so the scaler must be
-    /// refit before `transform` or `inverse_transform`.
+    /// refit before `transform` or `inverse_transform`. A batched fit in
+    /// progress keeps its batches, and the next `finalize_fit` uses the new
+    /// setting.
     pub fn with_std(mut self, value: bool) -> Self {
         self.with_std = value;
-        self.reset_fit();
+        self.clear_fitted();
         self
     }
 

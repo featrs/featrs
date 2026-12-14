@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MaxAbsScaler` and `VarianceThreshold` implement it. Their parameters match
   `fit` on the concatenated batches, exactly for the min-max and max-abs
   scalers and up to rounding for means and variances, and `finalize_fit`
-  reports the errors `fit` reports. The first batch fixes the `Float64`
+  reports the errors `fit` reports, except that the running mean does not
+  overflow near `f64::MAX` where `fit`'s does. The first batch fixes the `Float64`
   columns. A later batch that differs is rejected without changing the fit,
   and empty batches are skipped. `TransformStreaming::transform_batches`
   lazily transforms a stream of batches for every transformer, pipelines
