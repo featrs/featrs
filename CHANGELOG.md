@@ -184,6 +184,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `n_bins` at or below `MAX_N_BINS`. `BinStrategy::KMeans` is unchanged (#393).
 - `DataQualityReport` recommends imputation for `Float64` columns whose only
   missing values are `NaN`, when the suggested fill value is finite (#343).
+- `StringCleaner::collapse_internal_ws` preserves the original leading and
+  trailing whitespace when trimming is disabled (#265).
 - `FeatureUnion::transform` and `feature_names_out` reject an input whose
   column set differs from the one fitted, returning `Error::InvalidInput` that
   names the first unexpected or missing column instead of silently widening the
