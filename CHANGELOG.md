@@ -127,6 +127,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CorrelationThreshold` treats a pair of columns with fewer than three
+  complete rows as uncorrelated (`0.0`) instead of measuring a correlation
+  from two rows. Two points always give a Pearson or Spearman correlation of
+  exactly `±1`, so on partially overlapping data a column whose only two shared
+  rows held unrelated values was dropped at any threshold. Frames with two rows
+  now keep their columns at every threshold above `0.0` (#250).
 - Changing the column selection, epsilon, or reciprocal setting of a fitted
   `RatioFeatures`, or the interaction or bias setting of a fitted
   `PolynomialFeatures`, now requires a fresh fit before using the new settings.
