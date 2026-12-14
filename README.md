@@ -98,6 +98,13 @@ let scaled = scaler.transform(data)?;
 | | `PerColumnOnlineStatistics` | One `OnlineStatistics` per `Float64` column of a stream of `DataFrame` batches |
 | **Diagnostics** | `DataQualityReport` | Summarise nulls, per-column stats and outliers, cardinality, duplicate rows/columns, constant columns, and the preprocessing it recommends |
 
+## Cargo features
+
+| Feature | What it enables |
+|---|---|
+| `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). Needs Rust 1.95+. |
+| `parallel` | Runs `Normalizer::transform` and `FeatureHasher::transform` on the rayon thread pool. Output is identical to the default build. |
+
 ## Examples
 
 Every snippet is a fragment: it assumes a `df: DataFrame` is already in scope and
@@ -349,6 +356,11 @@ so refit downstream models after switching it.
 ```rust
 let mut fh = FeatureHasher::new(&["user_id", "category"], 100).field_aware(true);
 ```
+
+Buckets come from XXH3-64 with fixed seeds, so a value lands in the same
+bucket in every release from 0.7.0 on, on every target except big-endian
+AArch64 (see the `FeatureHasher` docs). Hashed output can be stored, and a
+model trained on it stays valid after an upgrade.
 
 ### Target encoding (leave-one-out)
 

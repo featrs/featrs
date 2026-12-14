@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   across the whole `f64` range do not overflow the state. The new `quantiles`
   feature adds approximate quantiles through a t-digest
   (`OnlineStatistics::new_with_quantiles`) (#81).
+- A `parallel` cargo feature runs `Normalizer::transform` and
+  `FeatureHasher::transform` on the rayon thread pool. Output is identical to
+  the default build: the normalizer applies the same arithmetic to every value,
+  and the hasher's bucket sums are exact. At 10,000 x 100 the normalizer is
+  about 79% faster and the hasher about 73% faster than the default build.
+  rayon is already in the dependency graph through Polars (#25).
 - Criterion benchmark suites in `benches/` cover the scalers, one-hot encoding,
   polynomial features, feature hashing, composed pipelines, rolling
   aggregation, and the statistics kernels the scalers rely on, with hand loops
@@ -28,9 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FeatureHasher::field_aware(true)` hashes the source column name together
   with each value, so the same value in two selected columns is hashed as two
   separate features and rows with values swapped between columns are no longer
-  identical by construction (hash collisions remain possible). The default is
-  unchanged (value-only hashing), so existing
-  hashes and fitted pipelines are not affected; field-aware output is not
+  identical by construction (hash collisions remain possible). The default
+  stays value-only hashing, but its bucket and sign assignment changes with the
+  XXH3 hash below (see "Changed (breaking)"), so hashes and fitted pipelines
+  from before that change are not comparable. Field-aware output is not
   comparable with the default output (#428).
 - `AutoPipeline::max_output_cells` and `AutoTypeDetector::max_output_cells`
   set the one-hot output budget their internal encoder uses (default
@@ -40,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `FeatureHasher::transform` moves each bucket into its output column instead
+  of copying it, and allocates the buckets zeroed instead of cloning one. The
+  default build's transform is about 55% faster on the feature-hashing
+  benchmark (#25).
 - `StandardScaler`, `MinMaxScaler`, `RobustScaler`, and `VarianceThreshold`
   compute their fit statistics with Polars kernels instead of hand loops.
   `MinMaxScaler::fit` and `RobustScaler::fit` no longer copy the column into a
@@ -61,6 +72,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `FeatureHasher` hashes with XXH3-64 under two frozen seeds instead of the
+  standard library's `DefaultHasher`. `DefaultHasher` is SipHash, and its
+  algorithm is unspecified and may change between Rust releases. XXH3's output is
+  fixed by the xxHash specification, so a value now maps to the same bucket and
+  sign in every build and every later release, on every target except
+  big-endian AArch64. This moves every value to a new bucket and sign once:
+  re-fit any model trained on `FeatureHasher` output with this release, and
+  regenerate stored hashed output from the original strings. Stored output
+  holds bucket sums, so it cannot be converted. `transform` is about a third faster on the feature-hashing
+  benchmark (#26).
 - `LeaveOneOutEncoder` training encodings no longer depend on the row's own
   target. The smoothing prior and the singleton fallback are now the mean of
   the other rows' usable targets instead of the global mean over every row,
@@ -142,6 +163,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Difference::pct_change` now divides by any nonzero previous value. It
+  used to return null whenever the previous value was within `f64::EPSILON`
+  of zero, so a series on a small scale (for example `[1e-300, 2e-300,
+  3e-300]`, or prices quoted in units of `1e-17`) came back all null. A
+  previous value of exactly zero still gives null (#185).
 - `MutualInformationSelector` with `MITask::Regression` scores a feature with
   fewer than three usable rows `0.0`. The estimator scores any two distinct
   points `ψ(2) - ψ(1) = 1` nat whatever their relationship to the target, so a

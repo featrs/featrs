@@ -7,11 +7,18 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::identity_names;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// Normalize samples individually to unit norm.
 ///
 /// Each row is divided by its norm so that the row has unit length.
 /// Note: this is a **row-wise** operation, not column-wise like the scalers.
+///
+/// With the `parallel` cargo feature, `transform` reads the columns, computes
+/// the row norms, scales the columns and builds the output on the rayon thread
+/// pool. Each value goes through the
+/// same arithmetic as in the sequential build, so the output is bit-identical.
 ///
 /// # Example
 ///
@@ -103,6 +110,19 @@ impl Normalizer {
         }
     }
 
+    /// The divisors of every row, in row order. Rows are independent, so
+    /// with the `parallel` feature they are computed on the rayon pool.
+    fn row_norms(col_data: &[Vec<Option<f64>>], n_rows: usize, norm: Norm) -> Vec<RowNorm> {
+        let norm_of_row = |i: usize| {
+            let row_vals: Vec<f64> = col_data.iter().filter_map(|col| col[i]).collect();
+            Self::row_norm(&row_vals, norm)
+        };
+        #[cfg(feature = "parallel")]
+        return (0..n_rows).into_par_iter().map(norm_of_row).collect();
+        #[cfg(not(feature = "parallel"))]
+        (0..n_rows).map(norm_of_row).collect()
+    }
+
     /// L2 divisors. When the sum of squares falls below the normal `f64`
     /// range, the norm is computed after dividing by the largest absolute
     /// component. Reconstructing it as `scale * divisor` would round a
@@ -179,7 +199,7 @@ impl Transform<DataFrame> for Normalizer {
         let n_rows = x.height();
         let col_names: Vec<&str> = x.get_column_names().iter().map(|s| s.as_str()).collect();
 
-        let mut col_data: Vec<Vec<Option<f64>>> = Vec::with_capacity(n_cols);
+        let mut inputs: Vec<&Float64Chunked> = Vec::with_capacity(n_cols);
         for name in &col_names {
             let s = x.column(name).map_err(|e| {
                 Error::InvalidInput(format!(
@@ -195,40 +215,56 @@ impl Transform<DataFrame> for Normalizer {
                     e
                 ))
             })?;
-            col_data.push(ca.iter().collect());
+            inputs.push(ca);
         }
+        // Columns are independent until the row norms, so with the `parallel`
+        // feature they are read and, below, rebuilt on the rayon pool.
+        let gather = |ca: &&Float64Chunked| ca.iter().collect::<Vec<Option<f64>>>();
+        #[cfg(feature = "parallel")]
+        let mut col_data: Vec<Vec<Option<f64>>> = inputs.par_iter().map(gather).collect();
+        #[cfg(not(feature = "parallel"))]
+        let mut col_data: Vec<Vec<Option<f64>>> = inputs.iter().map(gather).collect();
 
-        for i in 0..n_rows {
-            let row_vals: Vec<f64> = col_data.iter().filter_map(|col| col[i]).collect();
-            let norm = Self::row_norm(&row_vals, self.norm);
-            if !norm.divisor.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "Normalizer.transform: row {} norm overflowed or is not finite. \
-                     Input values are too large for f64 norm computation.",
-                    i
-                )));
-            }
-            // Any positive computed norm scales the row; a zero norm leaves it
-            // as is.
-            if norm.divisor > 0.0 {
-                for col in &mut col_data {
-                    if let Some(v) = col[i].as_mut()
-                        && !v.is_nan()
-                    {
-                        *v = (*v / norm.scale) / norm.divisor;
-                    }
+        // Two passes: every row's norm, then every column scaled by those
+        // norms. Each value goes through the same arithmetic in either order,
+        // so the parallel build is bit-identical to the sequential one.
+        let norms = Self::row_norms(&col_data, n_rows, self.norm);
+        if let Some(i) = norms.iter().position(|norm| !norm.divisor.is_finite()) {
+            return Err(Error::InvalidInput(format!(
+                "Normalizer.transform: row {} norm overflowed or is not finite. \
+                 Input values are too large for f64 norm computation.",
+                i
+            )));
+        }
+        let scale_column = |col: &mut Vec<Option<f64>>| {
+            for (cell, norm) in col.iter_mut().zip(&norms) {
+                // Any positive computed norm scales the row; a zero norm leaves
+                // it as is.
+                if norm.divisor > 0.0
+                    && let Some(v) = cell.as_mut()
+                    && !v.is_nan()
+                {
+                    *v = (*v / norm.scale) / norm.divisor;
                 }
             }
-        }
+        };
+        #[cfg(feature = "parallel")]
+        col_data.par_iter_mut().for_each(scale_column);
+        #[cfg(not(feature = "parallel"))]
+        col_data.iter_mut().for_each(scale_column);
 
-        let mut out_cols: Vec<Column> = Vec::with_capacity(n_cols);
-        for (j, name) in col_names.iter().enumerate() {
-            let new_ca: ChunkedArray<Float64Type> = col_data[j].iter().copied().collect();
-            let s = new_ca
-                .into_series()
-                .with_name(name.to_string().as_str().into());
-            out_cols.push(s.into());
-        }
+        let build = |(values, name): (Vec<Option<f64>>, &&str)| -> Column {
+            let new_ca: Float64Chunked = values.into_iter().collect();
+            new_ca.with_name((*name).into()).into_column()
+        };
+        #[cfg(feature = "parallel")]
+        let out_cols: Vec<Column> = col_data
+            .into_par_iter()
+            .zip(&col_names)
+            .map(build)
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let out_cols: Vec<Column> = col_data.into_iter().zip(&col_names).map(build).collect();
 
         DataFrame::new(n_rows, out_cols).map_err(|e| Error::Computation(e.to_string()))
     }
@@ -460,5 +496,82 @@ mod tests {
             assert_relative_eq!(got_b, want_b, epsilon = 1e-12);
             assert_relative_eq!(got_a.hypot(got_b), 1.0, epsilon = 1e-12);
         }
+    }
+
+    /// A frame large enough for rayon to split. Values cycle through
+    /// magnitudes, signs, NaN, null and an all-zero row, so every branch of
+    /// the row loop is exercised.
+    fn wide_frame(rows: usize, cols: usize) -> DataFrame {
+        let columns = (0..cols)
+            .map(|j| {
+                let values: Vec<Option<f64>> = (0..rows)
+                    .map(|i| match (i * 31 + j * 7) % 13 {
+                        _ if i % 97 == 0 => Some(0.0),
+                        0 => None,
+                        1 => Some(f64::NAN),
+                        2 => Some(1e-170 * (j + 1) as f64),
+                        k => Some((k as f64 - 6.5) * (i + 1) as f64 / (j + 1) as f64),
+                    })
+                    .collect();
+                Column::from(Series::new(format!("c{j}").into(), values))
+            })
+            .collect();
+        DataFrame::new(rows, columns).unwrap()
+    }
+
+    /// `transform` matches a row-by-row reference bit for bit under every
+    /// norm. With `--features parallel` this pins the rayon path to the
+    /// sequential arithmetic (issue #25).
+    #[test]
+    fn test_transform_matches_row_by_row_reference_bitwise() {
+        let (rows, cols) = (5_000, 12);
+        let df = wide_frame(rows, cols);
+        let data: Vec<Vec<Option<f64>>> = df
+            .columns()
+            .iter()
+            .map(|c| c.f64().unwrap().iter().collect())
+            .collect();
+
+        for norm in [Norm::L1, Norm::L2, Norm::Max] {
+            let mut normalizer = Normalizer::new(norm);
+            normalizer.fit(df.clone()).unwrap();
+            let out = normalizer.transform(df.clone()).unwrap();
+
+            for i in 0..rows {
+                let row: Vec<f64> = data.iter().filter_map(|col| col[i]).collect();
+                let rn = Normalizer::row_norm(&row, norm);
+                for (j, col) in data.iter().enumerate() {
+                    let want = match col[i] {
+                        Some(v) if rn.divisor > 0.0 && !v.is_nan() => {
+                            Some((v / rn.scale) / rn.divisor)
+                        }
+                        other => other,
+                    };
+                    let got = out.columns()[j].f64().unwrap().get(i);
+                    assert_eq!(
+                        got.map(f64::to_bits),
+                        want.map(f64::to_bits),
+                        "row {i}, column {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// With several overflowing rows, the error names the first one, also
+    /// when the norms are computed out of order on the rayon pool.
+    #[test]
+    fn test_overflow_error_names_first_bad_row() {
+        let rows = 4_000;
+        let values: Vec<f64> = (0..rows)
+            .map(|i| if i == 1_234 || i == 3_500 { 1e300 } else { 1.0 })
+            .collect();
+        let a = Column::from(Series::new("a".into(), &values));
+        let b = Column::from(Series::new("b".into(), &values));
+        let df = DataFrame::new(rows, vec![a, b]).unwrap();
+        let mut normalizer = Normalizer::l2();
+        normalizer.fit(df.clone()).unwrap();
+        let err = normalizer.transform(df).unwrap_err().to_string();
+        assert!(err.contains("row 1234 "), "got: {err}");
     }
 }
