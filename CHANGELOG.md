@@ -251,6 +251,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NumericStats` no longer derives `PartialEq`, so constant patterns such as
   `matches!(stats, BASELINE)` no longer compile; compare with `==` instead
   (#344).
+- `SimpleImputer::fit` rejects a frame with no `Float64` column with
+  `Error::InvalidInput`, matching `AutoImputer` and `Winsorizer`. It used to
+  fit an empty plan, so an all-integer frame with nulls fit and transformed
+  without error and kept its nulls (#302).
 
 ## [0.6.0] - 2026-11-10
 
