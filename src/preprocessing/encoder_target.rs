@@ -124,11 +124,8 @@ struct TargetStats {
 impl TargetStats {
     fn push(&mut self, value: f64, scale: f64) {
         self.count += 1;
-        if scale == 1.0 {
-            self.sum += value;
-            return;
-        }
-        if !self.scaled && value.abs() >= f64::MAX / scale {
+        // With scale 1 no target can overflow the sum, so only the compensation is needed.
+        if scale != 1.0 && !self.scaled && value.abs() >= f64::MAX / scale {
             self.sum = scale_target(self.sum, scale, &mut self.tiny_sum);
             self.correction = scale_target(self.correction, scale, &mut self.tiny_sum);
             self.scaled = true;
@@ -139,7 +136,7 @@ impl TargetStats {
             value
         };
         let next = self.sum + value;
-        // Retain small terms from before and after the switch to scaled units.
+        // Retain small terms when large ones cancel, before and after any switch to scaled units.
         self.correction += if self.sum.abs() >= value.abs() {
             (self.sum - next) + value
         } else {
@@ -152,7 +149,7 @@ impl TargetStats {
         if self.scaled {
             (self.sum + self.correction) * scale + self.tiny_sum
         } else {
-            self.sum
+            self.sum + self.correction
         }
     }
 
@@ -884,6 +881,75 @@ mod tests {
             let result = enc.transform(x.clone()).unwrap();
             let ca = result.column("cat").unwrap().f64().unwrap();
             assert_relative_eq!(ca.get(0).unwrap(), residual / 5.0, epsilon = 0.0);
+        }
+    }
+
+    /// Fit on `cats`/`targets`, then encode `query`.
+    fn encode(cats: &[&str], targets: &[f64], alpha: f64, query: &[&str]) -> Vec<f64> {
+        let x = DataFrame::new(
+            cats.len(),
+            vec![Column::from(Series::new("cat".into(), cats))],
+        )
+        .unwrap();
+        let y = DataFrame::new(
+            targets.len(),
+            vec![Column::from(Series::new("y".into(), targets))],
+        )
+        .unwrap();
+        let q = DataFrame::new(
+            query.len(),
+            vec![Column::from(Series::new("cat".into(), query))],
+        )
+        .unwrap();
+        let mut enc = TargetEncoder::new().alpha(alpha);
+        enc.fit(x, y).unwrap();
+        let result = enc.transform(q).unwrap();
+        let ca = result.column("cat").unwrap().f64().unwrap();
+        ca.iter().map(Option::unwrap).collect()
+    }
+
+    const CANCELLING_ORDERS: [[f64; 3]; 4] = [
+        [1e16, 1.0, -1e16],
+        [1e16, -1e16, 1.0],
+        [1.0, 1e16, -1e16],
+        [-1e16, 1.0, 1e16],
+    ];
+
+    #[test]
+    fn test_category_mean_keeps_the_residual_when_targets_cancel() {
+        // Each order sums to exactly 1.0 (issue #420).
+        for order in CANCELLING_ORDERS {
+            let mean = encode(&["a"; 3], &order, 0.0, &["a"])[0];
+            assert_relative_eq!(mean, 1.0 / 3.0, epsilon = 0.0, max_relative = f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn test_smoothed_and_global_means_keep_the_residual_when_targets_cancel() {
+        for order in CANCELLING_ORDERS {
+            let mut targets = order.to_vec();
+            targets.push(0.0);
+            // global = 1/4; "a" = (1 + 1/4) / (3 + 1); "b" = (0 + 1/4) / (1 + 1)
+            let encoded = encode(&["a", "a", "a", "b"], &targets, 1.0, &["a", "b", "unseen"]);
+            for (value, expected) in encoded.into_iter().zip([0.3125, 0.125, 0.25]) {
+                assert_relative_eq!(value, expected, epsilon = 0.0, max_relative = f64::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn test_unscaled_category_keeps_its_residual_when_another_triggers_scaling() {
+        for order in CANCELLING_ORDERS {
+            let mut targets = order.to_vec();
+            targets.push(f64::MAX);
+            let encoded = encode(&["a", "a", "a", "b"], &targets, 0.0, &["a", "b"]);
+            assert_relative_eq!(
+                encoded[0],
+                1.0 / 3.0,
+                epsilon = 0.0,
+                max_relative = f64::EPSILON
+            );
+            assert_eq!(encoded[1], f64::MAX);
         }
     }
 

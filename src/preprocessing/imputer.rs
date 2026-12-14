@@ -9,6 +9,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::require_f64_columns;
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -50,12 +51,14 @@ pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
 
 /// Impute missing values using basic statistics.
 ///
-/// Only operates on [`Float64`](DataType::Float64) columns. A `NaN` cell
-/// counts as missing: it is excluded from the fill statistic, and is filled
-/// through [`Transform`] like a `null` cell. Every `Float64` column gets a
-/// fill value at fit time, so missing values that first appear at transform
-/// time are filled too. [`Transform`] therefore needs every `Float64` column
-/// of the fit frame to be present, and still `Float64`.
+/// Only operates on [`Float64`](DataType::Float64) columns; other columns
+/// pass through unchanged, and [`fit`](Fit::fit) rejects a frame with no
+/// `Float64` column with [`Error::InvalidInput`]. A `NaN` cell counts as
+/// missing: it is excluded from the fill statistic, and is filled through
+/// [`Transform`] like a `null` cell. Every `Float64` column gets a fill value
+/// at fit time, so missing values that first appear at transform time are
+/// filled too. [`Transform`] therefore needs every `Float64` column of the
+/// fit frame to be present, and still `Float64`.
 ///
 /// A column that had no missing value at fit time and whose fill statistic is
 /// not finite (a mean of values holding `inf`, for example) is left as it is
@@ -154,6 +157,10 @@ impl Fit<DataFrame> for SimpleImputer {
                     .into(),
             ));
         }
+        // A frame with no Float64 column has nothing this imputer can fill, so
+        // reject it like `AutoImputer` instead of fitting an empty plan that
+        // leaves every null in place (issue #302).
+        require_f64_columns(&x, "SimpleImputer")?;
         let mut fill_values = HashMap::new();
         let mut unfillable = HashSet::new();
 
@@ -714,6 +721,29 @@ mod tests {
         assert!(
             fit_result.is_err(),
             "fitting an all-null or all-NaN column with Mean must error"
+        );
+    }
+
+    #[test]
+    fn test_imputer_no_float64_columns_error() {
+        // Issue #302: a frame with no Float64 column used to fit as a no-op
+        // and leave its nulls in place. It is rejected like in AutoImputer.
+        let n = Column::from(Series::new("n".into(), &[Some(1_i64), None]));
+        let df = DataFrame::new(2, vec![n]).unwrap();
+        let mut imp = SimpleImputer::mean();
+        let err = imp.fit(df.clone()).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(_)),
+            "a frame with no Float64 column must be InvalidInput, got {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SimpleImputer") && msg.contains("no Float64 columns"),
+            "error should name SimpleImputer and the missing Float64 input, got {msg}"
+        );
+        assert!(
+            matches!(imp.transform(df), Err(Error::NotFitted(_))),
+            "a rejected fit must leave the imputer unfitted"
         );
     }
 

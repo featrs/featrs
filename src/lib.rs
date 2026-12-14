@@ -29,7 +29,9 @@
 //! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) |
 //! | [`feature_selection`] | `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` |
 //! | [`traits`] | Core `Fit`, `Transform`, `FitTransform` traits and error types |
+//! | [`streaming`] | Running statistics over batches (`OnlineStatistics`, `PerColumnOnlineStatistics`); batched fitting is the `FitPartial` trait in [`traits::streaming`] |
 //! | [`time_series`] | Lag features, rolling windows, difference, cyclical encoding |
+//! | [`util`] | Helpers for finding, validating, and replacing `Float64` columns, plus default limits for feature generation |
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -42,6 +44,7 @@ pub mod automation;
 pub mod feature_selection;
 pub mod pipeline;
 pub mod preprocessing;
+pub mod streaming;
 pub mod time_series;
 pub mod traits;
 pub mod util;
@@ -139,6 +142,7 @@ pub mod prelude {
     };
     pub use crate::preprocessing::time_since::{ReferenceTime, TimeSince, TimeUnit};
     pub use crate::preprocessing::winsorizer::Winsorizer;
+    pub use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
     pub use crate::time_series::cyclical::CyclicalEncoder;
     pub use crate::time_series::diff::Difference;
     pub use crate::time_series::ewma::{
@@ -153,6 +157,7 @@ pub mod prelude {
         ColumnRequirement, RequiresSchema, SchemaSpec, SchemaViolation, check_schema,
         validate_schema,
     };
+    pub use crate::traits::streaming::{FitPartial, TransformStreaming};
     pub use crate::traits::{Error, Fit, FitSupervised, FitTransform, Result, Transform};
     #[cfg(feature = "lazy")]
     pub use crate::traits::{FitLazy, TransformLazy};

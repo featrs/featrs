@@ -28,6 +28,16 @@ use std::collections::{HashMap, HashSet};
 /// example a [`ColumnTransformer`](crate::pipeline::ColumnTransformer) that
 /// drops the remainder.
 ///
+/// # Inversion
+///
+/// `FeatureUnion` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform). The transformers are
+/// stored as `Box<dyn DataFrameTransformer>`, which carries no inverse method,
+/// so the union cannot reverse even an invertible set of them, and the
+/// horizontal concatenation has no single input domain to map back to. See the
+/// [module docs](crate::pipeline#inversion) for applying the per-step inverses
+/// by hand.
+///
 /// # Validation
 ///
 /// `fit` rejects a frame with 0 rows or 0 columns with
@@ -162,10 +172,10 @@ impl FeatureUnion {
 impl Default for FeatureUnion {
     /// Create an empty union with no transformers.
     ///
-    /// An empty union is not usable: [`Fit::fit`] rejects it as invalid input
-    /// and [`Transform::transform`] reports that no output columns were
-    /// produced. Prefer [`FeatureUnion::new`], which rejects the empty case up
-    /// front.
+    /// [`Fit::fit`] returns [`Error::InvalidInput`] for an empty union.
+    /// The union remains unfitted, so [`Transform::transform`] returns
+    /// [`Error::NotFitted`]. Prefer [`FeatureUnion::new`], which rejects
+    /// the empty case up front.
     fn default() -> Self {
         Self {
             transformers: Vec::new(),

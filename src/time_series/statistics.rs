@@ -65,17 +65,32 @@ impl RunningStdDev {
 /// Mean of a complete window. The caller has already filtered out nulls.
 pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
     let count = window.len() as f64;
-    let mean = window.iter().flatten().copied().sum::<f64>() / count;
-    if !mean.is_infinite() {
-        return mean;
+    let (sum, abs_sum) = window
+        .iter()
+        .flatten()
+        .fold((0.0_f64, 0.0_f64), |(s, a), &v| (s + v, a + v.abs()));
+    // A plain sum errs by at most about count * EPSILON * abs_sum; keep it when that is
+    // negligible next to the sum, and compensate only when large terms cancel or overflow.
+    if sum.is_finite() && abs_sum.is_finite() && count * f64::EPSILON * abs_sum <= 1e-12 * sum.abs()
+    {
+        return sum / count;
+    }
+    if abs_sum == 0.0 {
+        return sum / count;
     }
 
-    let magnitude = window.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
-    if !magnitude.is_finite() {
-        return mean;
-    }
-
-    let scale = power_of_two_scale(magnitude);
+    // A finite plain sum has finite partial sums, so compensation needs no rescaling, and
+    // rescaling would flush tiny terms next to huge ones to zero.
+    let scale = if sum.is_finite() {
+        1.0
+    } else {
+        let magnitude = window.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
+        if !magnitude.is_finite() {
+            // NaN and infinities propagate exactly as a plain sum would.
+            return sum / count;
+        }
+        power_of_two_scale(magnitude)
+    };
     let mut sum = 0.0_f64;
     let mut correction = 0.0_f64;
     for &value in window.iter().flatten() {
@@ -90,7 +105,10 @@ pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
         sum = next;
     }
     let total = sum + correction;
-    let mean = if total.abs() < 1.0 {
+    let mean = if !total.is_finite() {
+        // The parts are finite but their total overflows: divide them before combining.
+        (sum / count + correction / count) * scale
+    } else if total.abs() < 1.0 {
         // Rescale a small residual before dividing it into the subnormal range.
         (total * scale) / count
     } else {
@@ -101,32 +119,26 @@ pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
 
 /// Population standard deviation of a complete window.
 pub(super) fn window_std_dev(window: &[Option<f64>]) -> f64 {
-    if window[0] == Some(0.0)
-        && window[window.len() - 1] == Some(0.0)
-        && window.iter().flatten().all(|&v| v == 0.0)
+    let origin = window[0].unwrap_or(0.0);
+    if origin.is_finite()
+        && window[window.len() - 1] == Some(origin)
+        && window.iter().flatten().all(|&v| v == origin)
     {
         return 0.0;
     }
 
+    // Keep both passes relative to the first sample. Adding the origin back
+    // can round the mean of adjacent floats to one of the samples.
     let count = window.len() as f64;
-    let mean = window.iter().flatten().copied().sum::<f64>() / count;
-    let squares = window
-        .iter()
-        .flatten()
-        .map(|v| (v - mean).powi(2))
-        .sum::<f64>();
+    let offsets = window.iter().flatten().map(|v| v - origin);
+    let mean_offset = offsets.clone().sum::<f64>() / count;
+    let squares = offsets.map(|v| (v - mean_offset).powi(2)).sum::<f64>();
     let variance = squares / count;
-    if variance.is_normal() || variance.is_nan() {
+    if variance.is_normal() {
         return variance.sqrt();
     }
-    // Above this mean's magnitude, even a one-ULP difference has a representable square.
-    if squares == 0.0
-        && (mean.abs() >= f64::MIN_POSITIVE.sqrt() / f64::EPSILON
-            || window.iter().flatten().all(|&v| v == mean))
-    {
-        return 0.0;
-    }
 
+    // Even finite inputs can give NaN if subtracting opposite extremes overflows.
     let mut std_dev = RunningStdDev::new();
     for (i, &value) in window.iter().flatten().enumerate() {
         std_dev.push(value, i + 1);

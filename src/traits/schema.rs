@@ -213,7 +213,7 @@ pub trait RequiresSchema {
 /// # Errors
 ///
 /// Returns [`Error::InvalidInput`] when at least one requirement is unmet. The
-/// message starts with `SchemaValidator: input does not satisfy requirements:`
+/// message starts with `validate_schema: input does not satisfy requirements:`
 /// and then lists every violation on its own `  - ` line, so one call reports
 /// every problem in the frame rather than only the first.
 pub fn validate_schema(spec: &SchemaSpec, df: &DataFrame) -> Result<()> {
@@ -222,7 +222,7 @@ pub fn validate_schema(spec: &SchemaSpec, df: &DataFrame) -> Result<()> {
         return Ok(());
     }
 
-    let mut msg = String::from("SchemaValidator: input does not satisfy requirements:");
+    let mut msg = String::from("validate_schema: input does not satisfy requirements:");
     for v in &violations {
         msg.push_str("\n  - ");
         msg.push_str(&v.to_string());
@@ -317,7 +317,7 @@ mod tests {
         let err = validate_schema(&spec, &frame()).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
         let msg = err.to_string();
-        assert!(msg.contains("SchemaValidator"), "message: {msg}");
+        assert!(msg.contains("validate_schema"), "message: {msg}");
         assert!(
             msg.contains("Missing column 'target' (expected: Float64)"),
             "message: {msg}"
@@ -445,7 +445,7 @@ mod tests {
         let msg = validate_schema(&spec, &frame()).unwrap_err().to_string();
         let lines: Vec<&str> = msg.lines().collect();
         assert_eq!(lines.len(), 4, "message: {msg}");
-        assert!(lines[0].contains("SchemaValidator"), "message: {msg}");
+        assert!(lines[0].contains("validate_schema"), "message: {msg}");
         assert_eq!(lines[1], "  - Missing column 'target' (expected: Float64)");
         assert_eq!(
             lines[2],

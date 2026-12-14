@@ -44,6 +44,9 @@ let scaled = scaler.transform(data)?;
 | | `Winsorizer` | Clip extreme values at configurable quantiles (outlier capping) |
 | | `OutlierClipper` | Clip outliers via IQR, Z-score, or MAD statistical fences |
 | | `KBinsDiscretizer` | Bin continuous features into `n_bins` discrete bins (uniform, quantile, or k-means) as ordinal or one-hot |
+| **Distribution Transforms** | `LogTransformer` | Apply `ln`, `log1p`, `log2`, `log10`, or a logarithm with a custom base |
+| | `PowerTransformer` | Apply Yeo-Johnson or Box-Cox with a power fitted per column by maximum likelihood |
+| | `QuantileTransformer` | Map values to a uniform or normal distribution using fitted quantiles |
 | **Normalization** | `Normalizer` | Row-wise L1, L2, or Max normalization |
 | | `Binarizer` | Threshold-based binarization; in Float64 columns, nulls and NaN pass through as null |
 | **Encoding** | `OneHotEncoder` | Create binary dummy columns for categories; unseen categories error by default (`HandleUnknown`) |
@@ -62,6 +65,8 @@ let scaled = scaler.transform(data)?;
 | | `AutoImputer` | Pick the imputation strategy per column from the column's null fraction and skew |
 | | `MissingIndicator` | Binary columns marking where values were missing |
 | **Feature Generation** | `PolynomialFeatures` | Generate polynomial and interaction features |
+| | `InteractionFeatures` | Append pairwise products of `Float64` columns, optionally including squares |
+| | `RatioFeatures` | Append pairwise ratios of `Float64` columns, optionally in both directions |
 | | `Lagger` | Create lag features for time-series forecasting |
 | | `RollingAggregator` | Rolling window mean, std, min, max, sum |
 | | `ExpandingAggregator` | Expanding (cumulative) window mean, sum, min, max, std |
@@ -79,6 +84,8 @@ let scaled = scaler.transform(data)?;
 | | `ConditionalPipeline` | Route each column to a transformer by dtype, name pattern, or custom predicate |
 | | `CachedPipeline` | Cache each step's output and replay it for a repeated input |
 | **Selection** | `VarianceThreshold` | Remove low-variance features |
+| | `ConstantColumnRemover` | Drop columns of any dtype with at most one distinct non-null value by default |
+| | `DuplicateColumnRemover` | Keep the first of each group of columns with identical dtypes and values |
 | | `SelectKBest` | Select top-k features by statistical test (ANOVA F) |
 | | `SelectPercentile` | Select the top N% of features by statistical test |
 | | `CorrelationThreshold` | Drop features highly correlated with others |
@@ -87,7 +94,17 @@ let scaled = scaler.transform(data)?;
 | | `AutoPipeline` | Infer a preprocessing plan from the frame and assemble a fitted, inspectable `Pipeline`: cleaning, encoding, imputation and scaling |
 | **Schema** | `SchemaSpec` / `validate_schema` | Describe a transformer's required input columns and dtypes, check a frame before transforming, and report every mismatch in one error |
 | **Output schema** | `FeatureNamesOut` | Report the exact output column names, in order, that a fitted transformer's `transform` emits — without materialising data. Implemented by every transformer and threaded through `Pipeline`, `ColumnTransformer`, `FeatureUnion`, `ConditionalPipeline`, and `CachedPipeline` |
+| **Streaming** | `FitPartial` | Fit `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler` and `VarianceThreshold` one batch at a time; `TransformStreaming` transforms any stream of batches lazily |
+| | `OnlineStatistics` | Running count, mean, variance, min and max in O(1) memory, mergeable across batches; approximate quantiles with the `quantiles` feature |
+| | `PerColumnOnlineStatistics` | One `OnlineStatistics` per `Float64` column of a stream of `DataFrame` batches |
 | **Diagnostics** | `DataQualityReport` | Summarise nulls, per-column stats and outliers, cardinality, duplicate rows/columns, constant columns, and the preprocessing it recommends |
+
+## Cargo features
+
+| Feature | What it enables |
+|---|---|
+| `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). Needs Rust 1.95+. |
+| `parallel` | Runs `Normalizer::transform` and `FeatureHasher::transform` on the rayon thread pool. Output is identical to the default build. |
 
 ## Examples
 
@@ -321,6 +338,30 @@ enc.fit(df.clone())?;
 let result = enc.transform(df)?;  // adds hour_sin, hour_cos
 ```
 
+### Fitting in batches
+
+Data larger than memory can be fitted one batch at a time. `StandardScaler`,
+`MinMaxScaler`, `MaxAbsScaler` and `VarianceThreshold` implement `FitPartial`,
+and every transformer can transform a stream of batches lazily.
+
+```rust
+use featrs::prelude::*;
+
+let mut scaler = StandardScaler::new();
+for batch in batches.iter().cloned() {   // e.g. chunks read from disk
+    scaler.partial_fit(batch)?;
+}
+scaler.finalize_fit()?;                   // or: scaler.fit_batches(batches)?
+
+for scaled in scaler.transform_batches(more_batches) {
+    let scaled = scaled?;                 // one batch in memory at a time
+}
+```
+
+The fitted parameters match `fit` on the concatenated batches: exactly for
+`MinMaxScaler` and `MaxAbsScaler`, and up to floating-point rounding for the
+means and variances. Every batch must hold the `Float64` columns of the first.
+
 ### Feature Hasher
 
 ```rust
@@ -341,6 +382,11 @@ so refit downstream models after switching it.
 let mut fh = FeatureHasher::new(&["user_id", "category"], 100).field_aware(true);
 ```
 
+Buckets come from XXH3-64 with fixed seeds, so a value lands in the same
+bucket in every release from 0.7.0 on, on every target except big-endian
+AArch64 (see the `FeatureHasher` docs). Hashed output can be stored, and a
+model trained on it stays valid after an upgrade.
+
 ### Target encoding (leave-one-out)
 
 ```rust
@@ -356,7 +402,7 @@ let y = df!("revenue" => &[100.0_f64, 120.0, 200.0, 220.0, 240.0])?;
 let mut enc = LeaveOneOutEncoder::new().alpha(1.0);
 enc.fit(x.clone(), y)?;
 
-// Training rows: each row's category mean excludes its own target; the smoothing prior is the global mean over all training targets.
+// Training rows: each row's category mean and smoothing prior both exclude its own target.
 let encoded = enc.transform(x)?;
 
 // Unseen rows: full-sample category means smoothed with alpha; unseen categories get the global mean.

@@ -14,6 +14,8 @@ use std::collections::HashSet;
 ///
 /// For each column, computes `sin(2π * x / period)` and
 /// `cos(2π * x / period)`, preserving the cyclic relationship.
+/// Finite inputs are reduced modulo the period before calculating the angle
+/// to avoid overflow. Nulls stay null, and non-finite inputs produce NaN.
 ///
 /// Periods are validated at [`fit`](Fit::fit) time: every period must be
 /// `>= 1`; otherwise `fit` returns [`Error::InvalidInput`] whose message
@@ -152,14 +154,11 @@ impl Transform<DataFrame> for CyclicalEncoder {
                 ))
             })?;
 
-            let sin_vals: ChunkedArray<Float64Type> = ca
-                .iter()
-                .map(|opt| opt.map(|v| (two_pi * v / period).sin()))
-                .collect();
-            let cos_vals: ChunkedArray<Float64Type> = ca
-                .iter()
-                .map(|opt| opt.map(|v| (two_pi * v / period).cos()))
-                .collect();
+            let angle = |v| two_pi * (v % period) / period;
+            let sin_vals: ChunkedArray<Float64Type> =
+                ca.iter().map(|opt| opt.map(|v| angle(v).sin())).collect();
+            let cos_vals: ChunkedArray<Float64Type> =
+                ca.iter().map(|opt| opt.map(|v| angle(v).cos())).collect();
 
             let sin_name = format!("{}_sin", col);
             let cos_name = format!("{}_cos", col);
@@ -225,6 +224,42 @@ mod tests {
         // hour 6 (90°): sin=1, cos=0
         assert_relative_eq!(sin.get(1).unwrap(), 1.0, epsilon = 1e-6);
         assert_relative_eq!(cos.get(1).unwrap(), 0.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_cyclical_encoding_wraps_large_finite_values() {
+        let vals = [
+            Some(1e308_f64),
+            Some(8.0),
+            Some(-1e308),
+            Some(-8.0),
+            Some(6.0),
+            Some(30.0),
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ];
+        let col = Column::from(Series::new("hour".into(), &vals));
+        let df = DataFrame::new(vals.len(), vec![col]).unwrap();
+        let mut enc = CyclicalEncoder::new(&["hour"], 24);
+        enc.fit(df.clone()).unwrap();
+        let result = enc.transform(df).unwrap();
+
+        for name in ["hour_sin", "hour_cos"] {
+            let values = result.column(name).unwrap().f64().unwrap();
+            for (wrapped, reference) in [(0, 1), (2, 3), (5, 4)] {
+                assert_relative_eq!(
+                    values.get(wrapped).unwrap(),
+                    values.get(reference).unwrap(),
+                    epsilon = 1e-12
+                );
+            }
+            assert_eq!(values.get(6), None);
+            for row in 7..vals.len() {
+                assert!(values.get(row).unwrap().is_nan());
+            }
+        }
     }
 
     #[test]

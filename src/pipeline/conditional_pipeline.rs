@@ -108,6 +108,16 @@ impl ColumnPredicate {
 /// fitted on it. A column the fitted plan cannot find is reported as
 /// [`Error::InvalidInput`].
 ///
+/// # Inversion
+///
+/// `ConditionalPipeline` does not implement
+/// [`InverseTransform`](crate::traits::InverseTransform). Rules and the
+/// fallback hold `Box<dyn DataFrameTransformer>`, which has no inverse method,
+/// and the fitted routing plan is what decides where each column went, so the
+/// inverse would have to replay that plan. See the
+/// [module docs](crate::pipeline#inversion) for applying the per-step inverses
+/// by hand.
+///
 /// # Empty results
 ///
 /// A configuration with neither rules nor a fallback is rejected by `fit`, as is

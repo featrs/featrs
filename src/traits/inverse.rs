@@ -10,6 +10,19 @@
 //! binarizers, discretizers and feature selectors do not: they either collapse
 //! several inputs onto one output or drop information outright.
 //!
+//! # Composition
+//!
+//! Invertibility does not compose through the pipeline types.
+//! [`Pipeline`](crate::pipeline::Pipeline),
+//! [`ColumnTransformer`](crate::pipeline::ColumnTransformer),
+//! [`FeatureUnion`](crate::pipeline::FeatureUnion),
+//! [`ConditionalPipeline`](crate::pipeline::ConditionalPipeline) and
+//! [`CachedPipeline`](crate::pipeline::CachedPipeline) store their steps as
+//! `Box<dyn DataFrameTransformer>` and implement neither [`InverseTransform`]
+//! nor [`HasInverse`], even when every step is invertible. Apply each step's
+//! inverse in reverse order outside the composition; the
+//! [pipeline module docs](crate::pipeline#inversion) show the worked example.
+//!
 //! # Semantics
 //!
 //! - Calling `inverse_transform` before `fit` returns [`Error::NotFitted`](crate::traits::Error::NotFitted).

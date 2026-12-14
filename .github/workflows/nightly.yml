@@ -25,16 +25,18 @@ jobs:
 
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Install cargo-edit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-edit
 
@@ -55,6 +57,26 @@ jobs:
             changed=$(git diff --name-only "$latest_tag"..HEAD \
               | grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|.*\.md|\.github/|docs/)' \
               || true)
+            if [ -z "$changed" ]; then
+              # Ignore the package version bump on synthetic nightly tags.
+              changed=$(python3 - "$latest_tag" <<'PY'
+          import subprocess
+          import sys
+          import tomllib
+
+          def manifest_without_version(revision):
+              text = subprocess.check_output(
+                  ["git", "show", f"{revision}:Cargo.toml"], encoding="utf-8"
+              )
+              manifest = tomllib.loads(text)
+              manifest["package"].pop("version", None)
+              return manifest
+
+          if manifest_without_version(sys.argv[1]) != manifest_without_version("HEAD"):
+              print("Cargo.toml")
+          PY
+              )
+            fi
             if [ -z "$changed" ]; then
               latest_version=${latest_tag#v}
               published=false

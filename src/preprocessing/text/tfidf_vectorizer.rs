@@ -178,6 +178,10 @@ impl TFIDFVectorizer {
     }
 
     /// Set the inclusive n-gram length range (default `(1, 1)`, unigrams).
+    ///
+    /// An n-gram is the `n` adjacent tokens joined with a single space, e.g.
+    /// `"the cat"` under `ngram_range(2, 2)`. When `hi >= 2`, a token that
+    /// contains a space is rejected, because its terms would be ambiguous.
     pub fn ngram_range(mut self, lo: usize, hi: usize) -> Self {
         self.ngram_range = (lo, hi);
         self.reset();
@@ -632,6 +636,23 @@ mod tests {
         );
         for (name, column) in expected {
             assert_values(df, name, column);
+        }
+    }
+
+    #[test]
+    fn test_spaced_tokens_with_ngrams_are_rejected() {
+        // Issue #303, through the inner CountVectorizer: ["x y", "z"] and
+        // ["x", "y z"] would share the term "x y z".
+        let mut v = TFIDFVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex(r"[a-z ]+".into()))
+            .ngram_range(2, 2);
+        match v.fit(make_df(&["x y|z", "x|y z"])) {
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.starts_with("TFIDFVectorizer: token"), "{message}");
+                assert!(message.contains("\"x y\""), "{message}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
         }
     }
 
