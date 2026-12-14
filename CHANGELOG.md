@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `parallel` cargo feature runs `Normalizer::transform` and
+  `FeatureHasher::transform` on the rayon thread pool. Output is identical to
+  the default build: the normalizer applies the same arithmetic to every value,
+  and the hasher's bucket sums are exact. At 10,000 x 100 the normalizer is
+  about 79% faster and the hasher about 73% faster than the default build.
+  rayon is already in the dependency graph through Polars (#25).
 - Criterion benchmark suites in `benches/` cover the scalers, one-hot encoding,
   polynomial features, feature hashing, composed pipelines, rolling
   aggregation, and the statistics kernels the scalers rely on, with hand loops
@@ -30,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `FeatureHasher::transform` moves each bucket into its output column instead
+  of copying it, and allocates the buckets zeroed instead of cloning one. The
+  default build's transform is about 55% faster on the feature-hashing
+  benchmark (#25).
 - `StandardScaler`, `MinMaxScaler`, `RobustScaler`, and `VarianceThreshold`
   compute their fit statistics with Polars kernels instead of hand loops.
   `MinMaxScaler::fit` and `RobustScaler::fit` no longer copy the column into a
