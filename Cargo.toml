@@ -13,14 +13,23 @@ categories = ["science", "data-structures"]
 
 [dependencies]
 polars = "0.54"
+rayon = { version = "1", optional = true }
 regex = "1"
 statrs = "0.19"
+tdigest = { version = "1.1", optional = true }
 thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
 # LazyFrame support. Needs Rust 1.95+, because the Polars lazy engine
 # compiles `polars-stream`, which uses `Atomic*::try_update`.
 lazy = ["polars/lazy", "polars/strings", "polars/log"]
+# Approximate quantiles in `OnlineStatistics` through a t-digest.
+quantiles = ["dep:tdigest"]
+# Run `Normalizer::transform` and `FeatureHasher::transform` on the rayon
+# thread pool. Output is identical to the sequential build. rayon is already
+# in the dependency graph through Polars.
+parallel = ["dep:rayon"]
 
 [dev-dependencies]
 approx = "0.5"
@@ -60,6 +69,10 @@ harness = false
 
 [[bench]]
 name = "normalizer"
+harness = false
+
+[[bench]]
+name = "online_stats"
 harness = false
 
 [[bench]]

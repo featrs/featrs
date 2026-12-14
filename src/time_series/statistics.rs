@@ -230,32 +230,26 @@ impl RunningSum {
 
 /// Population standard deviation of a complete window.
 pub(super) fn window_std_dev(window: &[Option<f64>]) -> f64 {
-    if window[0] == Some(0.0)
-        && window[window.len() - 1] == Some(0.0)
-        && window.iter().flatten().all(|&v| v == 0.0)
+    let origin = window[0].unwrap_or(0.0);
+    if origin.is_finite()
+        && window[window.len() - 1] == Some(origin)
+        && window.iter().flatten().all(|&v| v == origin)
     {
         return 0.0;
     }
 
+    // Keep both passes relative to the first sample. Adding the origin back
+    // can round the mean of adjacent floats to one of the samples.
     let count = window.len() as f64;
-    let mean = window.iter().flatten().copied().sum::<f64>() / count;
-    let squares = window
-        .iter()
-        .flatten()
-        .map(|v| (v - mean).powi(2))
-        .sum::<f64>();
+    let offsets = window.iter().flatten().map(|v| v - origin);
+    let mean_offset = offsets.clone().sum::<f64>() / count;
+    let squares = offsets.map(|v| (v - mean_offset).powi(2)).sum::<f64>();
     let variance = squares / count;
-    if variance.is_normal() || variance.is_nan() {
+    if variance.is_normal() {
         return variance.sqrt();
     }
-    // Above this mean's magnitude, even a one-ULP difference has a representable square.
-    if squares == 0.0
-        && (mean.abs() >= f64::MIN_POSITIVE.sqrt() / f64::EPSILON
-            || window.iter().flatten().all(|&v| v == mean))
-    {
-        return 0.0;
-    }
 
+    // Even finite inputs can give NaN if subtracting opposite extremes overflows.
     let mut std_dev = RunningStdDev::new();
     for (i, &value) in window.iter().flatten().enumerate() {
         std_dev.push(value, i + 1);

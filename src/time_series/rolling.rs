@@ -371,6 +371,20 @@ mod tests {
     }
 
     #[test]
+    fn test_rolling_std_is_invariant_to_a_common_offset() {
+        // At 2^52 the two values are exact, but their midpoint isn't (issue #493).
+        for base in [0.0_f64, 2.0_f64.powi(52)] {
+            let frame = df!("x" => [base, base + 1.0, base]).unwrap();
+            let mut aggregator = RollingAggregator::new(&["x"], 2, RollingFn::Std);
+            aggregator.fit(frame.clone()).unwrap();
+            let output = aggregator.transform(frame).unwrap();
+            let std = output.column("x_std_2").unwrap().f64().unwrap();
+            assert_eq!(std.get(1), Some(0.5), "ascending, base: {base}");
+            assert_eq!(std.get(2), Some(0.5), "descending, base: {base}");
+        }
+    }
+
+    #[test]
     fn test_finite_rolling_std_at_extreme_scales() {
         let max = f64::MAX;
         let below_max = f64::from_bits(max.to_bits() - 1);
@@ -393,12 +407,13 @@ mod tests {
     #[test]
     fn test_rolling_std_propagates_nonfinite_values() {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let frame = df!("x" => [value, 1.0]).unwrap();
+            let frame = df!("x" => [value, value, 1.0]).unwrap();
             let mut aggregator = RollingAggregator::new(&["x"], 2, RollingFn::Std);
             aggregator.fit(frame.clone()).unwrap();
             let output = aggregator.transform(frame).unwrap();
             let std = output.column("x_std_2").unwrap().f64().unwrap();
             assert!(std.get(1).unwrap().is_nan());
+            assert!(std.get(2).unwrap().is_nan());
         }
     }
 

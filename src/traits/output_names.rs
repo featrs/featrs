@@ -38,11 +38,11 @@ use crate::traits::{Error, Result};
 
 /// A fitted transformer that can describe the columns its `transform` emits.
 ///
-/// Implementations must be called only after a successful `fit`; calling
-/// `feature_names_out` before `fit` returns [`Error::NotFitted`]. The result
-/// depends on the fitted state (learned categories, selected columns, bin
-/// edges, …) and on `input_columns`, which are the columns of the frame that
-/// would be passed to `transform`, in frame order.
+/// For transformers that use fitted state to describe their output, call
+/// `feature_names_out` after a successful `fit`. The result depends on that
+/// state (learned categories, selected columns, bin edges, …) and on
+/// `input_columns`, which are the columns of the frame that would be passed
+/// to `transform`, in frame order.
 ///
 /// The returned names are exactly the output column names of `transform` for
 /// that input, in output order. When `transform` would reject the input — a
@@ -51,21 +51,38 @@ use crate::traits::{Error, Result};
 /// instead of a schema. Extra input columns are allowed only when `transform`
 /// ignores them, matching `transform` exactly.
 ///
-/// The method has a default body returning the input names unchanged, so
-/// existing third-party [`DataFrameTransformer`](crate::pipeline::DataFrameTransformer)
-/// implementations keep compiling when this trait grows new requirements.
+/// The default implementation returns the input names unchanged, including
+/// before `fit`. It is available to third-party
+/// [`DataFrameTransformer`](crate::pipeline::DataFrameTransformer) implementations
+/// that preserve their input columns.
 /// Transformers whose `transform` drops, renames, or generates columns must
 /// override it.
 pub trait FeatureNamesOut {
     /// Returns the output column names that `transform` will produce for a
     /// frame whose columns are `input_columns`, in output order.
     ///
+    /// # Examples
+    ///
+    /// A pass-through implementation can use the default without fitting:
+    ///
+    /// ```rust
+    /// use featrs::traits::FeatureNamesOut;
+    ///
+    /// struct PassThrough;
+    /// impl FeatureNamesOut for PassThrough {}
+    ///
+    /// let columns = vec!["city".to_owned(), "zip".to_owned()];
+    /// assert_eq!(PassThrough.feature_names_out(&columns)?, columns);
+    /// # Ok::<(), featrs::traits::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::NotFitted`] if the transformer has not been fitted.
-    /// Returns [`Error::InvalidInput`] when the transformer cannot describe an
-    /// output for this input (for example a single-column encoder given an
-    /// empty input).
+    /// Implementations that require fitted state return [`Error::NotFitted`]
+    /// before a successful fit. Implementations return [`Error::InvalidInput`]
+    /// when they cannot describe an output for this input (for example a
+    /// single-column encoder given an empty input). The default always returns
+    /// the supplied names.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         Ok(input_columns.to_vec())
     }

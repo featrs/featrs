@@ -125,6 +125,9 @@ impl StringCleaner {
     }
 
     /// Collapse each run of internal Unicode whitespace to one ASCII space.
+    ///
+    /// This operation preserves leading and trailing runs. Enable
+    /// [`trim`](Self::trim) to remove them before collapsing internal runs.
     pub fn collapse_internal_ws(mut self) -> Self {
         self.invalidate_fit();
         self.collapse_internal_ws = true;
@@ -159,15 +162,11 @@ impl StringCleaner {
     }
 
     fn clean_value(&self, value: &str) -> String {
-        let mut cleaned = if self.trim {
-            value.trim().to_owned()
-        } else {
-            value.to_owned()
+        let value = if self.trim { value.trim() } else { value };
+        let mut cleaned = match &self.collapse_ws_regex {
+            Some(regex) => collapse_internal_whitespace(value, regex),
+            None => value.to_owned(),
         };
-
-        if let Some(regex) = &self.collapse_ws_regex {
-            cleaned = regex.replace_all(&cleaned, " ").into_owned();
-        }
 
         cleaned = match self.case_style {
             CaseStyle::Original => cleaned,
@@ -192,6 +191,20 @@ impl Default for StringCleaner {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Collapse runs within the non-whitespace boundaries of the value.
+fn collapse_internal_whitespace(value: &str, regex: &Regex) -> String {
+    let without_leading = value.trim_start();
+    let leading_len = value.len() - without_leading.len();
+    let core = without_leading.trim_end();
+    let trailing_start = leading_len + core.len();
+
+    let mut collapsed = String::with_capacity(value.len());
+    collapsed.push_str(&value[..leading_len]);
+    collapsed.push_str(regex.replace_all(core, " ").as_ref());
+    collapsed.push_str(&value[trailing_start..]);
+    collapsed
 }
 
 fn capitalize_word(word: &str) -> String {
@@ -456,6 +469,70 @@ mod tests {
         assert_eq!(
             values(&cleaner.transform(df).unwrap()),
             vec![Some("a b c".into()), Some("a b c".into()), Some("".into())]
+        );
+    }
+
+    #[test]
+    fn test_collapse_preserves_outer_unicode_whitespace_without_trim() {
+        // Without trim, leading and trailing runs are outer whitespace and
+        // must survive verbatim while interior runs collapse to one ASCII
+        // space. The runs mix several Unicode whitespace characters.
+        let df = frame(&[
+            Some("\u{00A0}\u{2003}alpha\u{3000}\u{00A0}\u{2003}beta\u{202F}gamma\u{00A0}\u{2003}"),
+            Some("\u{3000}one\u{2003}two\u{00A0}"),
+        ]);
+        let mut cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .collapse_internal_ws();
+        cleaner.fit(df.clone()).unwrap();
+
+        assert_eq!(
+            values(&cleaner.transform(df).unwrap()),
+            vec![
+                Some("\u{00A0}\u{2003}alpha beta gamma\u{00A0}\u{2003}".into()),
+                Some("\u{3000}one two\u{00A0}".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_trim_then_collapse_unicode_whitespace_matches_ascii_behaviour() {
+        let df = frame(&[
+            Some(" \u{00A0} alpha\u{3000}\u{2003}beta \u{00A0} "),
+            Some("\u{2003}"),
+        ]);
+        let mut cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .trim()
+            .collapse_internal_ws();
+        cleaner.fit(df.clone()).unwrap();
+
+        assert_eq!(
+            values(&cleaner.transform(df).unwrap()),
+            vec![Some("alpha beta".into()), Some("".into())]
+        );
+    }
+
+    #[test]
+    fn test_all_unicode_whitespace_is_preserved_without_trim() {
+        let df = frame(&[Some("\u{00A0}\u{3000}\t "), None]);
+        let mut collapse = StringCleaner::new()
+            .columns(&["text"])
+            .collapse_internal_ws();
+        collapse.fit(df.clone()).unwrap();
+        assert_eq!(
+            values(&collapse.transform(df.clone()).unwrap()),
+            vec![Some("\u{00A0}\u{3000}\t ".into()), None]
+        );
+
+        let mut trim = StringCleaner::new()
+            .columns(&["text"])
+            .trim()
+            .collapse_internal_ws();
+        trim.fit(df.clone()).unwrap();
+        assert_eq!(
+            values(&trim.transform(df).unwrap()),
+            vec![Some("".into()), None]
         );
     }
 
