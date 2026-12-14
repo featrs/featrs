@@ -17,8 +17,41 @@ use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use xxhash_rust::xxh3::xxh3_64_with_seed;
+
+/// Seed of the hash that picks a value's bucket.
+///
+/// Part of the frozen hashing contract: changing it moves every value to a
+/// different bucket, which breaks every model trained on hashed output.
+const INDEX_SEED: u64 = 0;
+
+/// Seed of the hash that picks a value's sign. Frozen like [`INDEX_SEED`].
+const SIGN_SEED: u64 = 1;
+
+/// The two XXH3 seeds used for the values of one column.
+#[derive(Clone, Copy)]
+struct HashSeeds {
+    index: u64,
+    sign: u64,
+}
+
+impl HashSeeds {
+    /// Seeds for value-only hashing, or for values of `field` when hashing is
+    /// field-aware. A field's seeds are the XXH3 hashes of its name under the
+    /// base seeds, so the same value under two fields hashes independently.
+    fn new(field: Option<&str>) -> Self {
+        match field {
+            None => Self {
+                index: INDEX_SEED,
+                sign: SIGN_SEED,
+            },
+            Some(field) => Self {
+                index: xxh3_64_with_seed(field.as_bytes(), INDEX_SEED),
+                sign: xxh3_64_with_seed(field.as_bytes(), SIGN_SEED),
+            },
+        }
+    }
+}
 
 /// Map categorical columns to a fixed number of hash buckets.
 ///
@@ -43,6 +76,15 @@ use std::hash::{Hash, Hasher};
 /// selected. Output produced with
 /// and without it is not comparable, so a model trained on one must not be fed
 /// the other; refit downstream steps after switching the mode.
+///
+/// # Stability
+///
+/// Buckets and signs come from XXH3-64, whose output is fixed by the xxHash
+/// specification, under two frozen seeds. A value is therefore hashed to the
+/// same bucket and sign on every platform, in every build, and in every
+/// release of featrs from 0.7.0 on, so hashed output can be stored and a model
+/// trained on it stays valid. Changing the hash function or a seed is a
+/// breaking change.
 ///
 /// # Output budget
 ///
@@ -187,28 +229,19 @@ impl FeatureHasher {
         }
     }
 
-    /// Map `s` to a `(bucket, sign)` pair. Two independent `DefaultHasher`
-    /// instances (seeded differently) produce the index and the sign bit, so
-    /// collisions across the two are uncorrelated. A `field` is hashed ahead
-    /// of the value in both, so the same value under two fields is hashed
-    /// independently.
-    fn hash_to_bucket(field: Option<&str>, s: &str, n: usize) -> (usize, f64) {
-        let mut h_idx = DefaultHasher::new();
-        0u8.hash(&mut h_idx);
-        if let Some(field) = field {
-            field.hash(&mut h_idx);
-        }
-        s.hash(&mut h_idx);
-        let idx = (h_idx.finish() as usize) % n;
-
-        let mut h_sign = DefaultHasher::new();
-        1u8.hash(&mut h_sign);
-        if let Some(field) = field {
-            field.hash(&mut h_sign);
-        }
-        s.hash(&mut h_sign);
-        let sign = if h_sign.finish() & 1 == 1 { 1.0 } else { -1.0 };
-
+    /// Map `s` to a `(bucket, sign)` pair. Two XXH3-64 hashes of the value's
+    /// UTF-8 bytes under different seeds produce the index and the sign bit,
+    /// so collisions across the two are uncorrelated. The index is reduced
+    /// in `u64`, so it does not depend on the platform's pointer width.
+    fn hash_to_bucket(seeds: HashSeeds, s: &str, n: usize) -> (usize, f64) {
+        let bytes = s.as_bytes();
+        // `n` is a `usize`, so the remainder is below `n` and fits in `usize`.
+        let idx = (xxh3_64_with_seed(bytes, seeds.index) % n as u64) as usize;
+        let sign = if xxh3_64_with_seed(bytes, seeds.sign) & 1 == 1 {
+            1.0
+        } else {
+            -1.0
+        };
         (idx, sign)
     }
 }
@@ -287,10 +320,10 @@ impl Transform<DataFrame> for FeatureHasher {
                     e
                 ))
             })?;
-            let field = self.field_aware.then_some(col.as_str());
+            let seeds = HashSeeds::new(self.field_aware.then_some(col.as_str()));
             for (i, opt) in ca.iter().enumerate() {
                 if let Some(val) = opt {
-                    let (idx, sign) = Self::hash_to_bucket(field, val, self.n_features);
+                    let (idx, sign) = Self::hash_to_bucket(seeds, val, self.n_features);
                     buckets[idx][i] += sign;
                 }
             }
@@ -339,12 +372,78 @@ mod tests {
     #[test]
     fn test_hash_to_bucket_signed_and_deterministic() {
         for s in &["red", "blue", "green", "x", "y", "a very long category"] {
-            let (idx, sign) = FeatureHasher::hash_to_bucket(None, s, 64);
+            let (idx, sign) = FeatureHasher::hash_to_bucket(HashSeeds::new(None), s, 64);
             assert!(idx < 64, "index out of range for '{s}'");
             assert!(sign == 1.0 || sign == -1.0, "sign must be ±1 for '{s}'");
             // Determinism: same input, same output.
-            let (idx2, sign2) = FeatureHasher::hash_to_bucket(None, s, 64);
+            let (idx2, sign2) = FeatureHasher::hash_to_bucket(HashSeeds::new(None), s, 64);
             assert_eq!((idx, sign), (idx2, sign2));
+        }
+    }
+
+    /// The hash crate implements the XXH3 specification: the empty input
+    /// under seed 0 hashes to the reference test vector.
+    #[test]
+    fn test_xxh3_matches_reference_vector() {
+        assert_eq!(xxh3_64_with_seed(b"", 0), 0x2D06_8005_38D3_94C2);
+    }
+
+    /// Bucket assignment is a frozen contract (issue #26): these buckets and
+    /// signs were computed independently with the reference xxHash C library
+    /// (Python `xxhash.xxh3_64_intdigest`). Short, medium and long inputs
+    /// take different XXH3 code paths, so each length class is pinned. If
+    /// this test fails, previously hashed output and every model trained on
+    /// it are no longer valid.
+    #[test]
+    fn test_bucket_assignment_is_frozen() {
+        let n = 1 << 20;
+        let medium = "y".repeat(100);
+        let long = "x".repeat(242);
+        let value_only = [
+            ("red", 943_957, 1.0),
+            ("blue", 402_707, 1.0),
+            ("", 234_690, 1.0),
+            ("ünïcödé", 717_681, -1.0),
+            (medium.as_str(), 39_861, 1.0),
+            (long.as_str(), 973_453, 1.0),
+        ];
+        for (value, idx, sign) in value_only {
+            assert_eq!(
+                FeatureHasher::hash_to_bucket(HashSeeds::new(None), value, n),
+                (idx, sign),
+                "value {value:?}"
+            );
+        }
+
+        let color = HashSeeds::new(Some("color"));
+        assert_eq!(
+            FeatureHasher::hash_to_bucket(color, "red", n),
+            (693_561, 1.0)
+        );
+        assert_eq!(
+            FeatureHasher::hash_to_bucket(color, "blue", n),
+            (1_008_836, -1.0)
+        );
+    }
+
+    /// `transform` writes each value's signed unit into its frozen bucket.
+    #[test]
+    fn test_transform_output_is_frozen() {
+        let c = Column::from(Series::new("color".into(), &["red", "blue", "red"]));
+        let df = DataFrame::new(3, vec![c]).unwrap();
+        let mut fh = FeatureHasher::new(&["color"], 8);
+        fh.fit(df.clone()).unwrap();
+        let out = fh.transform(df).unwrap();
+
+        // 943_957 % 8 == 5 and 402_707 % 8 == 3; both signs are +1.
+        for (idx, column) in out.columns().iter().enumerate() {
+            let values: Vec<f64> = column.f64().unwrap().into_no_null_iter().collect();
+            let expected = match idx {
+                5 => vec![1.0, 0.0, 1.0],
+                3 => vec![0.0, 1.0, 0.0],
+                _ => vec![0.0; 3],
+            };
+            assert_eq!(values, expected, "hashed_{idx}");
         }
     }
 

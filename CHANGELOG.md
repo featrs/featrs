@@ -50,6 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `FeatureHasher` hashes with XXH3-64 under two frozen seeds instead of the
+  standard library's `DefaultHasher`. `DefaultHasher` is SipHash, and its
+  algorithm is unspecified and may change between Rust releases. XXH3's output is
+  fixed by the xxHash specification, so a value now maps to the same bucket and
+  sign on every platform, in every build, and in every later release. This
+  moves every value to a new bucket and sign once: re-fit any model trained on
+  `FeatureHasher` output, and re-hash any stored output, before using it with
+  this release. `transform` is about a third faster on the feature-hashing
+  benchmark (#26).
 - `LeaveOneOutEncoder` training encodings no longer depend on the row's own
   target. The smoothing prior and the singleton fallback are now the mean of
   the other rows' usable targets instead of the global mean over every row,
