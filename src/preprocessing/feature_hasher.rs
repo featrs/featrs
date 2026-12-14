@@ -81,10 +81,14 @@ impl HashSeeds {
 ///
 /// Buckets and signs come from XXH3-64, whose output is fixed by the xxHash
 /// specification, under two frozen seeds. A value is therefore hashed to the
-/// same bucket and sign on every platform, in every build, and in every
-/// release of featrs from 0.7.0 on, so hashed output can be stored and a model
-/// trained on it stays valid. Changing the hash function or a seed is a
-/// breaking change.
+/// same bucket and sign in every build and in every release of featrs from
+/// 0.7.0 on, so hashed output can be stored and a model trained on it stays
+/// valid. Changing the hash function or a seed is a breaking change.
+///
+/// This holds on every little-endian target and on big-endian targets without
+/// NEON, such as s390x and PowerPC. On big-endian AArch64 (`aarch64_be`, a
+/// tier-3 target) the hash crate's NEON path reads values longer than 240
+/// bytes in native byte order, so those values can land in other buckets.
 ///
 /// # Output budget
 ///

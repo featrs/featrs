@@ -54,10 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   standard library's `DefaultHasher`. `DefaultHasher` is SipHash, and its
   algorithm is unspecified and may change between Rust releases. XXH3's output is
   fixed by the xxHash specification, so a value now maps to the same bucket and
-  sign on every platform, in every build, and in every later release. This
-  moves every value to a new bucket and sign once: re-fit any model trained on
-  `FeatureHasher` output, and re-hash any stored output, before using it with
-  this release. `transform` is about a third faster on the feature-hashing
+  sign in every build and every later release, on every target except
+  big-endian AArch64. This moves every value to a new bucket and sign once:
+  re-fit any model trained on `FeatureHasher` output with this release, and
+  regenerate stored hashed output from the original strings. Stored output
+  holds bucket sums, so it cannot be converted. `transform` is about a third faster on the feature-hashing
   benchmark (#26).
 - `LeaveOneOutEncoder` training encodings no longer depend on the row's own
   target. The smoothing prior and the singleton fallback are now the mean of
