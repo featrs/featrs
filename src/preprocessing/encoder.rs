@@ -1004,9 +1004,7 @@ impl Transform<DataFrame> for FrequencyEncoder {
 /// - A column with a single category is encoded as one all-zero bit column.
 /// - String columns that are entirely null at fit time are skipped (they
 ///   have no categories to map) and pass through the output unchanged.
-/// - Categories seen during `transform` but not during `fit` are encoded as
-///   an all-zeros vector (a safe, uninformative default).
-/// - Null values are preserved as null across every bit column.
+/// - Unseen categories and null values produce nulls across every bit column.
 /// - Non-string columns pass through the output unchanged; each fitted
 ///   string column is replaced, in place, by its bit columns.
 /// - Output columns are `UInt32` (`0`/`1`). Many downstream transformers in
@@ -1269,13 +1267,13 @@ impl Transform<DataFrame> for BinaryEncoder {
 
                     for j in 0..n_bits {
                         let bit_name = format!("{name}_bit_{j}");
-                        // Bit `j` is the `2^j`-place (least-significant) bit of
-                        // the category ID. Unseen categories (no mapping entry)
-                        // encode as ID 0, i.e. an all-zeros vector.
+                        // Bit `j` is the `2^j`-place bit of the fitted category ID.
                         let encoded: ChunkedArray<UInt32Type> = ca
                             .iter()
-                            .map(|opt| {
-                                opt.map(|v| (mapping.get(v).copied().unwrap_or(0) >> j as u32) & 1)
+                            .map(|value| {
+                                value
+                                    .and_then(|category| mapping.get(category).copied())
+                                    .map(|id| (id >> j as u32) & 1)
                             })
                             .collect();
                         let mut series = encoded.into_series();
@@ -2583,32 +2581,49 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_encoder_unseen_category_all_zeros() {
+    fn test_binary_encoder_unseen_category_is_null_in_every_bit() {
         let mut enc = BinaryEncoder::new();
         let train = DataFrame::new(
-            3,
-            vec![Column::from(Series::new("c".into(), &["a", "a", "b"]))],
+            4,
+            vec![Column::from(Series::new("c".into(), &["a", "b", "c", "d"]))],
         )
         .unwrap();
         enc.fit(train).unwrap();
 
         let test = DataFrame::new(
-            3,
-            vec![Column::from(Series::new("c".into(), &["a", "zzz", "b"]))],
+            6,
+            vec![Column::from(Series::new(
+                "c".into(),
+                &[
+                    Some("a"),
+                    Some("zzz"),
+                    Some("b"),
+                    None,
+                    Some("c"),
+                    Some("d"),
+                ],
+            ))],
         )
         .unwrap();
         let result = enc.transform(test).unwrap();
 
-        // a=0, b=1; unseen "zzz" -> all-zero vector.
-        let bit0: Vec<u32> = result
+        assert_eq!(result.width(), 2);
+        let bit0: Vec<Option<u32>> = result
             .column("c_bit_0")
             .unwrap()
             .u32()
             .unwrap()
             .iter()
-            .flatten()
             .collect();
-        assert_eq!(bit0, vec![0, 0, 1]);
+        let bit1: Vec<Option<u32>> = result
+            .column("c_bit_1")
+            .unwrap()
+            .u32()
+            .unwrap()
+            .iter()
+            .collect();
+        assert_eq!(bit0, vec![Some(0), None, Some(1), None, Some(0), Some(1)]);
+        assert_eq!(bit1, vec![Some(0), None, Some(0), None, Some(1), Some(1)]);
     }
 
     #[test]
