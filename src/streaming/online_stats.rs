@@ -33,9 +33,27 @@
 //!   `f64` range. Scaling by a power of two is exact for every value of at
 //!   least about `1e-307` in magnitude, so nothing is lost on ordinary data.
 //!
-//! A variance that is itself larger than `f64::MAX`, such as that of
-//! `[-1e200, 1e200]`, is reported as infinite, and so is its standard
-//! deviation. The mean, minimum and maximum stay exact.
+//! # Limits of the range
+//!
+//! The accumulator stores a sixteenth of `n` times the variance, the sum of
+//! the squared quarter-deviations, so it covers a bounded range of spreads:
+//!
+//! * The variance is reported as infinite once `n * variance` exceeds about
+//!   `16 * f64::MAX`, and its standard deviation with it. That is earlier than
+//!   a variance above `f64::MAX` for a large `n`: a hundred values alternating
+//!   between `-1e154` and `1e154` have a representable variance of `1e308`, and
+//!   still report infinity. `[-1e200, 1e200]` is infinite for any `n`.
+//! * A spread whose squared quarter-deviations are below the smallest normal
+//!   `f64` (deviations under about `1e-154`) underflows, and the variance and
+//!   standard deviation read `0.0`. `[1e-200, 2e-200, 3e-200]` is one example.
+//!   The in-memory transformers have the same limit, so this is not a
+//!   regression against them.
+//! * A value below about `1e-307` loses its low bits when it is quartered, so
+//!   a subnormal mean is approximate.
+//!
+//! The mean, minimum and maximum stay exact in all three cases, except for the
+//! subnormal mean. The minimum and maximum of a zero and a negative zero keep
+//! whichever was added first.
 
 use crate::traits::{Error, Result};
 use polars::prelude::*;
@@ -290,7 +308,9 @@ impl OnlineStatistics {
         match self.count.checked_sub(ddof) {
             Some(denom) if denom > 0 && self.count > 0 => {
                 // Divide first: `quarter_m2 / denom` is a sixteenth of the
-                // variance, so only a variance above `f64::MAX` overflows.
+                // variance, so this step overflows only for a variance above
+                // `f64::MAX`. `quarter_m2` itself can already be infinite
+                // for a large `n` (see "Limits of the range").
                 (self.quarter_m2 / denom as f64) * 16.0
             }
             _ => f64::NAN,
@@ -638,17 +658,46 @@ mod tests {
         assert_eq!(merged.mean(), 0.0);
     }
 
-    /// Tiny magnitudes keep their relative precision.
+    /// Spreads well inside the range keep their relative precision.
     #[test]
-    fn test_tiny_magnitudes_keep_precision() {
-        let xs = [1e-300, 2e-300, 3e-300];
+    fn test_small_spread_keeps_precision() {
+        let xs = [1e-100, 2e-100, 3e-100];
         let s = stats_of(&xs);
-        assert_relative_eq!(s.mean(), 2e-300, max_relative = 1e-15);
+        assert_relative_eq!(s.mean(), 2e-100, max_relative = 1e-15);
+        let std = s.population_std();
+        assert!(std > 0.0, "std underflowed to {std}");
         assert_relative_eq!(
-            s.population_std(),
-            (2.0_f64 / 3.0).sqrt() * 1e-300,
-            max_relative = 1e-12
+            std,
+            (2.0_f64 / 3.0).sqrt() * 1e-100,
+            max_relative = 1e-12,
+            epsilon = 0.0
         );
+    }
+
+    /// Below about `1e-154` the squared deviations underflow: the variance
+    /// reads zero, the mean stays exact. This documents the limit in the
+    /// module docs, so a change to it has to update them.
+    #[test]
+    fn test_spread_below_the_squared_range_reads_zero() {
+        let s = stats_of(&[1e-200, 2e-200, 3e-200]);
+        assert_relative_eq!(s.mean(), 2e-200, max_relative = 1e-15);
+        assert_eq!(s.population_variance(), 0.0);
+        assert_eq!(s.population_std(), 0.0);
+    }
+
+    /// For a large `n` the stored sum of squares overflows before the variance
+    /// does: this variance is `1e308`, below `f64::MAX`, and reads infinite.
+    #[test]
+    fn test_variance_is_infinite_when_n_times_variance_overflows() {
+        let xs: Vec<f64> = (0..100)
+            .map(|i| if i % 2 == 0 { 1e154 } else { -1e154 })
+            .collect();
+        let s = stats_of(&xs);
+        assert_eq!(s.mean(), 0.0);
+        assert!(s.population_variance().is_infinite());
+        // A smaller `n` of the same values stays finite.
+        let small = stats_of(&xs[..4]);
+        assert_relative_eq!(small.population_variance(), 1e308, max_relative = 1e-12);
     }
 
     #[test]
