@@ -708,7 +708,7 @@ Difference(Diff) | allnull | ok, a all null, +a_diff_1 all null
 Difference(Diff) | tiny | ok, a unchanged, +a_diff_1 varies after 1 null
 Difference(PctChange) | zerorange | ok, a unchanged, +a_pct_1 = 0 after 1 null
 Difference(PctChange) | allnull | ok, a all null, +a_pct_1 all null
-Difference(PctChange) | tiny | ok, a unchanged, +a_pct_1 all null
+Difference(PctChange) | tiny | ok, a unchanged, +a_pct_1 varies after 1 null
 CyclicalEncoder | zerorange | ok, a unchanged, +a_sin = 0.9659258262890683
 CyclicalEncoder | allnull | ok, a all null, +a_sin all null
 CyclicalEncoder | tiny | ok, a unchanged, +a_sin varies
