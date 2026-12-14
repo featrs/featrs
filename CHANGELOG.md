@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LeaveOneOutEncoder` keeps no rows, so only `transform_unseen` works on it.
   `TargetEncoder::alpha` and `LeaveOneOutEncoder::alpha` now clear a fitted
   encoder, as `StandardScaler::with_mean` does.
+- `StreamingPipeline` chains `FitPartial` transformers (`StreamingTransformer`
+  steps) and fits them on batches: `fit_batches` takes a closure returning the
+  batches as `Result<DataFrame>` items, so a chunked file reader can report
+  IO errors. Each step is fitted on the output of the finalized steps before
+  it, so the source is read once per step and must yield the same batches each
+  time. Transform output matches an eager `Pipeline` on the concatenated data,
+  `transform_batches` streams it, and a failed fit leaves the pipeline
+  unfitted. `Pipeline` and `DataFrameTransformer` are unchanged (#80).
 - `FitPartial` fits a transformer one batch at a time, so data larger than
   memory can be fitted: `partial_fit` per batch, then `finalize_fit`, or
   `fit_batches` for an iterator. `StandardScaler`, `MinMaxScaler`,

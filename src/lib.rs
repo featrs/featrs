@@ -26,7 +26,7 @@
 //! | [`automation`] | Data-quality diagnostics (`DataQualityReport`) and schema-driven `AutoPipeline` |
 //! | [`prelude`] | Convenient glob-import of the most common types |
 //! | [`preprocessing`] | Scaling, encoding, normalization, imputation, binarization, polynomial features, feature hashing, log transformation, auto-type detection |
-//! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) |
+//! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) and `StreamingPipeline` (fitted on batches) |
 //! | [`feature_selection`] | `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` |
 //! | [`traits`] | Core `Fit`, `Transform`, `FitTransform` traits and error types |
 //! | [`streaming`] | Running statistics over batches (`OnlineStatistics`, `PerColumnOnlineStatistics`); batched fitting is the `FitPartial` trait in [`traits::streaming`] |
@@ -82,6 +82,8 @@ pub mod prelude {
     #[cfg(feature = "lazy")]
     pub use crate::pipeline::LazyPipeline;
     pub use crate::pipeline::Pipeline;
+    pub use crate::pipeline::StreamingPipeline;
+    pub use crate::pipeline::StreamingTransformer;
     pub use crate::pipeline::column_transformer::Remainder;
     pub use crate::pipeline::conditional_pipeline::ColumnPredicate;
     pub use crate::preprocessing::auto_imputer::{

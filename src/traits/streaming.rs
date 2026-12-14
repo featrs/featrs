@@ -48,6 +48,10 @@
 //! [`Error::InvalidInput`](super::Error::InvalidInput). The documentation of
 //! each `FitPartial` implementation lists how its result can differ from `fit`.
 //!
+//! To fit a chain of transformers on batches, use
+//! [`StreamingPipeline`](crate::pipeline::StreamingPipeline), which reads the
+//! data once per step.
+//!
 //! # Example
 //!
 //! ```rust
