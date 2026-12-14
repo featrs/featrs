@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged (value-only hashing), so existing
   hashes and fitted pipelines are not affected; field-aware output is not
   comparable with the default output (#428).
+- `AutoPipeline::max_output_cells` and `AutoTypeDetector::max_output_cells`
+  set the one-hot output budget their internal encoder uses (default
+  `util::DEFAULT_MAX_OUTPUT_CELLS`), so callers of either helper can raise it
+  without replacing the encoder. Changing either budget after `fit` clears
+  the fitted plan and requires a re-fit (#404).
 
 ### Changed
 
@@ -36,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which transformed every intermediate step twice. Output, errors, and the
   fitted state are unchanged. Code that is generic over `FitTransform` still
   uses the trait default (#389).
+- `CachedPipeline` has an inherent `fit_transform` that fits and transforms in
+  one pass, so each step's `transform` runs once instead of twice. Output,
+  errors, fitted state, and the cache contents afterwards match `fit(x)`
+  followed by `transform(x)`; the pass clears the cache like `fit` does and
+  repopulates it with the frames it produced. Code that is generic over
+  `FitTransform` still uses the trait default (#389).
 
 ### Changed (breaking)
 
@@ -50,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DataFrameTransformer` now requires `Send + Sync`. Custom pipeline steps
   using thread-local or otherwise non-thread-safe state must replace that state
   with thread-safe equivalents before they can be used as pipeline steps (#23).
+- `BinaryEncoder::transform` emits nulls in each bit column for unseen
+  categories. Previously they shared the all-zero code of the first fitted
+  category. Fitted category codes, column names, and dtypes stay the same
+  (#276).
 - `util::replace_f64_column` and `util::replace_f64_column_opt` take an `op`
   argument after `who` and before the mapping closure, so their column errors
   can name the method that ran. **Migration:** pass `"transform"` from a forward
@@ -64,9 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   since fitting counts the training documents. **Migration:** call
   `.max_output_cells(n)` with a larger `n` when the memory is available.
   `AutoTypeDetector` and `AutoPipeline` build their `OneHotEncoder` internally
-  with the default budget and expose no setting to raise it, so a one-hot
-  expansion over 100 million cells in either one now fails with no workaround
-  short of encoding those columns with your own `OneHotEncoder` (#392).
+  with the default budget; use `AutoTypeDetector::max_output_cells` and
+  `AutoPipeline::max_output_cells` to raise it (#392, #404).
 - `FeatureHasher` rejects a dimension the allocator cannot hold with
   `Error::InvalidInput` before `transform` allocates its bucket vectors and
   output columns, instead of panicking with a capacity overflow, and
@@ -88,6 +102,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and values within the budget are unchanged. **Migration:** call
   `.max_terms(n)` (on `InteractionFeatures::builder()` for
   `InteractionFeatures`) with a larger `n` when the memory is available (#391).
+- `CharacterNGramVectorizer::fit` bounds the intermediate n-gram vocabulary
+  while it is built and returns `Error::InvalidInput` when a corpus exceeds
+  `max_terms` **distinct** n-grams or `max_term_bytes` bytes of keys, instead of
+  collecting an unbounded map that `max_features` truncates only afterwards.
+  Both budgets are checked per n-gram, before the key is allocated: `fit`
+  updates the corpus vocabulary in place rather than counting each row into a
+  temporary map, so a single document can no longer allocate its whole key set
+  before a limit runs, and the byte charge covers the key's characters, the
+  allocator's overhead and the hash-map slots rather than the characters alone.
+  The count budget is `util::DEFAULT_MAX_TERMS` and the byte budget is
+  `util::DEFAULT_MAX_TERM_BYTES`; both count distinct terms, not n-gram
+  occurrences across rows, so ordinary corpora such as 40,000 rows of
+  `"hello world"` (27 distinct terms, 1,080,000 occurrences) and a single 8.1 MB
+  document with 126 distinct terms still fit under the defaults. A third
+  budget, `max_ngram_work` (`util::DEFAULT_MAX_NGRAM_WORK`), bounds one
+  document's enumeration work in characters, so a wide `ngram_range` over a
+  long string is refused before it is walked; it no longer derives from
+  `max_term_bytes`, which is what used to reject small-vocabulary rows under a
+  tight byte budget. **Migration:** raise `.max_terms(n)`,
+  `.max_term_bytes(n)` or `.max_ngram_work(n)`, or shorten `ngram_range` (#417).
 - `ConstantColumnRemover::ignore_nulls` and `DuplicateColumnRemover::consider_nulls`
   clear the fitted plan. Calling either after `fit` makes `transform` return
   `Error::NotFitted` until the remover is fitted again, instead of applying the
@@ -97,6 +131,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MutualInformationSelector` with `MITask::Regression` scores a feature with
+  fewer than three usable rows `0.0`. The estimator scores any two distinct
+  points `ψ(2) - ψ(1) = 1` nat whatever their relationship to the target, so a
+  mostly missing column with two usable rows used to outrank, and be selected
+  over, a fully observed feature that carries real signal (#278).
+- `CorrelationThreshold` treats a pair of columns with fewer than three
+  complete rows as uncorrelated (`0.0`) instead of measuring a correlation
+  from two rows. Two points always give a Pearson or Spearman correlation of
+  exactly `±1`, so on partially overlapping data a column whose only two shared
+  rows held unrelated values was dropped at any threshold. Frames with two rows
+  now keep their columns at every threshold above `0.0` (#250).
+- Changing the column selection, epsilon, or reciprocal setting of a fitted
+  `RatioFeatures`, or the interaction or bias setting of a fitted
+  `PolynomialFeatures`, now requires a fresh fit before using the new settings.
+  Reapplying equivalent settings keeps the existing fit (#281, #282, #296).
+- `CharacterNGramVectorizer::fit` under `Analyzer::CharWb` counts the padded
+  characters of every word in a document before generating any n-gram. The work
+  check used to run after each word and enumerate it immediately, so a short
+  first word fit the budget and the vocabulary limit fired first: `"c ab"` under
+  `.max_ngram_work(3)` and `.max_terms(1)` reported `max_terms` for a document
+  that already exceeded the work budget. Both word orders now report
+  `max_ngram_work`, and a document whose padded words total exactly the budget
+  still fits and observes `max_terms` (#512).
+- `SelectPercentile` computes its feature count without rounding an exact
+  boundary up, so 28% of 25 scored columns keeps seven columns instead of
+  eight. The old expression divided by 100 before multiplying and produced
+  `7.000000000000001`, which `ceil` raised to eight (#492).
 - `StandardScaler::with_mean` and `with_std`, `RobustScaler::with_centering`
   and `with_scaling`, and `QuantileTransformer::n_quantiles` now clear the
   fitted state when called after `fit`, so the transformer must be refit,
@@ -146,6 +207,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `n_bins` at or below `MAX_N_BINS`. `BinStrategy::KMeans` is unchanged (#393).
 - `DataQualityReport` recommends imputation for `Float64` columns whose only
   missing values are `NaN`, when the suggested fill value is finite (#343).
+- `StringCleaner::collapse_internal_ws` preserves the original leading and
+  trailing whitespace when trimming is disabled (#265).
 - `FeatureUnion::transform` and `feature_names_out` reject an input whose
   column set differs from the one fitted, returning `Error::InvalidInput` that
   names the first unexpected or missing column instead of silently widening the
@@ -209,6 +272,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NumericStats` no longer derives `PartialEq`, so constant patterns such as
   `matches!(stats, BASELINE)` no longer compile; compare with `==` instead
   (#344).
+- `SimpleImputer::fit` rejects a frame with no `Float64` column with
+  `Error::InvalidInput`, matching `AutoImputer` and `Winsorizer`. It used to
+  fit an empty plan, so an all-integer frame with nulls fit and transformed
+  without error and kept its nulls (#302).
 
 ## [0.6.0] - 2026-11-10
 
@@ -237,14 +304,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frame. The trait is implemented by every transformer: pass-through and
   in-place transformers return their input names, selectors return the learned
   subset, and generators (encoders, interactions, lags, rolling windows, date
-  and text features, …) append the exact names they create. Calling it before
-  `fit` returns `Error::NotFitted`. `FeatureNamesOut` is now a supertrait of
+  and text features, …) append the exact names they create. Implementations
+  that require fitted state return `Error::NotFitted` before `fit`.
+  `FeatureNamesOut` is now a supertrait of
   `DataFrameTransformer`, so `Pipeline::feature_names_out` threads names through
   every step, and `ColumnTransformer`, `FeatureUnion`, `ConditionalPipeline`,
   and `CachedPipeline` aggregate their children in the same order their
   `transform` stacks them (#83). Custom `DataFrameTransformer` implementations
-  inherit an identity default, so they keep compiling, and should override it
-  when their `transform` drops, renames, or generates columns.
+  inherit an identity default that returns the input names even before `fit`.
+  Override it when `transform` drops, renames, or generates columns.
 
 - `InverseTransform<X>` in `src/traits/inverse.rs` reverses an invertible
   transformer: `inverse_transform` maps data from the transformer's output space
@@ -266,16 +334,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changing their public construction API (#84).
 
 - `CachedPipeline` in `src/pipeline/cached_pipeline.rs` wraps a `Pipeline` and
-  caches every step's output, so transforming an input the cache has already
-  seen replays the stored frames instead of re-running the steps. The cache key
-  is a fingerprint of the input schema (column names + dtypes) and row count —
-  cheap to compute on every call, but blind to values, so any other frame of the
-  same shape and height hits the entry too and `clear_cache()` is required
-  before transforming one. Up to
-  `max_cache_entries` inputs are remembered (16 by default) with FIFO eviction;
-  `0` disables caching entirely. `cache_size()` reports the current count, a
-  re-fit clears the cache, and the wrapper's output always matches the wrapped
-  `Pipeline::transform` for the input it was computed from (#75).
+  caches each step's output by input schema (column names and dtypes) and row
+  count. On a cache hit, `transform` returns the final output computed for the
+  original frame even if the current frame has different values. Call
+  `clear_cache()` before transforming a different frame with the same schema
+  and row count. The cache holds up to `max_cache_entries` inputs (16 by
+  default) with FIFO eviction. `0` disables caching entirely. `cache_size()`
+  reports the current count, and a re-fit clears the cache (#75).
 
 - `ConditionalPipeline` in `src/pipeline/conditional_pipeline.rs` routes each
   column to a transformer by [`ColumnPredicate`]: dtype (`IsFloat64`, `IsInt`,

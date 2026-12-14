@@ -101,7 +101,10 @@ pub enum MITask {
 /// silently skipped. Rows with a null or non-finite (`NaN`/`±Inf`) feature value
 /// or target are excluded per feature column, so a column with missing values is
 /// scored on the rows that remain. A column with fewer than two usable rows, or
-/// with a single distinct value, is scored `0.0`.
+/// with a single distinct value, is scored `0.0`. For [`MITask::Regression`]
+/// the floor is three usable rows: the estimator scores any two distinct points
+/// `ψ(2) - ψ(1) = 1` nat whatever their relationship to the target, so a column
+/// with only two usable rows is scored `0.0` too.
 ///
 /// Ties in the scores are broken by column name ascending, and a `k` larger than
 /// the number of scored columns keeps every scored column.
@@ -342,7 +345,7 @@ impl Transform<DataFrame> for MutualInformationSelector {
 /// dominate the joint radius and flatten every regression score to zero.
 ///
 /// A feature or target that never changes, and a feature with fewer than two
-/// usable rows, is scored `0.0`.
+/// usable rows (three for regression), is scored `0.0`.
 fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 {
     // A feature or target that never changes stays constant on any subset of
     // its rows, so it is scored before singleton labels are counted.
@@ -359,7 +362,14 @@ fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 
         }
         MITask::Regression => pairs,
     };
-    if pairs.len() < 2 {
+    // Two distinct points always look perfectly dependent to the Kraskov
+    // estimator, which scores them `ψ(2) - ψ(1) = 1` nat whichever way they are
+    // ordered, so a regression score needs a third row to mean anything.
+    let min_rows = match task {
+        MITask::Classification => 2,
+        MITask::Regression => 3,
+    };
+    if pairs.len() < min_rows {
         return 0.0;
     }
 
@@ -511,7 +521,8 @@ fn shrink(radius: f64) -> f64 {
 /// Kraskov-Stögbauer-Grassberger mutual information estimate (algorithm 1)
 /// with Chebyshev (max-norm) distances, in nats.
 ///
-/// `n_neighbors` is clamped to `[1, len - 1]`; callers pass at least two rows.
+/// `n_neighbors` is clamped to `[1, len - 1]`; `score_feature` passes at least
+/// three rows.
 fn estimate_mi(pairs: &[(f64, f64)], n_neighbors: usize) -> f64 {
     let n = pairs.len();
     if n < 2 {
@@ -1201,6 +1212,50 @@ mod tests {
         // 38 usable rows remain and the feature still determines the class.
         assert!(score_of(&mi, "dirty") > 0.0);
         assert_eq!(selected(&mi, features), ["dirty"]);
+    }
+
+    #[test]
+    fn test_regression_two_row_feature_scores_zero() {
+        // Any two distinct points look perfectly dependent to the estimator,
+        // whichever way they are ordered and whatever `n_neighbors` is.
+        for pairs in [[(0.0, 0.0), (7.0, 39.0)], [(0.0, 39.0), (7.0, 0.0)]] {
+            for n_neighbors in [1, 3] {
+                assert_eq!(score_feature(&pairs, MITask::Regression, n_neighbors), 0.0);
+            }
+        }
+        // Three rows are enough for the estimator to tell orderings apart.
+        let monotone = [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)];
+        assert!(score_feature(&monotone, MITask::Regression, 3) > 0.0);
+    }
+
+    #[test]
+    fn test_regression_two_row_feature_is_not_selected_over_real_signal() {
+        let target: Vec<f64> = (0..N).map(|i| i as f64).collect();
+        let mut sparse = vec![None; N];
+        sparse[0] = Some(0.0);
+        sparse[N - 1] = Some(7.0);
+        let real: Vec<f64> = (0..N)
+            .map(|i| i as f64 + if i % 2 == 0 { 0.0 } else { 40.0 })
+            .collect();
+        let features = DataFrame::new(
+            N,
+            vec![
+                Column::from(Series::new("sparse".into(), &sparse[..])),
+                col("real", &real),
+            ],
+        )
+        .unwrap();
+        let mi = fitted(
+            MutualInformationSelector::new()
+                .k(1)
+                .task(MITask::Regression),
+            features.clone(),
+            target_of(&target),
+        );
+
+        assert_eq!(score_of(&mi, "sparse"), 0.0);
+        assert!(score_of(&mi, "real") > 0.0);
+        assert_eq!(selected(&mi, features), ["real"]);
     }
 
     /// `values` with `extra` spliced in at scattered row positions, so added

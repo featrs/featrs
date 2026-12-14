@@ -215,6 +215,15 @@ impl Pipeline {
         &self.steps
     }
 
+    /// Whether every step finished fitting, as recorded by [`Fit::fit`].
+    ///
+    /// A [`CachedPipeline`] mirrors this flag, so a failure in the final
+    /// transform of its single-pass `fit_transform` leaves the wrapper fitted,
+    /// exactly as `fit` followed by `transform` would.
+    pub(crate) fn is_fitted(&self) -> bool {
+        self.fitted
+    }
+
     /// Fit every step on `x` and return the transformed output in one pass.
     ///
     /// Produces the same result and errors as `fit(x.clone())` followed by
@@ -237,20 +246,49 @@ impl Pipeline {
     /// pipeline counts as fitted before the last transform runs, so a failure
     /// there leaves it fitted, as `fit` followed by `transform` would.
     fn fit_steps(&mut self, x: DataFrame, transform_last: bool) -> Result<DataFrame> {
+        self.fit_steps_with("Pipeline", "Pipeline", x, transform_last, &mut |_| {})
+    }
+
+    /// [`Pipeline::fit_steps`] with the two knobs a caller outside this module
+    /// needs. It is the only copy of the step loop: [`Fit::fit`],
+    /// [`Pipeline::fit_transform`] and
+    /// [`CachedPipeline::fit_transform`](crate::pipeline::CachedPipeline::fit_transform)
+    /// all run through it.
+    ///
+    /// `fit_label` names the type in `fit` and intermediate-transform errors,
+    /// `transform_label` the type in the final transform's. They differ for
+    /// `CachedPipeline`, which fits through the wrapped `Pipeline` but
+    /// transforms through its own step walk, so `fit` followed by `transform`
+    /// already names those two types in the errors it reports.
+    ///
+    /// `on_step_output` observes every frame the loop produces, in step order:
+    /// each intermediate transform's output, then the final transform's when
+    /// `transform_last` is true. It runs before the frame is threaded into the
+    /// next step, so a caller that stores the frame stores the frame the next
+    /// step receives. [`Fit::fit`] passes a no-op.
+    pub(crate) fn fit_steps_with(
+        &mut self,
+        fit_label: &str,
+        transform_label: &str,
+        x: DataFrame,
+        transform_last: bool,
+        on_step_output: &mut impl FnMut(&DataFrame),
+    ) -> Result<DataFrame> {
         self.fitted = false;
-        ensure_non_empty_rows(&x, "Pipeline.fit")?;
+        ensure_non_empty_rows_for(fit_label, "fit", &x)?;
         let mut x_curr = x;
         let last = self.steps.len() - 1;
         for (i, (name, transformer)) in self.steps.iter_mut().enumerate() {
             transformer
                 .fit(x_curr.clone())
-                .map_err(|e| wrap_step_error(e, i, name, "fit"))?;
+                .map_err(|e| wrap_step_error_for(fit_label, e, i, name, "fit"))?;
             if i != last {
                 let in_rows = x_curr.height();
-                let out = transformer
-                    .transform(x_curr)
-                    .map_err(|e| wrap_step_error(e, i, name, "intermediate transform"))?;
+                let out = transformer.transform(x_curr).map_err(|e| {
+                    wrap_step_error_for(fit_label, e, i, name, "intermediate transform")
+                })?;
                 ensure_step_output(in_rows, &out, i, name, "intermediate transform")?;
+                on_step_output(&out);
                 x_curr = out;
             }
         }
@@ -260,8 +298,9 @@ impl Pipeline {
             let in_rows = x_curr.height();
             let out = transformer
                 .transform(x_curr)
-                .map_err(|e| wrap_step_error(e, last, name, "transform"))?;
+                .map_err(|e| wrap_step_error_for(transform_label, e, last, name, "transform"))?;
             ensure_step_output(in_rows, &out, last, name, "transform")?;
+            on_step_output(&out);
             x_curr = out;
         }
         Ok(x_curr)
@@ -281,6 +320,16 @@ pub(crate) fn ensure_non_empty_rows(x: &DataFrame, who: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// [`ensure_non_empty_rows`] with the pipeline type and phase named separately,
+/// mirroring [`ensure_step_output_for`]. The label is formatted only when the
+/// frame is rejected, so the accepted path allocates nothing.
+pub(crate) fn ensure_non_empty_rows_for(owner: &str, phase: &str, x: &DataFrame) -> Result<()> {
+    if x.height() != 0 {
+        return Ok(());
+    }
+    ensure_non_empty_rows(x, &format!("{owner}.{phase}"))
 }
 
 /// Reject a step output that changed the row count or came back with no
@@ -320,10 +369,18 @@ pub(crate) fn ensure_step_output_for(
 }
 
 fn wrap_step_error(e: Error, i: usize, name: &str, phase: &str) -> Error {
-    let msg = format!(
-        "Pipeline: step {} ('{}') failed during {}: {}",
-        i, name, phase, e,
-    );
+    wrap_step_error_for("Pipeline", e, i, name, phase)
+}
+
+/// [`wrap_step_error`] with the pipeline type named in the message.
+pub(crate) fn wrap_step_error_for(
+    owner: &str,
+    e: Error,
+    i: usize,
+    name: &str,
+    phase: &str,
+) -> Error {
+    let msg = format!("{owner}: step {i} ('{name}') failed during {phase}: {e}");
     match e {
         Error::NotFitted(_) => Error::NotFitted(msg),
         Error::InvalidInput(_) => Error::InvalidInput(msg),
