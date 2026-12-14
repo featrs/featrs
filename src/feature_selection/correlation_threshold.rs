@@ -36,7 +36,10 @@ pub enum CorrelationMethod {
 /// a correlation is undefined (e.g. a constant column produces a zero standard
 /// deviation), it is treated as `0.0`, so the column is retained whenever the
 /// threshold is greater than `0.0`; at a threshold of exactly `0.0` such a
-/// column is dropped like any other (`0.0 >= 0.0`).
+/// column is dropped like any other (`0.0 >= 0.0`). A pair of columns with
+/// fewer than three complete rows is treated the same way: two points always
+/// give a correlation of exactly `±1`, whatever their values, so that estimate
+/// says nothing about the columns.
 ///
 /// Changing a setting after fitting requires a new fit.
 ///
@@ -221,12 +224,20 @@ impl Transform<DataFrame> for CorrelationThreshold {
     }
 }
 
+/// Fewest complete pairs from which `correlation` measures a correlation.
+///
+/// Two points always lie on a line, so their Pearson and Spearman correlations
+/// are exactly `±1` and carry no information about the columns.
+const MIN_COMPLETE_PAIRS: usize = 3;
+
 /// Compute the correlation between two columns following the selected method.
 ///
 /// Rows where either value is `None` are excluded first (pairwise complete
-/// observations). Returns `0.0` when fewer than two complete pairs exist or
-/// when the correlation is undefined over the complete pairs (zero variance),
-/// so an undefined correlation never falsely drops a feature.
+/// observations). Returns `0.0` when fewer than `MIN_COMPLETE_PAIRS` (three)
+/// complete pairs exist or when the correlation is undefined over the complete
+/// pairs (zero variance), so an undefined correlation never falsely drops a
+/// feature. Two pairs are not enough: any two points give exactly `±1` for both
+/// methods, whatever their values.
 ///
 /// For [`Spearman`](CorrelationMethod::Spearman), ranks are computed from the
 /// aligned complete pairs of *both* columns, so a value missing from one
@@ -240,7 +251,7 @@ fn correlation(a: &[Option<f64>], b: &[Option<f64>], method: CorrelationMethod) 
             _ => None,
         })
         .collect();
-    if pairs.len() < 2 {
+    if pairs.len() < MIN_COMPLETE_PAIRS {
         return 0.0;
     }
     match method {
@@ -493,8 +504,8 @@ mod tests {
         // (NaN >= threshold is false) would wrongly retain the duplicate. The
         // overflow-safe computation must still drop it.
         let df = frame(vec![
-            f64_col("a", &[1.0e308, 1.5e308]),
-            f64_col("b", &[1.0e308, 1.5e308]),
+            f64_col("a", &[1.0e308, 1.25e308, 1.5e308]),
+            f64_col("b", &[1.0e308, 1.25e308, 1.5e308]),
         ]);
         let mut ct = CorrelationThreshold::new(); // threshold 0.9, Pearson
         ct.fit(df.clone()).unwrap();
@@ -510,8 +521,8 @@ mod tests {
         // value first keeps everything in [-1, 1]. Identical columns are
         // perfectly correlated, so the duplicate must still be dropped.
         let df = frame(vec![
-            f64_col("a", &[-1.0e308, 1.0e308]),
-            f64_col("b", &[-1.0e308, 1.0e308]),
+            f64_col("a", &[-1.0e308, 0.5e308, 1.0e308]),
+            f64_col("b", &[-1.0e308, 0.5e308, 1.0e308]),
         ]);
         let mut ct = CorrelationThreshold::new(); // threshold 0.9, Pearson
         ct.fit(df.clone()).unwrap();
@@ -592,6 +603,40 @@ mod tests {
         let out = ct.transform(df).unwrap();
         assert_eq!(out.width(), 1);
         assert_eq!(out.get_column_names()[0].as_str(), "a");
+    }
+
+    #[test]
+    fn test_two_complete_pairs_keep_both_columns() {
+        // Issue #250: the only complete pairs are (1, 10) and (2, -5). Any two
+        // points give a correlation of exactly ±1 for both methods, so the
+        // estimate says nothing about the columns and must not drop `b`.
+        let a = Column::from(Series::new(
+            "a".into(),
+            &[Some(1.0_f64), Some(2.0), None, Some(9.0), None],
+        ));
+        let b = Column::from(Series::new(
+            "b".into(),
+            &[Some(10.0_f64), Some(-5.0), Some(3.0), None, None],
+        ));
+        let df = DataFrame::new(5, vec![a, b]).unwrap();
+        for method in [CorrelationMethod::Pearson, CorrelationMethod::Spearman] {
+            let mut ct = CorrelationThreshold::new().method(method);
+            ct.fit(df.clone()).unwrap();
+            let out = ct.transform(df.clone()).unwrap();
+            assert_eq!(out.get_column_names(), &["a", "b"], "{method:?}");
+        }
+    }
+
+    #[test]
+    fn test_min_complete_pairs_boundary() {
+        let two = [Some(1.0), Some(2.0), None];
+        let three = [Some(1.0), Some(2.0), Some(3.0)];
+        let other = [Some(10.0), Some(-5.0), Some(-20.0)];
+        for method in [CorrelationMethod::Pearson, CorrelationMethod::Spearman] {
+            assert_eq!(correlation(&two, &other, method), 0.0, "{method:?}");
+            // Three complete pairs are enough to measure a correlation.
+            assert_eq!(correlation(&three, &other, method), -1.0, "{method:?}");
+        }
     }
 
     #[test]
