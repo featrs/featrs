@@ -16,6 +16,7 @@ polars = "0.54"
 regex = "1"
 statrs = "0.19"
 thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
 # LazyFrame support. Needs Rust 1.95+, because the Polars lazy engine

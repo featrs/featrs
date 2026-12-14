@@ -348,6 +348,11 @@ so refit downstream models after switching it.
 let mut fh = FeatureHasher::new(&["user_id", "category"], 100).field_aware(true);
 ```
 
+Buckets come from XXH3-64 with fixed seeds, so a value lands in the same
+bucket in every release from 0.7.0 on, on every target except big-endian
+AArch64 (see the `FeatureHasher` docs). Hashed output can be stored, and a
+model trained on it stays valid after an upgrade.
+
 ### Target encoding (leave-one-out)
 
 ```rust
