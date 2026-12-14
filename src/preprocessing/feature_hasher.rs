@@ -88,7 +88,10 @@ impl HashSeeds {
 /// This holds on every little-endian target and on big-endian targets without
 /// NEON, such as s390x and PowerPC. On big-endian AArch64 (`aarch64_be`, a
 /// tier-3 target) the hash crate's NEON path reads values longer than 240
-/// bytes in native byte order, so those values can land in other buckets.
+/// bytes in native byte order, so those inputs can land in other buckets.
+/// Field-aware hashing also hashes each column name to derive its seeds. On
+/// that target, a column name longer than 240 bytes can change the bucket and
+/// sign of every value in that column.
 ///
 /// # Output budget
 ///
