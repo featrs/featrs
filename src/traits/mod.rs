@@ -23,8 +23,16 @@
 //! counterpart to the input requirements in [`schema`].
 //!
 //! Batched fitting lives in [`streaming`]: transformers whose statistics can
-//! be accumulated implement [`streaming::FitPartial`], and every transformer
-//! gets [`streaming::TransformStreaming`] to transform a stream of batches.
+//! be accumulated implement [`streaming::FitPartial`] (the scalers,
+//! `VarianceThreshold`, `SimpleImputer`, `TargetEncoder`,
+//! `LeaveOneOutEncoder`, and with the `quantiles` feature `RobustScaler`,
+//! `Winsorizer`, `OutlierClipper`, `KBinsDiscretizer` and
+//! `QuantileTransformer`), and every transformer gets
+//! [`streaming::TransformStreaming`] to transform a stream of batches.
+//! [`StreamingPipeline`](crate::pipeline::StreamingPipeline) chains the
+//! unsupervised ones (those that fit on a `DataFrame`) and fits them on
+//! batches; `TargetEncoder` and `LeaveOneOutEncoder` fit on
+//! `(features, target)` batches and are not pipeline steps.
 //!
 //! Unsupervised transformers (scalers, encoders, imputers, …) implement
 //! [`Fit`]; the few supervised ones (e.g. `SelectKBest`) implement

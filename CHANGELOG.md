@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SimpleImputer`, `TargetEncoder` and `LeaveOneOutEncoder` implement
+  `FitPartial` (#80). Their fills and encodings match `fit` on the
+  concatenated batches, bit for bit when the batches arrive in row order and
+  up to rounding otherwise, with the same edge-case handling and errors.
+  `SimpleImputer` keeps O(columns) state for `Mean` and `Constant` and one
+  count per distinct value for `MostFrequent`; `Median` needs the `quantiles`
+  feature and is approximate (a t-digest). The encoders take
+  `(features, target)` batches and keep one entry per category. A batched
+  `LeaveOneOutEncoder` keeps no rows, so only `transform_unseen` works on it.
+  `TargetEncoder::alpha` and `LeaveOneOutEncoder::alpha` now clear a fitted
+  encoder, as `StandardScaler::with_mean` does.
+- `StreamingPipeline` chains `FitPartial` transformers (`StreamingTransformer`
+  steps) and fits them on batches: `fit_batches` takes a closure returning the
+  batches as `Result<DataFrame>` items, so a chunked file reader can report
+  IO errors. Each step is fitted on the output of the finalized steps before
+  it, so the source is read once per step and must yield the same batches each
+  time. Transform output matches an eager `Pipeline` on the concatenated data,
+  `transform_batches` streams it, and a failed fit leaves the pipeline
+  unfitted. `Pipeline` and `DataFrameTransformer` are unchanged (#80).
 - `FitPartial` fits a transformer one batch at a time, so data larger than
   memory can be fitted: `partial_fit` per batch, then `finalize_fit`, or
   `fit_batches` for an iterator. `StandardScaler`, `MinMaxScaler`,
@@ -28,6 +47,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and empty batches are skipped. `TransformStreaming::transform_batches`
   lazily transforms a stream of batches for every transformer, pipelines
   included (#80).
+- `FitPartial` is implemented for `RobustScaler`, `Winsorizer`,
+  `OutlierClipper`, `KBinsDiscretizer` and `QuantileTransformer`, so the
+  quantile-based transformers can be fitted on data larger than memory. With
+  the `quantiles` feature their median, quartiles, clipping bounds, bin edges
+  and reference grid come from a t-digest per column: they are approximate,
+  within about one percent of the rank on large columns, depend on the order of
+  the batches, and on a column of up to about fifty values can be off by half a
+  sample in rank. Everything else `fit` does is applied to the estimates:
+  validation before any batch is read, nulls, `NaN` and `±Inf` left out,
+  constant columns, repeated bin edges, and the errors. Two parts need no
+  quantile and work without the feature: `KBinsDiscretizer` with the uniform
+  strategy gives the same edges as `fit` bit for bit, and `OutlierClipper` with
+  the z-score rule matches `fit` up to rounding. `OutlierClipper` with the `MAD`
+  rule and `KBinsDiscretizer` with the k-means strategy cannot be fitted in
+  batches and return `InvalidInput`, as do the IQR rule and the quantile
+  strategy without the feature. `RobustScaler`'s `with_centering` and
+  `with_scaling` keep a batched fit in progress, and `Winsorizer::columns`,
+  `OutlierClipper::columns` and the `OutlierClipper::method` and
+  `KBinsDiscretizer::strategy` calls that change the running statistics drop it
+  and clear the fitted state (#80).
 - `OnlineStatistics` keeps a running count, mean, sample and population
   variance, standard deviation, minimum and maximum of a stream of values in
   O(1) memory, and two accumulators over disjoint data can be merged.

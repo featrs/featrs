@@ -353,6 +353,34 @@ impl OnlineStatistics {
         digest.flush();
         Ok(digest.estimate_quantile(q))
     }
+
+    /// Estimated quantiles for every `q` of `qs`, from one flushed copy of
+    /// the digest. Each `q` must be in `[0, 1]`. `None` when this accumulator
+    /// does not estimate quantiles or no finite value was added. The
+    /// estimates are finite, within `[min, max]`, and non-decreasing in `q`,
+    /// with `q = 0` and `q = 1` exactly the minimum and maximum.
+    #[cfg(feature = "quantiles")]
+    pub(crate) fn quantiles(&self, qs: &[f64]) -> Option<Vec<f64>> {
+        let mut digest = self.digest.as_ref()?.clone();
+        digest.flush();
+        digest
+            .quantiles(qs)
+            .into_iter()
+            .zip(qs)
+            .map(|(estimate, &q)| {
+                // The digest interpolates between centroids, which can
+                // overflow for values near `f64::MAX` of opposite signs;
+                // fall back to the weighted form of the extremes.
+                estimate.map(|e| {
+                    if e.is_finite() {
+                        e.clamp(self.min, self.max)
+                    } else {
+                        self.min * (1.0 - q) + self.max * q
+                    }
+                })
+            })
+            .collect()
+    }
 }
 
 /// One [`OnlineStatistics`] per `Float64` column of a stream of `DataFrame`

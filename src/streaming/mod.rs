@@ -7,3 +7,5 @@
 
 pub(crate) mod batch_columns;
 pub mod online_stats;
+pub(crate) mod partial_fit;
+pub(crate) mod string_columns;

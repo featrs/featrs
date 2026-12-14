@@ -25,7 +25,32 @@
 //!
 //! The parameters match `fit` on the concatenated batches: exactly for
 //! minima and maxima, and up to floating-point rounding for means and
-//! variances.
+//! variances. Each implementation documents where it can differ from `fit`.
+//!
+//! A supervised transformer is fitted on `(features, target)` batches:
+//! `FitPartial<(DataFrame, DataFrame)>`, as `TargetEncoder` and
+//! `LeaveOneOutEncoder` are. Their first batch with rows fixes the `String`
+//! columns, where the scalers' fixes the `Float64` columns.
+//!
+//! # Approximate quantiles
+//!
+//! With the `quantiles` cargo feature the transformers that need quantiles
+//! also implement [`FitPartial`], from a t-digest per column: `RobustScaler`,
+//! `Winsorizer`, `QuantileTransformer`, and `OutlierClipper` and
+//! `KBinsDiscretizer` with the `IQR` rule and the quantile strategy. Their
+//! parameters are approximate: the error is smallest near the tails, and
+//! typically within about one percent of the rank in the middle of the
+//! distribution, and it depends on the order of the batches. The parts that
+//! need no quantile stay exact or exact up to rounding without the feature:
+//! `KBinsDiscretizer` with the uniform strategy, and `OutlierClipper` with the
+//! z-score rule. `OutlierClipper` with the `MAD` rule and `KBinsDiscretizer`
+//! with the k-means strategy cannot be fitted in batches and return
+//! [`Error::InvalidInput`](super::Error::InvalidInput). The documentation of
+//! each `FitPartial` implementation lists how its result can differ from `fit`.
+//!
+//! To fit a chain of transformers on batches, use
+//! [`StreamingPipeline`](crate::pipeline::StreamingPipeline), which reads the
+//! data once per step.
 //!
 //! # Example
 //!

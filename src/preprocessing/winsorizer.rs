@@ -10,8 +10,14 @@
 use polars::prelude::*;
 
 use crate::preprocessing::scaler::percentile_sorted;
+#[cfg(feature = "quantiles")]
+use crate::streaming::online_stats::PerColumnOnlineStatistics;
+#[cfg(feature = "quantiles")]
+use crate::streaming::partial_fit::{add_batch, require_started};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
+#[cfg(feature = "quantiles")]
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{replace_f64_column, require_f64_columns};
 
@@ -80,6 +86,9 @@ pub struct Winsorizer {
     lower_quantile: f64,
     upper_quantile: f64,
     limits: Option<Vec<WinsorParam>>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg(feature = "quantiles")]
+    partial: Option<PerColumnOnlineStatistics>,
 }
 
 impl Winsorizer {
@@ -94,7 +103,24 @@ impl Winsorizer {
             lower_quantile: 0.05,
             upper_quantile: 0.95,
             limits: None,
+            #[cfg(feature = "quantiles")]
+            partial: None,
         }
+    }
+
+    /// Reject quantiles that `fit` and a batched fit cannot use. `who` names
+    /// the caller in the error.
+    fn check_quantiles(&self, who: &str) -> Result<()> {
+        let lower = self.lower_quantile;
+        let upper = self.upper_quantile;
+        if !lower.is_finite() || !upper.is_finite() || lower < 0.0 || upper > 1.0 || lower >= upper
+        {
+            return Err(Error::InvalidInput(format!(
+                "{who}: invalid quantiles ({lower}, {upper}). \
+                 Both must be finite and satisfy 0.0 <= lower < upper <= 1.0."
+            )));
+        }
+        Ok(())
     }
 
     /// Restrict winsorization to the named columns.
@@ -104,8 +130,17 @@ impl Winsorizer {
     ///
     /// Each column must exist in the frame passed to `fit` and have dtype
     /// `Float64`; otherwise `fit` returns [`Error::InvalidInput`].
+    ///
+    /// Calling this drops a batched fit in progress and the fitted state,
+    /// because the batches were read for the previous columns.
     pub fn columns(mut self, cols: &[&str]) -> Self {
         self.columns = Some(cols.iter().map(|s| s.to_string()).collect());
+        self.fitted = false;
+        self.limits = None;
+        #[cfg(feature = "quantiles")]
+        {
+            self.partial = None;
+        }
         self
     }
 
@@ -113,7 +148,9 @@ impl Winsorizer {
     ///
     /// Values must satisfy `0.0 <= lower < upper <= 1.0`; the requirement is
     /// enforced at [`fit`](Fit::fit) time, which returns
-    /// [`Error::InvalidInput`] for any invalid pair.
+    /// [`Error::InvalidInput`] for any invalid pair. A batched fit in
+    /// progress keeps its batches, and the next `finalize_fit` uses the new
+    /// quantiles.
     pub fn quantiles(mut self, lower: f64, upper: f64) -> Self {
         self.lower_quantile = lower;
         self.upper_quantile = upper;
@@ -134,6 +171,10 @@ impl Fit<DataFrame> for Winsorizer {
         // Reset state first so a failed re-fit cannot leave stale parameters.
         self.fitted = false;
         self.limits = None;
+        #[cfg(feature = "quantiles")]
+        {
+            self.partial = None;
+        }
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -143,15 +184,9 @@ impl Fit<DataFrame> for Winsorizer {
             ));
         }
 
+        self.check_quantiles("Winsorizer.fit")?;
         let lower = self.lower_quantile;
         let upper = self.upper_quantile;
-        if !lower.is_finite() || !upper.is_finite() || lower < 0.0 || upper > 1.0 || lower >= upper
-        {
-            return Err(Error::InvalidInput(format!(
-                "Winsorizer.fit: invalid quantiles ({lower}, {upper}). \
-                 Both must be finite and satisfy 0.0 <= lower < upper <= 1.0."
-            )));
-        }
 
         let col_names = match &self.columns {
             Some(cols) => cols.clone(),
@@ -205,6 +240,105 @@ impl Fit<DataFrame> for Winsorizer {
         self.limits = Some(limits);
         self.fitted = true;
         Ok(())
+    }
+}
+
+/// Batched fit: the clipping bounds come from a
+/// [t-digest](crate::streaming::online_stats::OnlineStatistics::new_with_quantiles)
+/// per column, so they are approximate. Quantile estimates are approximate:
+/// the error is smallest near the tails, and typically within about one
+/// percent of the rank in the middle of the distribution, so each bound is
+/// the value at a rank within about 1% of the quantile `fit` interpolates.
+/// A quantile of `0.0` or `1.0` is the exact minimum or maximum. Every other
+/// rule of `fit` applies: quantiles are validated before any batch is read,
+/// explicit [`columns`](Winsorizer::columns) are the only columns tracked
+/// (each must be `Float64` in every batch, and other columns may differ
+/// between batches), and a column with no finite value is an error. Further
+/// differences:
+///
+/// * The bounds depend on the order of the batches.
+/// * They differ from `fit` even for one batch: the digest places each value at the middle of
+///   its rank interval where `fit` interpolates between order statistics, so on a column of up
+///   to about fifty values a bound can be off by up to `0.5 / n` in rank for `n` values (the
+///   quartiles of `1..=5` are `1.75` and `4.25`, where `fit` gives `2` and `4`). From about a
+///   hundred values the digest compresses and the error is the one stated above.
+/// * Memory is bounded (about 100 centroids and a buffer of 500 values per
+///   column), whatever the number of rows.
+///
+/// Available with the `quantiles` cargo feature.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut winsorizer = Winsorizer::new().quantiles(0.0, 0.5);
+/// winsorizer.partial_fit(df!("x" => [1.0, 2.0, 3.0])?)?;
+/// winsorizer.partial_fit(df!("x" => [4.0, 5.0])?)?;
+/// winsorizer.finalize_fit()?;
+/// // The upper bound is the median of 1..=5; the lower bound is the minimum.
+/// let out = winsorizer.transform(df!("x" => [0.0, 5.0])?)?;
+/// assert_eq!(out.column("x")?.f64()?.get(0), Some(1.0));
+/// assert_eq!(out.column("x")?.f64()?.get(1), Some(3.0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(feature = "quantiles")]
+impl FitPartial<DataFrame> for Winsorizer {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        const WHO: &str = "Winsorizer.partial_fit";
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.check_quantiles(WHO)?;
+        if self.columns.as_ref().is_some_and(Vec::is_empty) {
+            return Err(Error::InvalidInput(format!(
+                "{WHO}: no columns to winsorize. \
+                 Provide at least one Float64 column or drop the empty column list."
+            )));
+        }
+        add_batch(
+            &mut self.partial,
+            PerColumnOnlineStatistics::new_with_quantiles,
+            &x,
+            self.columns.as_deref(),
+            WHO,
+        )?;
+        self.fitted = false;
+        self.limits = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.fitted = false;
+        self.limits = None;
+        let stats = require_started(self.partial.as_ref(), "Winsorizer")?;
+        self.check_quantiles("Winsorizer.finalize_fit")?;
+        let qs = [self.lower_quantile, self.upper_quantile];
+        let limits = stats
+            .iter()
+            .map(|(name, col)| {
+                let Some(bounds) = col.quantiles(&qs) else {
+                    return Err(Error::Computation(format!(
+                        "Winsorizer: column '{name}' has no non-null, finite values. \
+                         Cannot learn quantiles from an all-null or all-NaN column. \
+                         Impute first or drop the column."
+                    )));
+                };
+                Ok(WinsorParam {
+                    name: name.to_owned(),
+                    lo: bounds[0],
+                    hi: bounds[1],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.limits = Some(limits);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.fitted = false;
+        self.limits = None;
+        self.partial = None;
     }
 }
 
