@@ -141,6 +141,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Difference::pct_change` now divides by any nonzero previous value. It
+  used to return null whenever the previous value was within `f64::EPSILON`
+  of zero, so a series on a small scale (for example `[1e-300, 2e-300,
+  3e-300]`, or prices quoted in units of `1e-17`) came back all null. A
+  previous value of exactly zero still gives null (#185).
 - `MutualInformationSelector` with `MITask::Regression` scores a feature with
   fewer than three usable rows `0.0`. The estimator scores any two distinct
   points `ψ(2) - ψ(1) = 1` nat whatever their relationship to the target, so a
