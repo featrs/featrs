@@ -107,6 +107,9 @@ jobs:
       - name: Test
         run: cargo test --features lazy
 
+      - name: Test (quantiles feature)
+        run: cargo test --features quantiles --lib streaming
+
   build-test-parallel:
     name: Test (parallel feature)
     runs-on: ubuntu-latest

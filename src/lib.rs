@@ -29,6 +29,7 @@
 //! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) |
 //! | [`feature_selection`] | `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` |
 //! | [`traits`] | Core `Fit`, `Transform`, `FitTransform` traits and error types |
+//! | [`streaming`] | Running statistics over batches (`OnlineStatistics`, `PerColumnOnlineStatistics`) |
 //! | [`time_series`] | Lag features, rolling windows, difference, cyclical encoding |
 //! | [`util`] | Helpers for finding, validating, and replacing `Float64` columns, plus default limits for feature generation |
 
@@ -43,6 +44,7 @@ pub mod automation;
 pub mod feature_selection;
 pub mod pipeline;
 pub mod preprocessing;
+pub mod streaming;
 pub mod time_series;
 pub mod traits;
 pub mod util;
@@ -140,6 +142,7 @@ pub mod prelude {
     };
     pub use crate::preprocessing::time_since::{ReferenceTime, TimeSince, TimeUnit};
     pub use crate::preprocessing::winsorizer::Winsorizer;
+    pub use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
     pub use crate::time_series::cyclical::CyclicalEncoder;
     pub use crate::time_series::diff::Difference;
     pub use crate::time_series::ewma::{
