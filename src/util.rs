@@ -509,8 +509,16 @@ pub(crate) fn series_mul(a: &Series, b: &Series, who: &str) -> Result<Series> {
 /// `who` names the calling transformer for error context. The returned
 /// series has no name set yet (callers typically rename it). If either
 /// input is null at a given row, the output is null at that row; NaN
-/// values are propagated by the underlying `f64` division.
-pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Result<Series> {
+/// values are propagated by the underlying `f64` division. A quotient of
+/// finite inputs with a nonzero adjusted divisor returns an error if it
+/// overflows. `output_name` identifies the generated column in that error.
+pub(crate) fn series_div(
+    a: &Series,
+    b: &Series,
+    epsilon: f64,
+    who: &str,
+    output_name: &str,
+) -> Result<Series> {
     let ca_a = a.f64().map_err(|e| {
         Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
@@ -526,22 +534,30 @@ pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Res
     let result: ChunkedArray<Float64Type> = ca_a
         .iter()
         .zip(ca_b.iter())
-        .map(|(opt_a, opt_b)| match (opt_a, opt_b) {
+        .enumerate()
+        .map(|(row, (opt_a, opt_b))| match (opt_a, opt_b) {
             (Some(va), Some(vb)) => {
                 let denom = vb + epsilon.copysign(vb);
-                if denom.is_finite() || !vb.is_finite() || !va.is_finite() || epsilon == 0.0 {
-                    Some(va / denom)
-                } else {
-                    // denom overflowed to +/-inf, but both operands are finite and
-                    // epsilon is non-zero: the ratio itself may still be representable.
-                    // Rewrite a/(b + s*e) as (a/b)/(1 + s*e/b) to avoid the overflow.
-                    let sign_eps = epsilon.copysign(vb);
-                    Some((va / vb) / (1.0 + sign_eps / vb))
+                let quotient =
+                    if denom.is_finite() || !vb.is_finite() || !va.is_finite() || epsilon == 0.0 {
+                        va / denom
+                    } else {
+                        // denom overflowed to +/-inf, but both operands are finite and
+                        // epsilon is non-zero: the ratio itself may still be representable.
+                        // Rewrite a/(b + s*e) as (a/b)/(1 + s*e/b) to avoid the overflow.
+                        let sign_eps = epsilon.copysign(vb);
+                        (va / vb) / (1.0 + sign_eps / vb)
+                    };
+                if quotient.is_infinite() && va.is_finite() && vb.is_finite() && denom != 0.0 {
+                    return Err(Error::Computation(format!(
+                        "{who}.transform: ratio column '{output_name}' overflowed at row {row}."
+                    )));
                 }
+                Ok(Some(quotient))
             }
-            _ => None,
+            _ => Ok(None),
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(result.into_series())
 }
 

@@ -324,6 +324,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `RatioFeatures` reports the generated column when finite inputs overflow
+  with a nonzero adjusted divisor. With the divisor floor disabled, exact
+  division by zero retains its IEEE-754 behavior (#555).
+
 - `Difference::pct_change` now divides by any nonzero previous value. It
   used to return null whenever the previous value was within `f64::EPSILON`
   of zero, so a series on a small scale (for example `[1e-300, 2e-300,

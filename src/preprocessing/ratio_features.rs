@@ -22,7 +22,7 @@
 //!
 //! Each ratio is computed as `col_i / (col_j + epsilon)` with
 //! `epsilon = 1e-12` by default, so an exact-zero divisor yields a very
-//! large but finite value instead of `NaN`/`Inf`. Setting
+//! finite value when the resulting quotient is representable. Setting
 //! [`epsilon(0.0)`](RatioFeatures::epsilon) disables the floor: divisions
 //! by zero then produce `±Inf`/`NaN` per IEEE-754 semantics. The floor
 //! slightly biases ratios whose divisor is very small.
@@ -31,6 +31,8 @@
 //! (`col_j + copysign(epsilon, col_j)`), so divisors in `(-epsilon, 0)`
 //! stay negative and ratios keep their correct sign, and the floor can
 //! never be cancelled by a divisor of exactly `-epsilon`.
+//! If finite inputs yield an overflowing quotient with a nonzero adjusted
+//! divisor, `transform` returns [`Error::Computation`] naming the ratio column.
 //!
 //! # Null and `NaN` propagation
 //!
@@ -167,8 +169,8 @@ impl RatioFeatures {
     /// Set the additive floor added to the divisor before dividing.
     ///
     /// Default: `1e-12`. Each ratio is `col_i / (col_j + epsilon)`, so an
-    /// exact-zero divisor yields a very large but finite value instead of
-    /// `NaN`/`Inf`. Set `0.0` to disable the floor: divisions by zero then
+    /// exact-zero divisor yields a finite value when the quotient is
+    /// representable. Set `0.0` to disable the floor: divisions by zero then
     /// produce `±Inf`/`NaN` per IEEE-754 semantics.
     ///
     /// The floor is sign-aware (applied as `copysign(epsilon, col_j)`), so
@@ -365,7 +367,7 @@ impl Transform<DataFrame> for RatioFeatures {
                 })?
                 .as_materialized_series();
 
-            let mut ratio = series_div(s_i, s_j, self.epsilon, who)?;
+            let mut ratio = series_div(s_i, s_j, self.epsilon, who, &out_name)?;
             ratio.rename(out_name.as_str().into());
 
             out.with_column(ratio.into())
@@ -393,6 +395,7 @@ impl FeatureNamesOut for RatioFeatures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::FitTransform;
     use approx::assert_relative_eq;
 
     fn make_two_col_df() -> DataFrame {
@@ -410,6 +413,38 @@ mod tests {
 
     fn ratio_values(df: &DataFrame, name: &str) -> Vec<Option<f64>> {
         df.column(name).unwrap().f64().unwrap().iter().collect()
+    }
+
+    #[test]
+    fn rejects_overflow_from_finite_ratio_inputs() {
+        let df = df!("a" => [1e300, 1.0], "b" => [1e-300, 1.0]).unwrap();
+        for epsilon in [0.0, 1e-12] {
+            let err = RatioFeatures::new()
+                .epsilon(epsilon)
+                .fit_transform(df.clone())
+                .unwrap_err();
+            let Error::Computation(message) = err else {
+                panic!("expected a computation error, got {err:?}");
+            };
+            assert!(message.contains("a_div_b"), "{message}");
+            assert!(message.contains("overflow"), "{message}");
+        }
+    }
+
+    #[test]
+    fn rejects_overflow_in_the_reciprocal_and_keeps_the_fit() {
+        let mut features = RatioFeatures::new().include_reciprocal(true);
+        let finite = make_two_col_df();
+        features.fit(finite.clone()).unwrap();
+
+        let df = df!("a" => [1e-300], "b" => [-1e300]).unwrap();
+        let err = features.transform(df).unwrap_err();
+        let Error::Computation(message) = err else {
+            panic!("expected a computation error, got {err:?}");
+        };
+        assert!(message.contains("b_div_a"), "{message}");
+        assert!(message.contains("overflow"), "{message}");
+        assert!(features.transform(finite).is_ok());
     }
 
     #[test]
