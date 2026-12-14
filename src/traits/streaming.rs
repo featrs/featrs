@@ -27,6 +27,10 @@
 //! minima and maxima, and up to floating-point rounding for means and
 //! variances.
 //!
+//! To fit a chain of transformers on batches, use
+//! [`StreamingPipeline`](crate::pipeline::StreamingPipeline), which reads the
+//! data once per step.
+//!
 //! # Example
 //!
 //! ```rust

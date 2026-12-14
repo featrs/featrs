@@ -7,6 +7,9 @@
 //! - [`ConditionalPipeline`] routes columns to transformers through predicates.
 //! - [`CachedPipeline`] wraps a [`Pipeline`] and replays cached step outputs for
 //!   repeated inputs.
+//! - [`StreamingPipeline`] is a `Pipeline` of [`FitPartial`](crate::traits::FitPartial)
+//!   steps that is fitted on batches, one pass over the data per step, for data
+//!   larger than memory.
 //! - [`DataFrameTransformer`] is a trait alias for type erasure.
 //!
 //! # Inversion
@@ -101,6 +104,7 @@ pub mod conditional_pipeline;
 pub mod feature_union;
 #[cfg(feature = "lazy")]
 pub mod lazy_pipeline;
+pub mod streaming_pipeline;
 
 pub use cached_pipeline::CachedPipeline;
 pub use column_transformer::ColumnTransformer;
@@ -108,6 +112,7 @@ pub use conditional_pipeline::ConditionalPipeline;
 pub use feature_union::FeatureUnion;
 #[cfg(feature = "lazy")]
 pub use lazy_pipeline::{LazyPipeline, LazyTransformer};
+pub use streaming_pipeline::{StreamingPipeline, StreamingTransformer};
 
 use crate::traits::{Error, FeatureNamesOut, Fit, Result, Transform};
 use polars::prelude::*;

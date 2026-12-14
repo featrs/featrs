@@ -25,6 +25,8 @@
 //! Batched fitting lives in [`streaming`]: transformers whose statistics can
 //! be accumulated implement [`streaming::FitPartial`], and every transformer
 //! gets [`streaming::TransformStreaming`] to transform a stream of batches.
+//! [`StreamingPipeline`](crate::pipeline::StreamingPipeline) chains such
+//! transformers and fits them on batches.
 //!
 //! Unsupervised transformers (scalers, encoders, imputers, …) implement
 //! [`Fit`]; the few supervised ones (e.g. `SelectKBest`) implement
