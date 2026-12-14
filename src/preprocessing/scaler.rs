@@ -7,12 +7,15 @@
 
 use polars::prelude::*;
 
+use crate::streaming::batch_columns::BatchColumns;
+use crate::streaming::online_stats::PerColumnOnlineStatistics;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
 use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
@@ -44,6 +47,8 @@ pub struct StandardScaler {
     params: Option<Vec<ScaleParam>>,
     with_mean: bool,
     with_std: bool,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    partial: Option<PerColumnOnlineStatistics>,
 }
 
 struct ScaleParam {
@@ -53,10 +58,12 @@ struct ScaleParam {
 }
 
 impl StandardScaler {
-    /// Drop the fitted state so a failed fit cannot reuse stale parameters.
+    /// Drop the fitted state, and any batched fit in progress, so a failed
+    /// fit cannot reuse stale parameters.
     fn reset_fit(&mut self) {
         self.fitted = false;
         self.params = None;
+        self.partial = None;
     }
 
     /// Create a new `StandardScaler`.
@@ -68,6 +75,7 @@ impl StandardScaler {
             params: None,
             with_mean: true,
             with_std: true,
+            partial: None,
         }
     }
 
@@ -89,6 +97,84 @@ impl StandardScaler {
         self.with_std = value;
         self.reset_fit();
         self
+    }
+
+    /// Validate a column's finite-value mean and population variance and
+    /// turn them into its fitted parameters. `fit` reads them with Polars
+    /// kernels and `finalize_fit` from running statistics, so both apply the
+    /// same checks. `var` is only called when scaling is enabled.
+    fn param_from_stats(
+        &self,
+        name: &str,
+        mean: Option<f64>,
+        var: impl FnOnce() -> Option<f64>,
+    ) -> Result<ScaleParam> {
+        let fitted_mean = match mean {
+            Some(mean) => mean,
+            None => {
+                return Err(Error::Computation(format!(
+                    "StandardScaler: column '{}' has no non-null, finite values. \
+                     Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
+                    name
+                )));
+            }
+        };
+
+        let (col_mean, col_std) = if self.with_mean || self.with_std {
+            if !fitted_mean.is_finite() {
+                return Err(Error::InvalidInput(format!(
+                    "StandardScaler: column '{}' mean overflowed or is not finite. \
+                     Input values are too large for f64 computation.",
+                    name
+                )));
+            }
+            let mean = if self.with_mean { fitted_mean } else { 0.0 };
+
+            let std = if self.with_std {
+                let var = match var() {
+                    Some(var) => var,
+                    None => {
+                        return Err(Error::Computation(format!(
+                            "StandardScaler: column '{}' has no non-null, finite values. \
+                             Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
+                            name
+                        )));
+                    }
+                };
+                if !var.is_finite() || var < 0.0 {
+                    return Err(Error::InvalidInput(format!(
+                        "StandardScaler: column '{}' variance overflowed or is not finite. \
+                         Input values are too large for f64 computation.",
+                        name
+                    )));
+                }
+                let s = var.sqrt();
+                if !s.is_finite() {
+                    return Err(Error::InvalidInput(format!(
+                        "StandardScaler: column '{}' standard deviation overflowed or is not finite.",
+                        name
+                    )));
+                }
+                if s < f64::EPSILON {
+                    return Err(Error::Computation(format!(
+                        "StandardScaler: column '{}' has zero variance. \
+                         Try removing it with VarianceThreshold or setting with_std(false).",
+                        name
+                    )));
+                }
+                s
+            } else {
+                1.0
+            };
+            (mean, std)
+        } else {
+            (0.0, 1.0)
+        };
+        Ok(ScaleParam {
+            name: name.to_owned(),
+            mean: col_mean,
+            std: col_std,
+        })
     }
 }
 
@@ -136,73 +222,7 @@ impl Fit<DataFrame> for StandardScaler {
 
             let finite = finite_f64_values(ca, "StandardScaler")?;
 
-            let fitted_mean = match finite.mean() {
-                Some(mean) => mean,
-                None => {
-                    return Err(Error::Computation(format!(
-                        "StandardScaler: column '{}' has no non-null, finite values. \
-                         Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                        name
-                    )));
-                }
-            };
-
-            let (col_mean, col_std) = if self.with_mean || self.with_std {
-                if !fitted_mean.is_finite() {
-                    return Err(Error::InvalidInput(format!(
-                        "StandardScaler: column '{}' mean overflowed or is not finite. \
-                         Input values are too large for f64 computation.",
-                        name
-                    )));
-                }
-                let mean = if self.with_mean { fitted_mean } else { 0.0 };
-
-                let std = if self.with_std {
-                    let var = match finite.var(0) {
-                        Some(var) => var,
-                        None => {
-                            return Err(Error::Computation(format!(
-                                "StandardScaler: column '{}' has no non-null, finite values. \
-                                 Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                                name
-                            )));
-                        }
-                    };
-                    if !var.is_finite() || var < 0.0 {
-                        return Err(Error::InvalidInput(format!(
-                            "StandardScaler: column '{}' variance overflowed or is not finite. \
-                             Input values are too large for f64 computation.",
-                            name
-                        )));
-                    }
-                    let s = var.sqrt();
-                    if !s.is_finite() {
-                        return Err(Error::InvalidInput(format!(
-                            "StandardScaler: column '{}' standard deviation overflowed or is not finite.",
-                            name
-                        )));
-                    }
-                    if s < f64::EPSILON {
-                        return Err(Error::Computation(format!(
-                            "StandardScaler: column '{}' has zero variance. \
-                             Try removing it with VarianceThreshold or setting with_std(false).",
-                            name
-                        )));
-                    }
-                    s
-                } else {
-                    1.0
-                };
-                (mean, std)
-            } else {
-                (0.0, 1.0)
-            };
-
-            params.push(ScaleParam {
-                name: name.clone(),
-                mean: col_mean,
-                std: col_std,
-            });
+            params.push(self.param_from_stats(name, finite.mean(), || finite.var(0))?);
         }
 
         self.params = Some(params);
@@ -243,6 +263,71 @@ impl Transform<DataFrame> for StandardScaler {
 
         Ok(out)
     }
+}
+
+/// Batched fit: the running mean and population variance of each column's
+/// finite values give the same parameters `fit` computes on the concatenated
+/// batches, up to rounding, with the same checks.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut scaler = StandardScaler::new();
+/// scaler.partial_fit(df!("x" => [1.0, 2.0])?)?;
+/// scaler.partial_fit(df!("x" => [3.0, 4.0])?)?;
+/// scaler.finalize_fit()?;
+/// let out = scaler.transform(df!("x" => [2.5])?)?;
+/// assert_eq!(out.column("x")?.f64()?.get(0), Some(0.0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl FitPartial<DataFrame> for StandardScaler {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.partial
+            .get_or_insert_with(PerColumnOnlineStatistics::new)
+            .add_batch(&x, "StandardScaler.partial_fit")?;
+        self.fitted = false;
+        self.params = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.fitted = false;
+        self.params = None;
+        let stats = started(self.partial.as_ref(), "StandardScaler")?;
+        let params = stats
+            .iter()
+            .map(|(name, col)| {
+                let finite = col.count() > 0;
+                self.param_from_stats(name, finite.then(|| col.mean()), || {
+                    finite.then(|| col.population_variance())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.params = Some(params);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.reset_fit();
+    }
+}
+
+/// The running statistics of a batched fit, or the error for a
+/// `finalize_fit` that saw no batch with rows.
+fn started<'a>(
+    partial: Option<&'a PerColumnOnlineStatistics>,
+    who: &str,
+) -> Result<&'a PerColumnOnlineStatistics> {
+    partial.filter(|stats| stats.is_started()).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{who}.finalize_fit: no batch with rows was passed to partial_fit."
+        ))
+    })
 }
 
 #[cfg(feature = "lazy")]
@@ -352,6 +437,16 @@ pub struct MinMaxScaler {
     fitted: bool,
     params: Option<Vec<MinMaxParam>>,
     feature_range: (f64, f64),
+    /// Running extrema of a batched fit ([`FitPartial`]).
+    partial: Option<MinMaxPartial>,
+}
+
+/// Per-column minimum and maximum over the batches of a batched fit,
+/// ignoring `NaN` like the Polars kernels `fit` uses. `None` until a batch
+/// holds a non-null, non-`NaN` value.
+struct MinMaxPartial {
+    columns: BatchColumns,
+    extrema: Vec<Option<(f64, f64)>>,
 }
 
 struct MinMaxParam {
@@ -363,10 +458,12 @@ struct MinMaxParam {
 }
 
 impl MinMaxScaler {
-    /// Drop the fitted state so a failed fit cannot reuse stale parameters.
+    /// Drop the fitted state, and any batched fit in progress, so a failed
+    /// fit cannot reuse stale parameters.
     fn reset_fit(&mut self) {
         self.fitted = false;
         self.params = None;
+        self.partial = None;
     }
 
     /// Create a new `MinMaxScaler` that scales to `[0, 1]`.
@@ -375,6 +472,7 @@ impl MinMaxScaler {
             fitted: false,
             params: None,
             feature_range: (0.0, 1.0),
+            partial: None,
         }
     }
 
@@ -387,6 +485,84 @@ impl MinMaxScaler {
     pub fn feature_range(mut self, range: (f64, f64)) -> Self {
         self.feature_range = range;
         self
+    }
+
+    /// Reject a feature range that `fit` and `finalize_fit` cannot use.
+    fn check_feature_range(&self) -> Result<()> {
+        let (r_min, r_max) = self.feature_range;
+        // The NaN checks cover a range endpoint that is not a number, which no
+        // comparison would reject. The width check rejects an infinite
+        // endpoint, and a finite pair whose difference overflows: dividing
+        // that infinite width by the input span would store an infinite scale
+        // and map the column minimum to NaN (#499).
+        let range_width = r_max - r_min;
+        if r_min >= r_max || r_min.is_nan() || r_max.is_nan() || !range_width.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "MinMaxScaler: feature_range ({}, {}) is invalid. \
+                 The minimum must be smaller than the maximum, and the \
+                 difference between them must be finite.",
+                r_min, r_max
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate a column's minimum and maximum (`None` when it has no
+    /// non-null, non-`NaN` value) and turn them into its fitted parameters,
+    /// for the current, already checked, feature range. `fit` and
+    /// `finalize_fit` share it, so both apply the same checks.
+    fn param_from_extrema(&self, name: &str, extrema: Option<(f64, f64)>) -> Result<MinMaxParam> {
+        let (r_min, r_max) = self.feature_range;
+        let range_width = r_max - r_min;
+        let (col_min, col_max) = match extrema {
+            Some(extrema) => extrema,
+            None => {
+                return Err(Error::Computation(format!(
+                    "MinMaxScaler: column '{}' has no non-null, non-NaN values. \
+                     Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
+                    name
+                )));
+            }
+        };
+        let span = col_max - col_min;
+
+        // ±inf input values are left to the input policy in #183; only a
+        // finite min and max whose difference overflows is rejected here.
+        if col_min.is_finite() && col_max.is_finite() && !span.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "MinMaxScaler: column '{}' span (max - min) overflowed or is not finite. \
+                 Input values are too large for f64 computation.",
+                name
+            )));
+        }
+
+        if span.abs() < f64::EPSILON {
+            return Err(Error::Computation(format!(
+                "MinMaxScaler: column '{}' is constant (all values = {}). \
+                 Cannot scale a constant column. Remove it or use StandardScaler \
+                 with with_std(false).",
+                name, col_min
+            )));
+        }
+
+        let scale = range_width / span;
+        // A finite width over a tiny span can still overflow the scale
+        // (e.g. `1e308 / 1e-15`): storing it would map the column
+        // minimum to NaN, the same failure as an overflowing width.
+        if scale.is_infinite() {
+            return Err(Error::InvalidInput(format!(
+                "MinMaxScaler: column '{}' scale overflowed or is not finite \
+                 for feature_range ({}, {}). The feature range is too wide \
+                 for the column span to represent as an f64 scale.",
+                name, r_min, r_max
+            )));
+        }
+        Ok(MinMaxParam {
+            name: name.to_owned(),
+            min: col_min,
+            scale,
+            r_min,
+        })
     }
 }
 
@@ -410,22 +586,7 @@ impl Fit<DataFrame> for MinMaxScaler {
             ));
         }
         let col_names = require_f64_columns(&x, "MinMaxScaler")?;
-        let r_min = self.feature_range.0;
-        let r_max = self.feature_range.1;
-        // The NaN checks cover a range endpoint that is not a number, which no
-        // comparison would reject. The width check rejects an infinite
-        // endpoint, and a finite pair whose difference overflows: dividing
-        // that infinite width by the input span would store an infinite scale
-        // and map the column minimum to NaN (#499).
-        let range_width = r_max - r_min;
-        if r_min >= r_max || r_min.is_nan() || r_max.is_nan() || !range_width.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "MinMaxScaler: feature_range ({}, {}) is invalid. \
-                 The minimum must be smaller than the maximum, and the \
-                 difference between them must be finite.",
-                r_min, r_max
-            )));
-        }
+        self.check_feature_range()?;
         let mut params = Vec::new();
 
         for name in &col_names {
@@ -443,55 +604,7 @@ impl Fit<DataFrame> for MinMaxScaler {
                     e
                 ))
             })?;
-            let (col_min, col_max) = match (ca.min(), ca.max()) {
-                (Some(min), Some(max)) if !min.is_nan() && !max.is_nan() => (min, max),
-                _ => {
-                    return Err(Error::Computation(format!(
-                        "MinMaxScaler: column '{}' has no non-null, non-NaN values. \
-                         Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                        name
-                    )));
-                }
-            };
-            let span = col_max - col_min;
-
-            // ±inf input values are left to the input policy in #183; only a
-            // finite min and max whose difference overflows is rejected here.
-            if col_min.is_finite() && col_max.is_finite() && !span.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "MinMaxScaler: column '{}' span (max - min) overflowed or is not finite. \
-                     Input values are too large for f64 computation.",
-                    name
-                )));
-            }
-
-            if span.abs() < f64::EPSILON {
-                return Err(Error::Computation(format!(
-                    "MinMaxScaler: column '{}' is constant (all values = {}). \
-                     Cannot scale a constant column. Remove it or use StandardScaler \
-                     with with_std(false).",
-                    name, col_min
-                )));
-            }
-
-            let scale = range_width / span;
-            // A finite width over a tiny span can still overflow the scale
-            // (e.g. `1e308 / 1e-15`): storing it would map the column
-            // minimum to NaN, the same failure as an overflowing width.
-            if scale.is_infinite() {
-                return Err(Error::InvalidInput(format!(
-                    "MinMaxScaler: column '{}' scale overflowed or is not finite \
-                     for feature_range ({}, {}). The feature range is too wide \
-                     for the column span to represent as an f64 scale.",
-                    name, r_min, r_max
-                )));
-            }
-            params.push(MinMaxParam {
-                name: name.clone(),
-                min: col_min,
-                scale,
-                r_min,
-            });
+            params.push(self.param_from_extrema(name, polars_extrema(ca))?);
         }
 
         self.params = Some(params);
@@ -529,6 +642,89 @@ impl Transform<DataFrame> for MinMaxScaler {
         }
 
         Ok(out)
+    }
+}
+
+/// Minimum and maximum of a column, ignoring `NaN` like the Polars kernels,
+/// or `None` when it has no non-null, non-`NaN` value. `±Inf` counts, as in
+/// `fit` (#183).
+fn polars_extrema(ca: &Float64Chunked) -> Option<(f64, f64)> {
+    match (ca.min(), ca.max()) {
+        (Some(min), Some(max)) if !min.is_nan() && !max.is_nan() => Some((min, max)),
+        _ => None,
+    }
+}
+
+/// Batched fit: the minimum and maximum over every batch equal those of the
+/// concatenated batches exactly, so the parameters match `fit` bit for bit.
+impl FitPartial<DataFrame> for MinMaxScaler {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        const WHO: &str = "MinMaxScaler.partial_fit";
+        if x.height() == 0 {
+            return Ok(());
+        }
+        // Fail on an unusable range before reading any data.
+        self.check_feature_range()?;
+        // Read every column before updating any, so a rejected batch changes
+        // nothing.
+        let batch_extrema = |columns: &BatchColumns| {
+            columns
+                .names()
+                .iter()
+                .map(|name| {
+                    let ca = x
+                        .column(name)
+                        .and_then(|c| c.f64())
+                        .map_err(|e| Error::InvalidInput(format!("{WHO}: column '{name}'. {e}")))?;
+                    Ok(polars_extrema(ca))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        match &mut self.partial {
+            Some(partial) => {
+                partial.columns.check(&x, WHO)?;
+                let batch = batch_extrema(&partial.columns)?;
+                for (seen, new) in partial.extrema.iter_mut().zip(batch) {
+                    if let Some((min, max)) = new {
+                        *seen =
+                            Some(seen.map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max))));
+                    }
+                }
+            }
+            None => {
+                let columns = BatchColumns::from_first_batch(&x, WHO)?;
+                let extrema = batch_extrema(&columns)?;
+                self.partial = Some(MinMaxPartial { columns, extrema });
+            }
+        }
+        self.fitted = false;
+        self.params = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.fitted = false;
+        self.params = None;
+        let partial = self.partial.as_ref().ok_or_else(|| {
+            Error::InvalidInput(
+                "MinMaxScaler.finalize_fit: no batch with rows was passed to partial_fit.".into(),
+            )
+        })?;
+        self.check_feature_range()?;
+        let params = partial
+            .columns
+            .names()
+            .iter()
+            .zip(&partial.extrema)
+            .map(|(name, extrema)| self.param_from_extrema(name, *extrema))
+            .collect::<Result<Vec<_>>>()?;
+        self.params = Some(params);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.reset_fit();
     }
 }
 

@@ -55,6 +55,7 @@
 //! subnormal mean. The minimum and maximum of a zero and a negative zero keep
 //! whichever was added first.
 
+use super::batch_columns::BatchColumns;
 use crate::traits::{Error, Result};
 use polars::prelude::*;
 #[cfg(feature = "quantiles")]
@@ -378,9 +379,10 @@ impl OnlineStatistics {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct PerColumnOnlineStatistics {
-    /// Tracked columns in the order of the first batch; empty until then.
-    stats: Vec<(String, OnlineStatistics)>,
-    started: bool,
+    /// Fixed by the first batch; `None` until then.
+    columns: Option<BatchColumns>,
+    /// One accumulator per tracked column, in the same order.
+    stats: Vec<OnlineStatistics>,
     #[cfg(feature = "quantiles")]
     quantiles: bool,
 }
@@ -419,89 +421,48 @@ impl PerColumnOnlineStatistics {
     /// dtype, or holds a `Float64` column that is not tracked. A rejected
     /// batch adds nothing.
     pub fn add_dataframe(&mut self, df: &DataFrame) -> Result<()> {
-        let f64_names: Vec<&str> = df
-            .columns()
-            .iter()
-            .filter(|c| c.dtype() == &DataType::Float64)
-            .map(|c| c.name().as_str())
-            .collect();
+        self.add_batch(df, "PerColumnOnlineStatistics.add_dataframe")
+    }
 
-        if !self.started {
-            if f64_names.is_empty() {
-                return Err(Error::InvalidInput(
-                    "PerColumnOnlineStatistics.add_dataframe: the first batch has no \
-                     Float64 columns to track."
-                        .into(),
-                ));
+    /// [`add_dataframe`](Self::add_dataframe), with `who` naming the caller in
+    /// error messages.
+    pub(crate) fn add_batch(&mut self, df: &DataFrame, who: &str) -> Result<()> {
+        match &self.columns {
+            Some(columns) => columns.check(df, who)?,
+            None => {
+                let columns = BatchColumns::from_first_batch(df, who)?;
+                self.stats = columns.names().iter().map(|_| self.empty_stats()).collect();
+                self.columns = Some(columns);
             }
-            self.stats = f64_names
-                .iter()
-                .map(|name| ((*name).to_owned(), self.empty_stats()))
-                .collect();
-            self.started = true;
-        } else {
-            self.check_batch(df, &f64_names)?;
         }
-
-        for (name, stats) in &mut self.stats {
+        let names = self.columns.as_ref().map_or(&[][..], BatchColumns::names);
+        for (name, stats) in names.iter().zip(&mut self.stats) {
             let column = df.column(name).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "PerColumnOnlineStatistics.add_dataframe: column '{name}' not found. {e}"
-                ))
+                Error::InvalidInput(format!("{who}: column '{name}' not found. {e}"))
             })?;
             stats.extend_series(column.as_materialized_series())?;
         }
         Ok(())
     }
 
-    /// Reject a later batch whose `Float64` columns differ from the tracked
-    /// ones, before any accumulator changes.
-    fn check_batch(&self, df: &DataFrame, f64_names: &[&str]) -> Result<()> {
-        for (name, _) in &self.stats {
-            match df.column(name) {
-                Err(_) => {
-                    return Err(Error::InvalidInput(format!(
-                        "PerColumnOnlineStatistics.add_dataframe: tracked column '{name}' \
-                         is missing from this batch."
-                    )));
-                }
-                Ok(c) if c.dtype() != &DataType::Float64 => {
-                    return Err(Error::InvalidInput(format!(
-                        "PerColumnOnlineStatistics.add_dataframe: tracked column '{name}' \
-                         has dtype {} in this batch; expected Float64.",
-                        c.dtype()
-                    )));
-                }
-                Ok(_) => {}
-            }
-        }
-        if let Some(extra) = f64_names
-            .iter()
-            .find(|name| !self.stats.iter().any(|(tracked, _)| tracked == *name))
-        {
-            return Err(Error::InvalidInput(format!(
-                "PerColumnOnlineStatistics.add_dataframe: Float64 column '{extra}' was \
-                 not in the first batch, so it is not tracked."
-            )));
-        }
-        Ok(())
+    /// Whether a first batch has fixed the tracked columns.
+    pub(crate) fn is_started(&self) -> bool {
+        self.columns.is_some()
     }
 
     /// The accumulator of a tracked column, or `None` if the column is not
     /// tracked.
     pub fn column_stats(&self, name: &str) -> Option<&OnlineStatistics> {
-        self.stats
-            .iter()
-            .find(|(tracked, _)| tracked == name)
+        self.iter()
+            .find(|(tracked, _)| *tracked == name)
             .map(|(_, stats)| stats)
     }
 
     /// Tracked column names and their accumulators, in the order of the first
     /// batch.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &OnlineStatistics)> {
-        self.stats
-            .iter()
-            .map(|(name, stats)| (name.as_str(), stats))
+        let names = self.columns.as_ref().map_or(&[][..], BatchColumns::names);
+        names.iter().map(String::as_str).zip(&self.stats)
     }
 }
 
@@ -758,7 +719,7 @@ mod tests {
         for (batch, needle) in [
             (missing, "missing"),
             (retyped, "expected Float64"),
-            (extra, "not tracked"),
+            (extra, "not in the first batch"),
         ] {
             let err = stats.add_dataframe(&batch).unwrap_err();
             assert!(matches!(err, Error::InvalidInput(_)), "got: {err}");

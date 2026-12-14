@@ -7,9 +7,11 @@
 //! values (e.g. all-`NaN` or all-`±Inf`) are dropped from selection, matching
 //! the crate-wide finite-values-only convention used by the scalers.
 
+use crate::streaming::online_stats::PerColumnOnlineStatistics;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::subset_names;
 use crate::traits::schema::{RequiresSchema, SchemaSpec, validate_schema};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::finite_f64_values;
 use polars::prelude::*;
@@ -48,6 +50,8 @@ pub struct VarianceThreshold {
     fitted: bool,
     threshold: f64,
     selected_columns: Option<Vec<String>>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    partial: Option<PerColumnOnlineStatistics>,
 }
 
 impl VarianceThreshold {
@@ -60,7 +64,24 @@ impl VarianceThreshold {
             fitted: false,
             threshold,
             selected_columns: None,
+            partial: None,
         }
+    }
+
+    /// Whether a column with this finite-value population variance is kept.
+    /// A variance that overflowed is unbounded, so the column is kept.
+    fn retains(&self, var: f64) -> bool {
+        var.is_nan() || var >= self.threshold
+    }
+
+    /// The error for a fit that keeps no column out of `n_columns`.
+    fn nothing_selected(&self, n_columns: usize) -> Error {
+        Error::InvalidInput(format!(
+            "VarianceThreshold: no features meet the variance threshold ({}) \
+             out of {} f64 columns. Try lowering the threshold or checking \
+             that your data has variance.",
+            self.threshold, n_columns
+        ))
     }
 }
 
@@ -74,6 +95,7 @@ impl Fit<DataFrame> for VarianceThreshold {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
+        self.partial = None;
         if x.width() == 0 {
             return Err(Error::InvalidInput(
                 "VarianceThreshold.fit received a DataFrame with 0 columns. \
@@ -116,24 +138,71 @@ impl Fit<DataFrame> for VarianceThreshold {
             // A finite column whose sum overflows f64 yields a non-finite
             // variance; treat an overflowed variance as unbounded so the
             // column is retained, as it was before the kernel switch.
-            if var.is_nan() || var >= self.threshold {
+            if self.retains(var) {
                 selected.push(name);
             }
         }
 
         if selected.is_empty() {
-            return Err(Error::InvalidInput(format!(
-                "VarianceThreshold: no features meet the variance threshold ({}) \
-                 out of {} f64 columns. Try lowering the threshold or checking \
-                 that your data has variance.",
-                self.threshold,
-                x.get_column_names().len()
-            )));
+            return Err(self.nothing_selected(x.get_column_names().len()));
         }
 
         self.selected_columns = Some(selected);
         self.fitted = true;
         Ok(())
+    }
+}
+
+/// Batched fit: the running population variance of each column's finite
+/// values selects the same columns `fit` selects on the concatenated
+/// batches. The variances agree up to rounding, so a column whose variance
+/// is within rounding of the threshold can fall on either side.
+impl FitPartial<DataFrame> for VarianceThreshold {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.partial
+            .get_or_insert_with(PerColumnOnlineStatistics::new)
+            .add_batch(&x, "VarianceThreshold.partial_fit")?;
+        self.fitted = false;
+        self.selected_columns = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.fitted = false;
+        self.selected_columns = None;
+        let stats = self
+            .partial
+            .as_ref()
+            .filter(|stats| stats.is_started())
+            .ok_or_else(|| {
+                Error::InvalidInput(
+                    "VarianceThreshold.finalize_fit: no batch with rows was passed to \
+                     partial_fit."
+                        .into(),
+                )
+            })?;
+        // A column with no finite value has no variance and is dropped, as in
+        // `fit`.
+        let selected: Vec<String> = stats
+            .iter()
+            .filter(|(_, col)| col.count() > 0 && self.retains(col.population_variance()))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        if selected.is_empty() {
+            return Err(self.nothing_selected(stats.iter().count()));
+        }
+        self.selected_columns = Some(selected);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.fitted = false;
+        self.selected_columns = None;
+        self.partial = None;
     }
 }
 
