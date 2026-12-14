@@ -232,8 +232,8 @@ impl AutoTypeDetector {
     ///
     /// The internal [`OneHotEncoder`] rejects an output of more than `value`
     /// cells (rows times one-hot columns) with [`Error::InvalidInput`] before
-    /// allocating it. [`AutoTypeDetector::transform`] wraps that failure as
-    /// [`Error::Computation`], preserving the encoder's message. Default:
+    /// allocating it. [`AutoTypeDetector::transform`] keeps that variant and
+    /// adds the column name to the encoder's message. Default:
     /// [`DEFAULT_MAX_OUTPUT_CELLS`].
     ///
     /// The budget is read when [`Fit::fit`] builds the internal encoders.
@@ -546,9 +546,9 @@ mod tests {
         let mut over = AutoTypeDetector::new().max_output_cells(11);
         over.fit(df.clone()).unwrap();
         let err = over.transform(df.clone()).unwrap_err();
-        // The encoder returns InvalidInput; the detector wrapper preserves the
-        // message as Computation.
-        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        // The encoder returns InvalidInput; the detector keeps the variant and
+        // adds the column context to the message.
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("max_output_cells budget of 11"), "{msg}");
         assert!(msg.contains("12 cells"), "{msg}");
