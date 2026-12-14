@@ -475,3 +475,21 @@ fn values_of(df: &DataFrame) -> Vec<f64> {
         .into_no_null_iter()
         .collect()
 }
+
+/// With non-`Float64` columns present, `finalize_fit` and `fit` report the
+/// same error when no column meets the threshold, and both count only the
+/// `Float64` columns they considered.
+#[test]
+fn variance_threshold_nothing_selected_error_matches_fit() {
+    let frame = df!("x" => [1.0, 1.0], "label" => ["a", "b"], "n" => [1_i64, 2]).unwrap();
+    let mut eager = VarianceThreshold::new(1.0);
+    let eager_err = eager.fit(frame.clone()).unwrap_err();
+    let mut batched = VarianceThreshold::new(1.0);
+    batched.partial_fit(frame).unwrap();
+    let batched_err = batched.finalize_fit().unwrap_err();
+    assert_eq!(batched_err.to_string(), eager_err.to_string());
+    assert!(
+        eager_err.to_string().contains("out of 1 f64 columns"),
+        "got: {eager_err}"
+    );
+}

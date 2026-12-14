@@ -144,7 +144,12 @@ impl Fit<DataFrame> for VarianceThreshold {
         }
 
         if selected.is_empty() {
-            return Err(self.nothing_selected(x.get_column_names().len()));
+            let n_f64 = x
+                .columns()
+                .iter()
+                .filter(|c| c.dtype() == &DataType::Float64)
+                .count();
+            return Err(self.nothing_selected(n_f64));
         }
 
         self.selected_columns = Some(selected);
