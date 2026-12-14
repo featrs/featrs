@@ -7,3 +7,4 @@
 
 pub(crate) mod batch_columns;
 pub mod online_stats;
+pub(crate) mod string_columns;

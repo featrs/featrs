@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SimpleImputer`, `TargetEncoder` and `LeaveOneOutEncoder` implement
+  `FitPartial` (#80). Their fills and encodings match `fit` on the
+  concatenated batches, bit for bit when the batches arrive in row order and
+  up to rounding otherwise, with the same edge-case handling and errors.
+  `SimpleImputer` keeps O(columns) state for `Mean` and `Constant` and one
+  count per distinct value for `MostFrequent`; `Median` needs the `quantiles`
+  feature and is approximate (a t-digest). The encoders take
+  `(features, target)` batches and keep one entry per category. A batched
+  `LeaveOneOutEncoder` keeps no rows, so only `transform_unseen` works on it.
+  `TargetEncoder::alpha` and `LeaveOneOutEncoder::alpha` now clear a fitted
+  encoder, as `StandardScaler::with_mean` does.
 - `FitPartial` fits a transformer one batch at a time, so data larger than
   memory can be fitted: `partial_fit` per batch, then `finalize_fit`, or
   `fit_batches` for an iterator. `StandardScaler`, `MinMaxScaler`,

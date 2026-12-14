@@ -25,7 +25,12 @@
 //!
 //! The parameters match `fit` on the concatenated batches: exactly for
 //! minima and maxima, and up to floating-point rounding for means and
-//! variances.
+//! variances. Each implementation documents where it can differ from `fit`.
+//!
+//! A supervised transformer is fitted on `(features, target)` batches:
+//! `FitPartial<(DataFrame, DataFrame)>`, as `TargetEncoder` and
+//! `LeaveOneOutEncoder` are. Their first batch with rows fixes the `String`
+//! columns, where the scalers' fixes the `Float64` columns.
 //!
 //! # Example
 //!

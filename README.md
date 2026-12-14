@@ -94,7 +94,7 @@ let scaled = scaler.transform(data)?;
 | | `AutoPipeline` | Infer a preprocessing plan from the frame and assemble a fitted, inspectable `Pipeline`: cleaning, encoding, imputation and scaling |
 | **Schema** | `SchemaSpec` / `validate_schema` | Describe a transformer's required input columns and dtypes, check a frame before transforming, and report every mismatch in one error |
 | **Output schema** | `FeatureNamesOut` | Report the exact output column names, in order, that a fitted transformer's `transform` emits — without materialising data. Implemented by every transformer and threaded through `Pipeline`, `ColumnTransformer`, `FeatureUnion`, `ConditionalPipeline`, and `CachedPipeline` |
-| **Streaming** | `FitPartial` | Fit `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler` and `VarianceThreshold` one batch at a time; `TransformStreaming` transforms any stream of batches lazily |
+| **Streaming** | `FitPartial` | Fit `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`, `VarianceThreshold`, `SimpleImputer`, `TargetEncoder` and `LeaveOneOutEncoder` one batch at a time; `TransformStreaming` transforms any stream of batches lazily |
 | | `OnlineStatistics` | Running count, mean, variance, min and max in O(1) memory, mergeable across batches; approximate quantiles with the `quantiles` feature |
 | | `PerColumnOnlineStatistics` | One `OnlineStatistics` per `Float64` column of a stream of `DataFrame` batches |
 | **Diagnostics** | `DataQualityReport` | Summarise nulls, per-column stats and outliers, cardinality, duplicate rows/columns, constant columns, and the preprocessing it recommends |
@@ -341,8 +341,10 @@ let result = enc.transform(df)?;  // adds hour_sin, hour_cos
 ### Fitting in batches
 
 Data larger than memory can be fitted one batch at a time. `StandardScaler`,
-`MinMaxScaler`, `MaxAbsScaler` and `VarianceThreshold` implement `FitPartial`,
-and every transformer can transform a stream of batches lazily.
+`MinMaxScaler`, `MaxAbsScaler`, `VarianceThreshold`, `SimpleImputer`,
+`TargetEncoder` and `LeaveOneOutEncoder` implement `FitPartial`, and every
+transformer can transform a stream of batches lazily. The two encoders take
+`(features, target)` batches.
 
 ```rust
 use featrs::prelude::*;
@@ -360,7 +362,8 @@ for scaled in scaler.transform_batches(more_batches) {
 
 The fitted parameters match `fit` on the concatenated batches: exactly for
 `MinMaxScaler` and `MaxAbsScaler`, and up to floating-point rounding for the
-means and variances. Every batch must hold the `Float64` columns of the first.
+means and variances. `SimpleImputer`'s median is approximate (it needs the
+`quantiles` feature). Every batch must hold the `Float64` columns of the first.
 
 ### Feature Hasher
 
