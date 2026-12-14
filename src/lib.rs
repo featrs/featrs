@@ -29,7 +29,7 @@
 //! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) |
 //! | [`feature_selection`] | `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` |
 //! | [`traits`] | Core `Fit`, `Transform`, `FitTransform` traits and error types |
-//! | [`streaming`] | Running statistics over batches (`OnlineStatistics`, `PerColumnOnlineStatistics`) |
+//! | [`streaming`] | Running statistics over batches (`OnlineStatistics`, `PerColumnOnlineStatistics`); batched fitting is the `FitPartial` trait in [`traits::streaming`] |
 //! | [`time_series`] | Lag features, rolling windows, difference, cyclical encoding |
 //! | [`util`] | Helpers for finding, validating, and replacing `Float64` columns, plus default limits for feature generation |
 
@@ -157,6 +157,7 @@ pub mod prelude {
         ColumnRequirement, RequiresSchema, SchemaSpec, SchemaViolation, check_schema,
         validate_schema,
     };
+    pub use crate::traits::streaming::{FitPartial, TransformStreaming};
     pub use crate::traits::{Error, Fit, FitSupervised, FitTransform, Result, Transform};
     #[cfg(feature = "lazy")]
     pub use crate::traits::{FitLazy, TransformLazy};

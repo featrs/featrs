@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `FitPartial` fits a transformer one batch at a time, so data larger than
+  memory can be fitted: `partial_fit` per batch, then `finalize_fit`, or
+  `fit_batches` for an iterator. `StandardScaler`, `MinMaxScaler`,
+  `MaxAbsScaler` and `VarianceThreshold` implement it. Their parameters match
+  `fit` on the concatenated batches, exactly for the min-max and max-abs
+  scalers and up to rounding for means and variances, and `finalize_fit`
+  reports the errors `fit` reports, with four exceptions, each a rounding or
+  overflow limit of one side: the running mean does not overflow near
+  `f64::MAX` where `fit`'s does; a constant column far from zero (every value
+  `1e9 + 0.1`, say) is rejected for zero variance where `fit`'s rounding can
+  let it through; a spread near `1e154`, such as `[0.0, 2e154]`, gets a finite
+  variance where `fit`'s sum of squared deviations overflows; and the running
+  mean is centred on the first value, so when huge values cancel (`2^55`,
+  `-2^55`, `3.0`) a small mean can be lost, depending on batch order. The
+  first batch fixes the `Float64`
+  columns. A later batch that differs is rejected without changing the fit,
+  and empty batches are skipped. `TransformStreaming::transform_batches`
+  lazily transforms a stream of batches for every transformer, pipelines
+  included (#80).
 - `OnlineStatistics` keeps a running count, mean, sample and population
   variance, standard deviation, minimum and maximum of a stream of values in
   O(1) memory, and two accumulators over disjoint data can be merged.
