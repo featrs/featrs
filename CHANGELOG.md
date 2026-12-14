@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `OnlineStatistics` keeps a running count, mean, sample and population
+  variance, standard deviation, minimum and maximum of a stream of values in
+  O(1) memory, and two accumulators over disjoint data can be merged.
+  `PerColumnOnlineStatistics` keeps one per `Float64` column of a stream of
+  `DataFrame` batches and rejects a batch whose `Float64` columns differ from
+  the first. Only finite values are counted; `NaN` and `±Inf` are tallied
+  separately. Values are accumulated relative to the first one and at a
+  quarter scale, so a large common offset keeps a small variance and values
+  across the whole `f64` range do not overflow the state. The new `quantiles`
+  feature adds approximate quantiles through a t-digest
+  (`OnlineStatistics::new_with_quantiles`) (#81).
 - Criterion benchmark suites in `benches/` cover the scalers, one-hot encoding,
   polynomial features, feature hashing, composed pipelines, rolling
   aggregation, and the statistics kernels the scalers rely on, with hand loops

@@ -15,12 +15,15 @@ categories = ["science", "data-structures"]
 polars = "0.54"
 regex = "1"
 statrs = "0.19"
+tdigest = { version = "1.1", optional = true }
 thiserror = "2"
 
 [features]
 # LazyFrame support. Needs Rust 1.95+, because the Polars lazy engine
 # compiles `polars-stream`, which uses `Atomic*::try_update`.
 lazy = ["polars/lazy", "polars/strings", "polars/log"]
+# Approximate quantiles in `OnlineStatistics` through a t-digest.
+quantiles = ["dep:tdigest"]
 
 [dev-dependencies]
 approx = "0.5"
@@ -60,6 +63,10 @@ harness = false
 
 [[bench]]
 name = "normalizer"
+harness = false
+
+[[bench]]
+name = "online_stats"
 harness = false
 
 [[bench]]
