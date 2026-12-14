@@ -857,6 +857,9 @@ pub struct RobustScaler {
     params: Option<Vec<RobustParam>>,
     with_centering: bool,
     with_scaling: bool,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg(feature = "quantiles")]
+    partial: Option<PerColumnOnlineStatistics>,
 }
 
 struct RobustParam {
@@ -866,8 +869,19 @@ struct RobustParam {
 }
 
 impl RobustScaler {
-    /// Drop the fitted state so a failed fit cannot reuse stale parameters.
+    /// Drop the fitted state, and any batched fit in progress, so a failed
+    /// fit cannot reuse stale parameters.
     fn reset_fit(&mut self) {
+        self.clear_fitted();
+        #[cfg(feature = "quantiles")]
+        {
+            self.partial = None;
+        }
+    }
+
+    /// Drop the fitted parameters but keep a batched fit in progress. Its
+    /// running statistics do not depend on `with_centering` or `with_scaling`.
+    fn clear_fitted(&mut self) {
         self.fitted = false;
         self.params = None;
     }
@@ -879,27 +893,82 @@ impl RobustScaler {
             params: None,
             with_centering: true,
             with_scaling: true,
+            #[cfg(feature = "quantiles")]
+            partial: None,
         }
     }
 
     /// Whether to center by subtracting the median (default: `true`).
     ///
     /// Calling this after `fit` clears the fitted state, so the scaler must be
-    /// refit before `transform` or `inverse_transform`.
+    /// refit before `transform` or `inverse_transform`. A batched fit in
+    /// progress keeps its batches, and the next `finalize_fit` uses the new
+    /// setting.
     pub fn with_centering(mut self, value: bool) -> Self {
         self.with_centering = value;
-        self.reset_fit();
+        self.clear_fitted();
         self
     }
 
     /// Whether to scale by the IQR (default: `true`).
     ///
     /// Calling this after `fit` clears the fitted state, so the scaler must be
-    /// refit before `transform` or `inverse_transform`.
+    /// refit before `transform` or `inverse_transform`. A batched fit in
+    /// progress keeps its batches, and the next `finalize_fit` uses the new
+    /// setting.
     pub fn with_scaling(mut self, value: bool) -> Self {
         self.with_scaling = value;
-        self.reset_fit();
+        self.clear_fitted();
         self
+    }
+
+    /// Validate a column's median and quartiles (`None` when it has no
+    /// non-null, finite value) and turn them into its fitted parameters.
+    /// `fit` reads them with Polars kernels and `finalize_fit` from a
+    /// t-digest, so both apply the same checks.
+    fn param_from_quartiles(
+        &self,
+        name: &str,
+        quartiles: Option<(f64, f64, f64)>,
+    ) -> Result<RobustParam> {
+        let Some((median, q1, q3)) = quartiles else {
+            return Err(Error::Computation(format!(
+                "RobustScaler: column '{}' has no non-null, finite values. \
+                 Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
+                name
+            )));
+        };
+
+        let iqr = q3 - q1;
+
+        if self.with_centering && !median.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "RobustScaler: column '{}' median is not finite.",
+                name
+            )));
+        }
+
+        if self.with_scaling && !iqr.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "RobustScaler: column '{}' IQR overflowed or is not finite. \
+                 Input values are too large for f64 computation.",
+                name
+            )));
+        }
+
+        if self.with_scaling && iqr < f64::EPSILON {
+            return Err(Error::Computation(format!(
+                "RobustScaler: column '{}' has zero IQR (Q1=Q3={}). \
+                 All values are the same. Remove the column or use a different scaler.",
+                name, median
+            )));
+        }
+
+        Ok(RobustParam {
+            name: name.to_owned(),
+            center: if self.with_centering { median } else { 0.0 },
+            scale: if self.with_scaling { iqr } else { 1.0 },
+        })
     }
 }
 
@@ -1000,49 +1069,85 @@ impl Fit<DataFrame> for RobustScaler {
                 }
                 _ => None,
             };
-            let Some((median, q1, q3)) = quantiles else {
-                return Err(Error::Computation(format!(
-                    "RobustScaler: column '{}' has no non-null, finite values. \
-                     Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                    name
-                )));
-            };
-
-            let iqr = q3 - q1;
-
-            if self.with_centering && !median.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "RobustScaler: column '{}' median is not finite.",
-                    name
-                )));
-            }
-
-            if self.with_scaling && !iqr.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "RobustScaler: column '{}' IQR overflowed or is not finite. \
-                     Input values are too large for f64 computation.",
-                    name
-                )));
-            }
-
-            if self.with_scaling && iqr < f64::EPSILON {
-                return Err(Error::Computation(format!(
-                    "RobustScaler: column '{}' has zero IQR (Q1=Q3={}). \
-                     All values are the same. Remove the column or use a different scaler.",
-                    name, median
-                )));
-            }
-
-            params.push(RobustParam {
-                name: name.clone(),
-                center: if self.with_centering { median } else { 0.0 },
-                scale: if self.with_scaling { iqr } else { 1.0 },
-            });
+            params.push(self.param_from_quartiles(name, quantiles)?);
         }
 
         self.params = Some(params);
         self.fitted = true;
         Ok(())
+    }
+}
+
+/// Batched fit: the median and the quartiles come from a
+/// [t-digest](crate::streaming::online_stats::OnlineStatistics::new_with_quantiles)
+/// per column, so they are approximate and the fitted center and scale
+/// differ from `fit`. Quantile estimates are approximate: the error is
+/// smallest near the tails, and typically within about one percent of the
+/// rank in the middle of the distribution, so the median and each quartile
+/// are the value at a rank within about 1% of the exact one. Every other
+/// rule of `fit` is applied to the estimates, with these differences:
+///
+/// * The center and scale depend on the order of the batches.
+/// * They differ from `fit` even for one batch: the digest places each value at the middle of
+///   its rank interval where `fit` interpolates between order statistics, so on a column of up
+///   to about fifty values a quartile or the median can be off by up to `0.5 / n` in rank for
+///   `n` values (the quartiles of `1..=5` are `1.75` and `4.25`, where `fit` gives `2` and `4`).
+///   From about a hundred values the digest compresses and the error is the one stated above.
+/// * A column with just over half of its values tied has an exact IQR of
+///   zero, which `fit` rejects, and can have a tiny non-zero estimated IQR
+///   (`7e-5` on `5.0` tied in 50.5% of 20,000 values spread over `[0, 10]`),
+///   which this accepts.
+/// * Memory is bounded (about 100 centroids and a buffer of 500 values per
+///   column), whatever the number of rows.
+///
+/// Available with the `quantiles` cargo feature.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut scaler = RobustScaler::new();
+/// scaler.partial_fit(df!("x" => [1.0, 2.0, 3.0])?)?;
+/// scaler.partial_fit(df!("x" => [4.0, 5.0])?)?;
+/// scaler.finalize_fit()?;
+/// // The median of 1..=5 is 3, and the digest puts its quartiles at 1.75 and
+/// // 4.25, so the scale is 2.5 (`fit` would find 2.0).
+/// let out = scaler.transform(df!("x" => [5.0])?)?;
+/// assert_eq!(out.column("x")?.f64()?.get(0), Some(0.8));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(feature = "quantiles")]
+impl FitPartial<DataFrame> for RobustScaler {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.partial
+            .get_or_insert_with(PerColumnOnlineStatistics::new_with_quantiles)
+            .add_batch(&x, "RobustScaler.partial_fit")?;
+        self.clear_fitted();
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.clear_fitted();
+        let stats = started(self.partial.as_ref(), "RobustScaler")?;
+        let params = stats
+            .iter()
+            .map(|(name, col)| {
+                let quartiles = col
+                    .quantiles(&[0.5, 0.25, 0.75])
+                    .map(|q| (q[0], q[1], q[2]));
+                self.param_from_quartiles(name, quartiles)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.params = Some(params);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.reset_fit();
     }
 }
 
