@@ -403,10 +403,14 @@ impl Transform<DataFrame> for AutoTypeDetector {
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
                     let out = enc.transform(subset).map_err(|e| {
-                        Error::Computation(format!(
-                            "AutoTypeDetector.transform: '{}' failed: {}",
-                            name, e
-                        ))
+                        let context = |msg: String| {
+                            format!("AutoTypeDetector.transform: '{name}' failed: {msg}")
+                        };
+                        match e {
+                            Error::InvalidInput(msg) => Error::InvalidInput(context(msg)),
+                            Error::NotFitted(msg) => Error::NotFitted(context(msg)),
+                            Error::Computation(msg) => Error::Computation(context(msg)),
+                        }
                     })?;
                     out_cols.extend(out.columns().iter().cloned());
                 }
@@ -535,6 +539,24 @@ mod tests {
             "transform schema must be stable across calls"
         );
         assert_eq!(out1.height(), out2.height());
+    }
+
+    #[test]
+    fn test_unseen_category_preserves_invalid_input() {
+        let mut atd = AutoTypeDetector::new().cat_threshold(5);
+        atd.fit(string_df("city", &["Lima", "Oslo", "Lima"]))
+            .unwrap();
+
+        let err = atd
+            .transform(string_df("city", &["Oslo", "Tokyo"]))
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(msg)
+                if msg.contains("AutoTypeDetector.transform")
+                    && msg.contains("city")
+                    && msg.contains("Tokyo")),
+            "{err:?}"
+        );
     }
 
     #[test]
