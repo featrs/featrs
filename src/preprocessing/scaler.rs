@@ -277,7 +277,10 @@ impl Transform<DataFrame> for StandardScaler {
 
 /// Batched fit: the running mean and population variance of each column's
 /// finite values give the same parameters `fit` computes on the concatenated
-/// batches, up to rounding, with the same checks.
+/// batches, up to rounding, with the same checks. Rounding can change an
+/// outcome at the edge: a constant column far from zero (every value
+/// `1e9 + 0.1`, say) is rejected for zero variance here, where `fit` can let
+/// it through.
 ///
 /// ```rust
 /// use featrs::prelude::*;
