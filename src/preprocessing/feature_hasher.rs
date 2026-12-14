@@ -17,6 +17,8 @@ use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Seed of the hash that picks a value's bucket.
@@ -92,6 +94,12 @@ impl HashSeeds {
 /// Field-aware hashing also hashes each column name to derive its seeds. On
 /// that target, a column name longer than 240 bytes can change the bucket and
 /// sign of every value in that column.
+///
+/// # Parallelism
+///
+/// With the `parallel` cargo feature, `transform` allocates the buckets,
+/// hashes the cells and builds the output columns on the rayon thread pool.
+/// The output is identical to the sequential build.
 ///
 /// # Output budget
 ///
@@ -251,7 +259,76 @@ impl FeatureHasher {
         };
         (idx, sign)
     }
+
+    /// One zeroed bucket vector per feature, holding the signed counts of
+    /// every non-null cell of `inputs`.
+    #[cfg(not(feature = "parallel"))]
+    fn hash_columns(&self, inputs: &[(&StringChunked, HashSeeds)], n_rows: usize) -> Vec<Vec<f64>> {
+        let mut buckets: Vec<Vec<f64>> = (0..self.n_features).map(|_| vec![0.0; n_rows]).collect();
+        for (ca, seeds) in inputs {
+            for (i, cell) in ca.iter().enumerate() {
+                if let Some(val) = cell {
+                    let (idx, sign) = Self::hash_to_bucket(*seeds, val, self.n_features);
+                    buckets[idx][i] += sign;
+                }
+            }
+        }
+        buckets
+    }
+
+    /// One zeroed bucket vector per feature, holding the signed counts of
+    /// every non-null cell of `inputs`, filled on the rayon pool.
+    ///
+    /// The rows are split into blocks, and each task receives every bucket's
+    /// slice for its block, so tasks write disjoint memory and need no
+    /// merge. Within a block each cell is still added in column order, and
+    /// every addition is `±1.0`, so the output equals the sequential build.
+    /// A block holds at least [`MIN_BLOCK_ROWS`] rows, which bounds the
+    /// slice table at one 16-byte entry per `MIN_BLOCK_ROWS` output cells.
+    #[cfg(feature = "parallel")]
+    fn hash_columns(&self, inputs: &[(&StringChunked, HashSeeds)], n_rows: usize) -> Vec<Vec<f64>> {
+        let mut buckets: Vec<Vec<f64>> = (0..self.n_features)
+            .into_par_iter()
+            .map(|_| vec![0.0; n_rows])
+            .collect();
+
+        let block = n_rows
+            .div_ceil(rayon::current_num_threads() * 4)
+            .max(MIN_BLOCK_ROWS);
+        let mut blocks: Vec<Vec<&mut [f64]>> = (0..n_rows.div_ceil(block))
+            .map(|_| Vec::with_capacity(self.n_features))
+            .collect();
+        for bucket in &mut buckets {
+            for (b, rows) in bucket.chunks_mut(block).enumerate() {
+                blocks[b].push(rows);
+            }
+        }
+
+        blocks
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(b, mut slices)| {
+                let start = b * block;
+                let len = block.min(n_rows - start);
+                for (ca, seeds) in inputs {
+                    // `start` is below `n_rows`, which is a frame height, so it
+                    // fits in `i64`.
+                    let rows = ca.slice(start as i64, len);
+                    for (k, cell) in rows.iter().enumerate() {
+                        if let Some(val) = cell {
+                            let (idx, sign) = Self::hash_to_bucket(*seeds, val, self.n_features);
+                            slices[idx][k] += sign;
+                        }
+                    }
+                }
+            });
+        buckets
+    }
 }
+
+/// The fewest rows one parallel `transform` task hashes.
+#[cfg(feature = "parallel")]
+const MIN_BLOCK_ROWS: usize = 64;
 
 impl Fit<DataFrame> for FeatureHasher {
     type Output = ();
@@ -307,8 +384,7 @@ impl Transform<DataFrame> for FeatureHasher {
         }
         let n_rows = x.height();
         self.check_output_shape(n_rows, "FeatureHasher.transform")?;
-        let mut buckets = vec![vec![0.0f64; n_rows]; self.n_features];
-
+        let mut inputs: Vec<(&StringChunked, HashSeeds)> = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
             let s = x
                 .column(col.as_str())
@@ -327,20 +403,18 @@ impl Transform<DataFrame> for FeatureHasher {
                     e
                 ))
             })?;
-            let seeds = HashSeeds::new(self.field_aware.then_some(col.as_str()));
-            for (i, opt) in ca.iter().enumerate() {
-                if let Some(val) = opt {
-                    let (idx, sign) = Self::hash_to_bucket(seeds, val, self.n_features);
-                    buckets[idx][i] += sign;
-                }
-            }
+            inputs.push((ca, HashSeeds::new(self.field_aware.then_some(col.as_str()))));
         }
 
-        let mut out_cols: Vec<Column> = Vec::with_capacity(self.n_features);
-        for (idx, bucket) in buckets.iter().enumerate() {
-            let name = format!("hashed_{}", idx);
-            out_cols.push(Column::from(Series::new(name.as_str().into(), bucket)));
-        }
+        let buckets = self.hash_columns(&inputs, n_rows);
+        // Each bucket moves into its column without a copy.
+        let to_column = |(idx, bucket): (usize, Vec<f64>)| {
+            Float64Chunked::from_vec(format!("hashed_{idx}").into(), bucket).into_column()
+        };
+        #[cfg(feature = "parallel")]
+        let out_cols: Vec<Column> = buckets.into_par_iter().enumerate().map(to_column).collect();
+        #[cfg(not(feature = "parallel"))]
+        let out_cols: Vec<Column> = buckets.into_iter().enumerate().map(to_column).collect();
 
         DataFrame::new(n_rows, out_cols).map_err(|e| Error::Computation(e.to_string()))
     }
@@ -723,5 +797,53 @@ mod tests {
             err.to_string().contains("0 rows"),
             "the error should name the empty frame: {err}"
         );
+    }
+
+    /// `transform` matches a cell-by-cell reference built from
+    /// `hash_to_bucket`, with nulls skipped, in both hashing modes. With
+    /// `--features parallel` the frame is large enough for rayon to split
+    /// the cells (issue #25).
+    #[test]
+    fn test_transform_matches_cell_by_cell_reference() {
+        let rows = 5_000;
+        let n_features = 64;
+        let names = ["a", "b", "c"];
+        let columns: Vec<Column> = names
+            .iter()
+            .enumerate()
+            .map(|(j, name)| {
+                let values: Vec<Option<String>> = (0..rows)
+                    .map(|i| (i % 11 != j).then(|| format!("v{}", (i * (j + 3)) % 257)))
+                    .collect();
+                Column::from(Series::new((*name).into(), values))
+            })
+            .collect();
+        let df = DataFrame::new(rows, columns).unwrap();
+
+        for field_aware in [false, true] {
+            let mut expected = vec![vec![0.0f64; rows]; n_features];
+            for name in names {
+                let seeds = HashSeeds::new(field_aware.then_some(name));
+                let ca = df.column(name).unwrap().str().unwrap().clone();
+                for (i, cell) in ca.iter().enumerate() {
+                    if let Some(val) = cell {
+                        let (idx, sign) = FeatureHasher::hash_to_bucket(seeds, val, n_features);
+                        expected[idx][i] += sign;
+                    }
+                }
+            }
+
+            let mut fh = FeatureHasher::new(&names, n_features).field_aware(field_aware);
+            fh.fit(df.clone()).unwrap();
+            let out = fh.transform(df.clone()).unwrap();
+            for (idx, want) in expected.iter().enumerate() {
+                let got: Vec<f64> = out.columns()[idx]
+                    .f64()
+                    .unwrap()
+                    .into_no_null_iter()
+                    .collect();
+                assert_eq!(&got, want, "hashed_{idx}, field_aware {field_aware}");
+            }
+        }
     }
 }
