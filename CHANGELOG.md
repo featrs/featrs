@@ -17,9 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FeatureHasher::field_aware(true)` hashes the source column name together
   with each value, so the same value in two selected columns is hashed as two
   separate features and rows with values swapped between columns are no longer
-  identical by construction (hash collisions remain possible). The default is
-  unchanged (value-only hashing), so existing
-  hashes and fitted pipelines are not affected; field-aware output is not
+  identical by construction (hash collisions remain possible). The default
+  stays value-only hashing, but its bucket and sign assignment changes with the
+  XXH3 hash below (see "Changed (breaking)"), so hashes and fitted pipelines
+  from before that change are not comparable. Field-aware output is not
   comparable with the default output (#428).
 - `AutoPipeline::max_output_cells` and `AutoTypeDetector::max_output_cells`
   set the one-hot output budget their internal encoder uses (default
