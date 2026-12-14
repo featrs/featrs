@@ -437,7 +437,10 @@ impl Fit<DataFrame> for OutlierClipper {
 /// * The z-score bounds share the rounding and overflow limits of the running
 ///   mean and variance: a spread near `1e154`, such as `[0.0, 2e154]`, gets
 ///   finite bounds here, where `fit`'s sum of squared deviations overflows
-///   and the column passes through.
+///   and the column passes through. At the other end, deviations below about
+///   `1e-154` square to zero in the running variance, so a column such as
+///   `[0.0, 5e-162]` reads as having no spread and passes through, where `fit`
+///   keeps a tiny non-zero variance and clips.
 /// * Memory is bounded: O(1) per column for `ZScore`, and about 100 centroids
 ///   and a buffer of 500 values per column for `IQR`.
 ///

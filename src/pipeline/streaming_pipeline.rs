@@ -34,7 +34,14 @@ impl<T> StreamingTransformer for T where T: DataFrameTransformer + FitPartial<Da
 /// available for every transformer) afterwards. The fitted parameters match
 /// those of an eager [`Pipeline`](super::Pipeline) fitted on the concatenated
 /// batches, up to the floating-point rounding documented in
-/// [`traits::streaming`](crate::traits::streaming).
+/// [`traits::streaming`](crate::traits::streaming). Steps that estimate
+/// quantiles (with the `quantiles` feature) keep their documented
+/// approximation error on top of that, so their parameters can differ from an
+/// eager fit by more than rounding, even for a single batch.
+///
+/// Supervised steps (`TargetEncoder`, `LeaveOneOutEncoder`) take
+/// `(features, target)` batches, so they implement `FitPartial` for that pair
+/// and are not `StreamingTransformer`s.
 ///
 /// # One pass per step
 ///

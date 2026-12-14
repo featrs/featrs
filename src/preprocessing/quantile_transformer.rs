@@ -200,11 +200,12 @@ impl Fit<DataFrame> for QuantileTransformer {
 
 /// Batched fit: the reference grid of each column comes from a
 /// [t-digest](crate::streaming::online_stats::OnlineStatistics::new_with_quantiles),
-/// so it is approximate. Quantile estimates are approximate: the error is
-/// smallest near the tails, and typically within about one percent of the
-/// rank in the middle of the distribution, so every reference is the value at
-/// a rank within about 1% of the exact one, and a transformed value differs
-/// from `fit`'s by about that much in `Uniform` output. The first and last
+/// so it is approximate. The error is smallest near the tails. On the
+/// uniform and skewed samples in the tests (20,000 values in 100 batches) the
+/// references stayed within about 1% of the exact rank, but that is a
+/// measurement, not a bound: heavily tied data can put a single reference or
+/// transformed value off by more, a few percentage points in one probe. The
+/// first and last
 /// references are the exact minimum and maximum. Every other rule of `fit`
 /// applies: `n_quantiles` is validated before any batch is read, the grid has
 /// `min(n_quantiles, n_samples)` points where `n_samples` counts the rows of
@@ -252,7 +253,7 @@ impl FitPartial<DataFrame> for QuantileTransformer {
             rows: 0,
         });
         partial.stats.add_batch(&x, WHO)?;
-        partial.rows += x.height();
+        partial.rows = partial.rows.saturating_add(x.height());
         self.fitted = false;
         self.references = None;
         Ok(())

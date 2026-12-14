@@ -350,11 +350,16 @@ fn quantile_transformer_ranks_are_within_the_rank_tolerance() {
         let mut t = QuantileTransformer::new();
         t.fit_batches(batches(&values, n_batches, order)).unwrap();
         let got = column(&t.transform(whole.clone()).unwrap(), "x");
-        let worst = got
+        let errors: Vec<f64> = got
             .iter()
             .zip(&want)
             .map(|(g, w)| (g.unwrap() - w.unwrap()).abs())
-            .fold(0.0, f64::max);
+            .collect();
+        assert!(
+            errors.iter().all(|e| e.is_finite()),
+            "{dist:?} {n_batches} batches {order:?}: a rank is not finite"
+        );
+        let worst = errors.iter().copied().fold(0.0, f64::max);
         assert!(
             worst <= TOL,
             "{dist:?} {n_batches} batches {order:?}: worst rank difference {worst}"
@@ -1362,6 +1367,19 @@ fn quantile_transformer_grid_size_counts_every_row() {
         .filter(|r| [0.0, 0.25, 0.5, 0.75, 1.0].contains(&r.unwrap()))
         .count();
     assert!(on_grid <= 5 && ranks.iter().any(|r| r.unwrap() == 0.0));
+    // On skewed data a two-point grid would put the ranks on a straight line
+    // between the extremes, far from the five-point grid of `fit`.
+    let skewed = frame(&sample(Dist::Skewed, 2_000, 24));
+    let mut five = QuantileTransformer::new().n_quantiles(5);
+    five.fit_batches([skewed.clone()]).unwrap();
+    let mut eager_five = QuantileTransformer::new().n_quantiles(5);
+    eager_five.fit(skewed.clone()).unwrap();
+    let got = column(&five.transform(skewed.clone()).unwrap(), "x");
+    let want = column(&eager_five.transform(skewed).unwrap(), "x");
+    for (g, w) in got.iter().zip(&want) {
+        let diff = (g.unwrap() - w.unwrap()).abs();
+        assert!(diff <= 0.05, "five-point grid off by {diff}");
+    }
 }
 
 #[cfg(feature = "quantiles")]

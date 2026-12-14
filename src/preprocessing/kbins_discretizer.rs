@@ -395,7 +395,7 @@ fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
         .map(|i| {
             let t = i as f64 / k as f64;
             if span.is_finite() {
-                min + span * (i as f64) / (k as f64)
+                min + span * t
             } else {
                 // A finite column whose span overflows: the weighted form stays finite.
                 min * (1.0 - t) + max * t
@@ -876,6 +876,15 @@ impl FeatureNamesOut for KBinsDiscretizer {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn test_uniform_edges_stay_ascending_when_the_scaled_span_overflows() {
+        let edges = uniform_edges_between(0.0, 1e308, 5);
+        assert!(edges.iter().all(|e| e.is_finite()), "{edges:?}");
+        assert!(edges.windows(2).all(|w| w[0] < w[1]), "{edges:?}");
+        assert_eq!(edges[0], 0.0);
+        assert_eq!(edges[5], 1e308);
+    }
 
     fn make_df(values: &[f64]) -> DataFrame {
         let col = Column::from(Series::new("x".into(), values));
