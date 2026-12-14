@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+**Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)
+
 ### Added
 
 - `SimpleImputer`, `TargetEncoder` and `LeaveOneOutEncoder` implement
@@ -1066,7 +1070,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pipeline primitives: `Pipeline`, `ColumnTransformer` with `Remainder`.
 - Comprehensive API docs, module docs, and contributing guide.
 
-[Unreleased]: https://github.com/featrs/featrs/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/featrs/featrs/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/featrs/featrs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/featrs/featrs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/featrs/featrs/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/featrs/featrs/compare/v0.4.0...v0.4.1
