@@ -3,6 +3,7 @@
 use crate::traits::{Error, Result};
 use crate::util::require_f64_columns;
 use polars::prelude::*;
+use std::collections::HashSet;
 
 /// The `Float64` columns of the first batch of a stream, in its order. Every
 /// later batch must hold the same `Float64` columns; columns of other dtypes
@@ -10,6 +11,8 @@ use polars::prelude::*;
 #[derive(Debug, Clone)]
 pub(crate) struct BatchColumns {
     names: Vec<String>,
+    /// The same names, for the membership check of every later batch.
+    lookup: HashSet<String>,
 }
 
 impl BatchColumns {
@@ -19,9 +22,9 @@ impl BatchColumns {
     ///
     /// The error `fit` returns when a frame has no `Float64` column.
     pub(crate) fn from_first_batch(df: &DataFrame, who: &str) -> Result<Self> {
-        Ok(Self {
-            names: require_f64_columns(df, who)?,
-        })
+        let names = require_f64_columns(df, who)?;
+        let lookup = names.iter().cloned().collect();
+        Ok(Self { names, lookup })
     }
 
     /// The tracked column names, in the order of the first batch.
@@ -53,7 +56,7 @@ impl BatchColumns {
             .columns()
             .iter()
             .filter(|c| c.dtype() == &DataType::Float64)
-            .find(|c| !self.names.iter().any(|name| name == c.name().as_str()))
+            .find(|c| !self.lookup.contains(c.name().as_str()))
         {
             return Err(Error::InvalidInput(format!(
                 "{who}: Float64 column '{}' was not in the first batch. Every batch must \
