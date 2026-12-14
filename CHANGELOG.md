@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged (value-only hashing), so existing
   hashes and fitted pipelines are not affected; field-aware output is not
   comparable with the default output (#428).
+- `AutoPipeline::max_output_cells` and `AutoTypeDetector::max_output_cells`
+  set the one-hot output budget their internal encoder uses (default
+  `util::DEFAULT_MAX_OUTPUT_CELLS`), so callers of either helper can raise it
+  without replacing the encoder. Changing either budget after `fit` clears
+  the fitted plan and requires a re-fit (#404).
 
 ### Changed
 
@@ -70,9 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   since fitting counts the training documents. **Migration:** call
   `.max_output_cells(n)` with a larger `n` when the memory is available.
   `AutoTypeDetector` and `AutoPipeline` build their `OneHotEncoder` internally
-  with the default budget and expose no setting to raise it, so a one-hot
-  expansion over 100 million cells in either one now fails with no workaround
-  short of encoding those columns with your own `OneHotEncoder` (#392).
+  with the default budget; use `AutoTypeDetector::max_output_cells` and
+  `AutoPipeline::max_output_cells` to raise it (#392, #404).
 - `FeatureHasher` rejects a dimension the allocator cannot hold with
   `Error::InvalidInput` before `transform` allocates its bucket vectors and
   output columns, instead of panicking with a capacity overflow, and
@@ -123,6 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Changing the column selection, epsilon, or reciprocal setting of a fitted
+  `RatioFeatures`, or the interaction or bias setting of a fitted
+  `PolynomialFeatures`, now requires a fresh fit before using the new settings.
+  Reapplying equivalent settings keeps the existing fit (#281, #282, #296).
 - `CharacterNGramVectorizer::fit` under `Analyzer::CharWb` counts the padded
   characters of every word in a document before generating any n-gram. The work
   check used to run after each word and enumerate it immediately, so a short
@@ -247,6 +255,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NumericStats` no longer derives `PartialEq`, so constant patterns such as
   `matches!(stats, BASELINE)` no longer compile; compare with `==` instead
   (#344).
+- `SimpleImputer::fit` rejects a frame with no `Float64` column with
+  `Error::InvalidInput`, matching `AutoImputer` and `Winsorizer`. It used to
+  fit an empty plan, so an all-integer frame with nulls fit and transformed
+  without error and kept its nulls (#302).
 
 ## [0.6.0] - 2026-11-10
 
@@ -275,14 +287,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frame. The trait is implemented by every transformer: pass-through and
   in-place transformers return their input names, selectors return the learned
   subset, and generators (encoders, interactions, lags, rolling windows, date
-  and text features, …) append the exact names they create. Calling it before
-  `fit` returns `Error::NotFitted`. `FeatureNamesOut` is now a supertrait of
+  and text features, …) append the exact names they create. Implementations
+  that require fitted state return `Error::NotFitted` before `fit`.
+  `FeatureNamesOut` is now a supertrait of
   `DataFrameTransformer`, so `Pipeline::feature_names_out` threads names through
   every step, and `ColumnTransformer`, `FeatureUnion`, `ConditionalPipeline`,
   and `CachedPipeline` aggregate their children in the same order their
   `transform` stacks them (#83). Custom `DataFrameTransformer` implementations
-  inherit an identity default, so they keep compiling, and should override it
-  when their `transform` drops, renames, or generates columns.
+  inherit an identity default that returns the input names even before `fit`.
+  Override it when `transform` drops, renames, or generates columns.
 
 - `InverseTransform<X>` in `src/traits/inverse.rs` reverses an invertible
   transformer: `inverse_transform` maps data from the transformer's output space

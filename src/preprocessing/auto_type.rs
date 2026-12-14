@@ -10,6 +10,7 @@ use crate::preprocessing::feature_hasher::FeatureHasher;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::DEFAULT_MAX_OUTPUT_CELLS;
 use polars::prelude::*;
 
 /// How to treat each detected column type.
@@ -189,6 +190,7 @@ pub struct AutoTypeDetector {
     fitted: bool,
     cat_threshold: usize,
     hash_buckets: usize,
+    max_output_cells: usize,
     numeric_string_threshold: f64,
     column_types: Option<Vec<(String, ColumnType)>>,
     /// Fitted sub-transformers for the non-numeric columns, in frame order.
@@ -199,12 +201,14 @@ pub struct AutoTypeDetector {
 
 impl AutoTypeDetector {
     /// Create a new detector with defaults: `cat_threshold = 20`,
-    /// `hash_buckets = 100`, `numeric_string_threshold = 0.95`.
+    /// `hash_buckets = 100`, `max_output_cells = DEFAULT_MAX_OUTPUT_CELLS`,
+    /// and `numeric_string_threshold = 0.95`.
     pub fn new() -> Self {
         Self {
             fitted: false,
             cat_threshold: 20,
             hash_buckets: 100,
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             numeric_string_threshold: 0.95,
             column_types: None,
             encoders: None,
@@ -221,6 +225,27 @@ impl AutoTypeDetector {
     /// Set the number of hash buckets for high-cardinality columns. Default: 100.
     pub fn hash_buckets(mut self, value: usize) -> Self {
         self.hash_buckets = value;
+        self
+    }
+
+    /// Set the one-hot output-cell budget for each categorical column.
+    ///
+    /// The internal [`OneHotEncoder`] rejects an output of more than `value`
+    /// cells (rows times one-hot columns) with [`Error::InvalidInput`] before
+    /// allocating it. [`AutoTypeDetector::transform`] wraps that failure as
+    /// [`Error::Computation`], preserving the encoder's message. Default:
+    /// [`DEFAULT_MAX_OUTPUT_CELLS`].
+    ///
+    /// The budget is read when [`Fit::fit`] builds the internal encoders.
+    /// Changing it after a successful fit clears the fitted plan and requires
+    /// a fresh fit before transforming.
+    pub fn max_output_cells(mut self, value: usize) -> Self {
+        if self.max_output_cells != value {
+            self.max_output_cells = value;
+            self.fitted = false;
+            self.column_types = None;
+            self.encoders = None;
+        }
         self
     }
 
@@ -325,7 +350,7 @@ impl Fit<DataFrame> for AutoTypeDetector {
                         .clone()
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
-                    let mut enc = OneHotEncoder::new();
+                    let mut enc = OneHotEncoder::new().max_output_cells(self.max_output_cells);
                     enc.fit(subset.clone()).map_err(|e| {
                         Error::Computation(format!(
                             "AutoType.fit: one-hot failed on '{}': {}",
@@ -510,6 +535,54 @@ mod tests {
         let out = atd.transform(df).unwrap();
         assert!(out.width() >= 1);
         assert_eq!(out.height(), 3);
+    }
+
+    /// #404: the detector forwards its one-hot budget to the encoder it
+    /// builds, and the default budget leaves a small output unchanged.
+    #[test]
+    fn test_max_output_cells_budget_is_forwarded_to_the_one_hot_encoder() {
+        let df = string_df("s", &["a", "b", "c", "a"]);
+        // 4 rows x 3 categories = 12 cells.
+        let mut over = AutoTypeDetector::new().max_output_cells(11);
+        over.fit(df.clone()).unwrap();
+        let err = over.transform(df.clone()).unwrap_err();
+        // The encoder returns InvalidInput; the detector wrapper preserves the
+        // message as Computation.
+        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("max_output_cells budget of 11"), "{msg}");
+        assert!(msg.contains("12 cells"), "{msg}");
+
+        let mut exact = AutoTypeDetector::new().max_output_cells(12);
+        exact.fit(df.clone()).unwrap();
+        assert_eq!(exact.transform(df.clone()).unwrap().width(), 3);
+
+        let mut default = AutoTypeDetector::new();
+        assert_eq!(
+            default.max_output_cells, DEFAULT_MAX_OUTPUT_CELLS,
+            "the default budget must not change"
+        );
+        default.fit(df.clone()).unwrap();
+        assert!(
+            default
+                .transform(df.clone())
+                .unwrap()
+                .equals_missing(&exact.transform(df.clone()).unwrap())
+        );
+
+        let mut changed = exact.max_output_cells(11);
+        assert!(matches!(
+            changed.transform(df.clone()),
+            Err(Error::NotFitted(_))
+        ));
+        changed.fit(df.clone()).unwrap();
+        assert!(
+            changed
+                .transform(df)
+                .unwrap_err()
+                .to_string()
+                .contains("max_output_cells budget of 11")
+        );
     }
 
     /// Regression: `transform` used to re-fit its sub-transformers on every
