@@ -58,6 +58,26 @@ jobs:
               | grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|.*\.md|\.github/|docs/)' \
               || true)
             if [ -z "$changed" ]; then
+              # Ignore the package version bump on synthetic nightly tags.
+              changed=$(python3 - "$latest_tag" <<'PY'
+          import subprocess
+          import sys
+          import tomllib
+
+          def manifest_without_version(revision):
+              text = subprocess.check_output(
+                  ["git", "show", f"{revision}:Cargo.toml"], encoding="utf-8"
+              )
+              manifest = tomllib.loads(text)
+              manifest["package"].pop("version", None)
+              return manifest
+
+          if manifest_without_version(sys.argv[1]) != manifest_without_version("HEAD"):
+              print("Cargo.toml")
+          PY
+              )
+            fi
+            if [ -z "$changed" ]; then
               latest_version=${latest_tag#v}
               published=false
               status=$(curl -sS -o /dev/null -w '%{http_code}' \

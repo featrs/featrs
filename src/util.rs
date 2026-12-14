@@ -3,6 +3,8 @@
 //! These utilities exist to keep the per-transformer code free of duplicated
 //! column-discovery, validation, and in-place replacement boilerplate.
 
+use std::collections::HashSet;
+
 use polars::prelude::{
     ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
 };
@@ -49,7 +51,7 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
 }
 
 /// The default `max_terms` budget for transformers that generate one output
-/// column per combination of input columns: one million generated terms.
+/// column per combination of input columns: one million **distinct** terms.
 ///
 /// [`PolynomialFeatures`](crate::preprocessing::polynomial_features::PolynomialFeatures),
 /// [`InteractionFeatures`](crate::preprocessing::interaction_features::InteractionFeatures)
@@ -58,7 +60,41 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
 /// count, so a wide frame of a single row can request billions of them. The
 /// budget turns such a request into an [`Error::InvalidInput`] before any term
 /// is generated. Raise it with each transformer's `max_terms` setter.
+///
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// also uses this budget for the distinct n-grams its vocabulary may hold, not
+/// for the number of n-gram occurrences across rows: a corpus of many short
+/// documents shares one vocabulary. It pairs the budget with
+/// [`DEFAULT_MAX_TERM_BYTES`], because a character n-gram key costs memory in
+/// proportion to its length, not to its rank.
 pub const DEFAULT_MAX_TERMS: usize = 1_000_000;
+
+/// The default `max_term_bytes` budget for transformers whose generated terms
+/// are stored as owned keys: 256 MiB.
+///
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// stores every distinct n-gram as a `Vec<char>`, so a key of length `L` costs
+/// `L * size_of::<char>()` bytes of heap plus the allocator's per-allocation
+/// header, the `Vec` header, the value and the hash-map slot — about 10 GB for
+/// the 50,001 keys of a single 100 KB document under
+/// `ngram_range(50_000, 50_000)`, which a term *count* budget admits. This
+/// budget bounds that memory directly, and the transformer charges it per key
+/// before the key is allocated, so a fit holds at most one budget's worth of
+/// keys. Raise it with the transformer's `max_term_bytes` setter.
+pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
+
+/// The default `max_ngram_work` budget for
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer):
+/// the number of characters one document's n-grams may copy while `fit`
+/// enumerates them.
+///
+/// This bounds time, not memory. Memory budgets cannot see a document that
+/// offers few distinct keys but walks a huge number of occurrences:
+/// `"a".repeat(1500)` under `ngram_range(1, 1500)` holds only 1,500 distinct
+/// terms, about 130 KB, yet reaches them through 563,625,500 characters of
+/// hashing. The transformer rejects such a document before generating its
+/// first n-gram, and raises the budget with its `max_ngram_work` setter.
+pub const DEFAULT_MAX_NGRAM_WORK: usize = 256 * 1024 * 1024;
 
 /// The number of pairs `(i, j)` with `i < j` among `n` items, plus the `n`
 /// pairs with `i == j` when `include_self` is set, or `None` when the count
@@ -83,14 +119,39 @@ pub(crate) fn check_term_count(who: &str, terms: Option<usize>, max_terms: usize
         Some(terms) if terms <= max_terms => Ok(()),
         Some(terms) => Err(Error::InvalidInput(format!(
             "{who}: the configuration would generate {terms} terms, over the max_terms \
-             budget of {max_terms}. Select fewer input columns, or raise the budget with \
+             budget of {max_terms}. Reduce the generated terms, or raise the budget with \
              .max_terms(n) when the memory is available."
         ))),
         None => Err(Error::InvalidInput(format!(
             "{who}: the number of generated terms overflows usize, over the max_terms \
-             budget of {max_terms}. Select fewer input columns."
+             budget of {max_terms}. Reduce the generated terms."
         ))),
     }
+}
+
+/// Check names before appending columns because `DataFrame::with_column`
+/// would replace an existing column with the same name.
+pub(crate) fn check_generated_name_collisions(
+    input: &DataFrame,
+    generated: impl IntoIterator<Item = String>,
+    operation: &str,
+) -> Result<()> {
+    let mut used: HashSet<String> = input
+        .get_column_names()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    for name in generated {
+        if used.contains(&name) {
+            return Err(Error::InvalidInput(format!(
+                "{operation}: generated column '{name}' collides with an existing input \
+                 column or a previously generated column. Rename the conflicting column(s) \
+                 or choose different column names."
+            )));
+        }
+        used.insert(name);
+    }
+    Ok(())
 }
 
 /// The non-null, finite values of a `Float64` column.
@@ -253,7 +314,18 @@ pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Res
         .iter()
         .zip(ca_b.iter())
         .map(|(opt_a, opt_b)| match (opt_a, opt_b) {
-            (Some(va), Some(vb)) => Some(va / (vb + epsilon.copysign(vb))),
+            (Some(va), Some(vb)) => {
+                let denom = vb + epsilon.copysign(vb);
+                if denom.is_finite() || !vb.is_finite() || !va.is_finite() || epsilon == 0.0 {
+                    Some(va / denom)
+                } else {
+                    // denom overflowed to +/-inf, but both operands are finite and
+                    // epsilon is non-zero: the ratio itself may still be representable.
+                    // Rewrite a/(b + s*e) as (a/b)/(1 + s*e/b) to avoid the overflow.
+                    let sign_eps = epsilon.copysign(vb);
+                    Some((va / vb) / (1.0 + sign_eps / vb))
+                }
+            }
             _ => None,
         })
         .collect();

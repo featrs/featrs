@@ -15,7 +15,6 @@
 //! [`KBinsDiscretizer::effective_bins`] to read the actual count per fitted
 //! column rather than sizing by `n_bins`.
 
-use crate::preprocessing::scaler::percentile_sorted;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -221,11 +220,27 @@ fn uniform_edges(sorted: &[f64], k: usize) -> Vec<f64> {
 
 /// Build equal-population bin edges over sorted `values`.
 ///
-/// `edges[i]` is the percentile at `100 * i / k`, interpolated between the
-/// two nearest elements (see [`percentile_sorted`]).
+/// `edges[i]` is the `i / k` quantile, interpolated between the two nearest
+/// elements. The position is computed in integer arithmetic
+/// (`i * (n - 1) / k`) so a boundary that falls exactly on an observation is
+/// that observation bit-for-bit. Going through a percentage first
+/// (`(100 * i / k) / 100 * (n - 1)`) rounds e.g. the 7th of 25 boundaries
+/// over 26 points up to `7.000000000000001`, pushing the value 7 into the
+/// preceding bin (#494).
 fn quantile_edges(sorted: &[f64], k: usize) -> Vec<f64> {
+    let n = sorted.len();
     (0..=k)
-        .map(|i| percentile_sorted(sorted, 100.0 * i as f64 / k as f64))
+        .map(|i| {
+            let pos = (i as u128) * ((n - 1) as u128);
+            let lo = (pos / k as u128) as usize;
+            let rem = (pos % k as u128) as usize;
+            if rem == 0 {
+                sorted[lo]
+            } else {
+                let frac = rem as f64 / k as f64;
+                sorted[lo] * (1.0 - frac) + sorted[lo + 1] * frac
+            }
+        })
         .collect()
 }
 
@@ -1007,6 +1022,60 @@ mod tests {
             let last = col.get(col.len() - 1).unwrap();
             assert_relative_eq!(last, (k - 1) as f64); // max -> last bin
         }
+    }
+
+    #[test]
+    fn test_quantile_exact_boundaries_land_on_their_observation() {
+        // With `k + 1` consecutive integers and `k` quantile bins every
+        // interior boundary falls exactly on an observation, so value `i`
+        // must map to bin `i` and the maximum must map to the last bin
+        // (#494: the 7th boundary over 0..=25 used to round just above 7).
+        for k in [3usize, 10, 11, 25] {
+            let values: Vec<f64> = (0..=k).map(|i| i as f64).collect();
+            let df = make_df(&values);
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(k)
+                .strategy(BinStrategy::Quantile)
+                .encode(EncodeMode::Ordinal);
+            kb.fit(df.clone()).unwrap();
+            let out = kb.transform(df).unwrap();
+            let got = col_vals(&out, "x");
+            for (i, v) in got.iter().enumerate().take(k) {
+                assert_eq!(*v, Some(i as f64), "k={k}, value={i}");
+            }
+            assert_eq!(got[k], Some((k - 1) as f64), "k={k}, value={k}");
+        }
+    }
+
+    #[test]
+    fn test_quantile_interpolates_between_observations() {
+        // 6 points into 3 bins: the interior boundaries (8/3 and 13/3) fall
+        // between observations and must be linearly interpolated.
+        let df = make_df(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let mut kb = KBinsDiscretizer::new()
+            .n_bins(3)
+            .strategy(BinStrategy::Quantile)
+            .encode(EncodeMode::Ordinal);
+        kb.fit(df.clone()).unwrap();
+
+        let edges: Vec<f64> = kb.bin_edges.as_ref().unwrap()[0].edges.clone();
+        assert_relative_eq!(edges[0], 1.0);
+        assert_relative_eq!(edges[1], 8.0 / 3.0);
+        assert_relative_eq!(edges[2], 13.0 / 3.0);
+        assert_relative_eq!(edges[3], 6.0);
+
+        let out = kb.transform(df).unwrap();
+        assert_eq!(
+            col_vals(&out, "x"),
+            vec![
+                Some(0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(1.0),
+                Some(2.0),
+                Some(2.0)
+            ]
+        );
     }
 
     #[test]

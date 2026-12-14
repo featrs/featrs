@@ -51,6 +51,10 @@ name = "feature_hasher"
 harness = false
 
 [[bench]]
+name = "f_classif"
+harness = false
+
+[[bench]]
 name = "kernel_compare"
 harness = false
 

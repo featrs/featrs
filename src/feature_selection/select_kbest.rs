@@ -149,18 +149,38 @@ impl ScoreFunction for FClassif {
             // derives a common scale from the deviations and squares the
             // scaled values. The F ratio is invariant under a common
             // rescale of both sums of squares.
+            // Well-separated finite labels match exactly one class under the
+            // existing tolerance. Group them in one pass, retaining row order.
+            // Overlapping labels still use the tolerance scan below.
+            let separated = observed_classes.len() >= 16
+                && observed_classes.iter().all(|v| v.is_finite())
+                && observed_classes.windows(2).all(|w| w[1] - w[0] >= 1e-10);
+            let mut group_values = if separated {
+                let mut values = vec![Vec::new(); observed_classes.len()];
+                for &(value, target) in &observed {
+                    let index = observed_classes.partition_point(|&class| class < target);
+                    values[index].push(value);
+                }
+                values
+            } else {
+                Vec::new()
+            };
             let mut groups: Vec<(f64, Vec<f64>)> = Vec::with_capacity(observed_classes.len());
-            for &cls in &observed_classes {
-                let group_vals: Vec<f64> = observed
-                    .iter()
-                    .filter_map(|&(value, target)| {
-                        if (target - cls).abs() < 1e-10 {
-                            Some(value)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+            for (index, &cls) in observed_classes.iter().enumerate() {
+                let group_vals: Vec<f64> = if separated {
+                    std::mem::take(&mut group_values[index])
+                } else {
+                    observed
+                        .iter()
+                        .filter_map(|&(value, target)| {
+                            if (target - cls).abs() < 1e-10 {
+                                Some(value)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
 
                 let group_origin = group_vals[0];
                 let g_n = group_vals.len() as f64;
@@ -454,6 +474,13 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
                 "SelectKBest.fit received a DataFrame with 0 columns.".into(),
             ));
         }
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "SelectKBest.fit received a DataFrame with 0 rows. \
+                 Provide at least one row."
+                    .into(),
+            ));
+        }
         if self.k == 0 {
             return Err(Error::InvalidInput(
                 "SelectKBest: k must be greater than 0, got 0. \n\
@@ -688,6 +715,39 @@ mod tests {
 
         let scores = f.score(&features, &y_col).unwrap();
         assert_eq!(scores.len(), 2);
+    }
+
+    #[test]
+    fn test_f_classif_many_interleaved_classes() {
+        let target: Vec<f64> = (0..32).map(|i| (i % 16) as f64).collect();
+        let feature: Vec<f64> = (0..32)
+            .map(|i| 2.0 * (i % 16) as f64 + 2.0 * (i / 16) as f64)
+            .collect();
+        let features =
+            DataFrame::new(32, vec![Column::from(Series::new("x".into(), feature))]).unwrap();
+        let target = Column::from(Series::new("y".into(), target));
+        let score = FClassif.score(&features, &target).unwrap()[0].1;
+        assert!((score - 272.0 / 3.0).abs() < 1e-10, "{score}");
+    }
+
+    #[test]
+    fn test_f_classif_many_classes_with_overlapping_tolerance() {
+        let target: Vec<f64> = (0..32)
+            .map(|i| if i % 16 == 1 { 5e-11 } else { (i % 16) as f64 })
+            .collect();
+        let feature: Vec<f64> = (0..32)
+            .map(|i| 2.0 * (i % 16) as f64 + 2.0 * (i / 16) as f64)
+            .collect();
+        let features =
+            DataFrame::new(32, vec![Column::from(Series::new("x".into(), feature))]).unwrap();
+        let target = Column::from(Series::new("y".into(), target));
+        // The first two groups each include both classes: SS_between=3500,
+        // SS_within=44, with 15 and 16 degrees of freedom respectively.
+        let score = FClassif.score(&features, &target).unwrap()[0].1;
+        assert!(
+            (score - (3500.0 / 15.0) / (44.0 / 16.0)).abs() < 1e-10,
+            "{score}"
+        );
     }
 
     #[test]
@@ -1006,6 +1066,23 @@ mod tests {
         assert!(
             err.to_string().contains("k must be greater than 0"),
             "error message should mention k"
+        );
+    }
+
+    #[test]
+    fn test_select_kbest_zero_rows_rejected() {
+        let mut skb = SelectKBest::new(1, Box::new(FRegression::new()));
+        let features = make_features().slice(0, 0);
+        let target = DataFrame::new(6, vec![make_target_col()])
+            .unwrap()
+            .slice(0, 0);
+
+        let result = skb.fit(features, target);
+
+        assert!(result.is_err(), "zero rows should be rejected at fit time");
+        assert!(
+            result.unwrap_err().to_string().contains("0 rows"),
+            "error message should mention the zero row count"
         );
     }
 
