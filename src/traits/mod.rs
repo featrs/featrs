@@ -156,6 +156,14 @@ pub trait Transform<X> {
 
 /// Convenience trait for types that implement both [`Fit`] and [`Transform`].
 ///
+/// This trait does not provide type erasure; it only adds the default
+/// [`fit_transform`](FitTransform::fit_transform) that calls `fit(X)` and then
+/// `transform(X)`. Boxed pipeline steps use
+/// [`DataFrameTransformer`](crate::pipeline::DataFrameTransformer), which
+/// requires `Fit<DataFrame, Output = ()>`,
+/// `Transform<DataFrame, Output = DataFrame>`, [`FeatureNamesOut`], `Send`, and
+/// `Sync`.
+///
 /// Implemented for every type that satisfies both bounds: the blanket impl
 /// below is the only implementation of this trait, so a type cannot provide its
 /// own. [`fit_transform`](FitTransform::fit_transform) is therefore always the
