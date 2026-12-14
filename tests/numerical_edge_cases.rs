@@ -336,6 +336,18 @@ fn edge_frames() -> Vec<(&'static str, DataFrame)> {
                 ],
             ),
         ),
+        // `LabelEncoder` takes exactly one column, which no other frame has.
+        (
+            "labels",
+            DataFrame::new(
+                5,
+                vec![Column::from(Series::new(
+                    "s".into(),
+                    &[Some("red"), Some("blue"), Some("red"), None, Some("green")],
+                ))],
+            )
+            .unwrap(),
+        ),
         (
             "strings_degenerate",
             strings(
@@ -411,7 +423,7 @@ fn float_values(df: &DataFrame) -> Vec<(String, f64)> {
         .filter(|c| c.dtype().is_float())
         .flat_map(|c| {
             let values = c.cast(&DataType::Float64).unwrap();
-            let values: Vec<f64> = values.f64().unwrap().into_no_null_iter().collect();
+            let values: Vec<f64> = values.f64().unwrap().iter().flatten().collect();
             values.into_iter().map(|v| (c.name().to_string(), v))
         })
         .collect()
@@ -475,6 +487,28 @@ fn fixed_edge_frames_hold_every_invariant() {
     }
 }
 
+/// A transformer that errors on every fixed frame is checked against nothing,
+/// because `violations` treats a fit or transform error as a pass. Every case
+/// must succeed on at least one fixed frame.
+#[test]
+fn every_transformer_succeeds_on_some_fixed_frame() {
+    let frames = edge_frames();
+    let never: Vec<&str> = catalog()
+        .iter()
+        .filter(|case| {
+            !frames
+                .iter()
+                .any(|(_, df)| matches!(run(case, df), Outcome::Ok(_)))
+        })
+        .map(|case| case.name)
+        .collect();
+    assert!(
+        never.is_empty(),
+        "these transformers never fit and transform on a fixed frame, so the \
+         harness checks nothing for them: {never:?}"
+    );
+}
+
 fn error_kind(e: &Error) -> &'static str {
     match e {
         Error::InvalidInput(_) => "InvalidInput",
@@ -498,7 +532,7 @@ fn describe_column(name: &str, input: &DataFrame, out: &DataFrame) -> String {
     let Ok(values) = col.cast(&DataType::Float64) else {
         return format!("as {}", col.dtype());
     };
-    let values: Vec<f64> = values.f64().unwrap().into_no_null_iter().collect();
+    let values: Vec<f64> = values.f64().unwrap().iter().flatten().collect();
     let nulls = match col.null_count() {
         0 => String::new(),
         n => format!(" after {n} null"),
@@ -670,19 +704,19 @@ InteractionFeatures | tiny | ok, a unchanged, +a_x_b = 0
 RatioFeatures | zerorange | ok, a unchanged, +a_div_b = 7000000000000
 RatioFeatures | allnull | ok, a all null, +a_div_b all null
 RatioFeatures | tiny | ok, a unchanged, +a_div_b varies
-Lagger | zerorange | ok, a unchanged, +a_lag_1 varies after 1 null
+Lagger | zerorange | ok, a unchanged, +a_lag_1 = 7 after 1 null
 Lagger | allnull | ok, a all null, +a_lag_1 all null
 Lagger | tiny | ok, a unchanged, +a_lag_1 varies after 1 null
-Rolling(Mean) | zerorange | ok, a unchanged, +a_mean_2 varies after 1 null
+Rolling(Mean) | zerorange | ok, a unchanged, +a_mean_2 = 7 after 1 null
 Rolling(Mean) | allnull | ok, a all null, +a_mean_2 all null
 Rolling(Mean) | tiny | ok, a unchanged, +a_mean_2 varies after 1 null
 Rolling(Std) | zerorange | ok, a unchanged, +a_std_2 = 0 after 1 null
 Rolling(Std) | allnull | ok, a all null, +a_std_2 all null
 Rolling(Std) | tiny | ok, a unchanged, +a_std_2 varies after 1 null
-Rolling(Sum) | zerorange | ok, a unchanged, +a_sum_2 varies after 1 null
+Rolling(Sum) | zerorange | ok, a unchanged, +a_sum_2 = 14 after 1 null
 Rolling(Sum) | allnull | ok, a all null, +a_sum_2 all null
 Rolling(Sum) | tiny | ok, a unchanged, +a_sum_2 varies after 1 null
-Rolling(Min) | zerorange | ok, a unchanged, +a_min_2 varies after 1 null
+Rolling(Min) | zerorange | ok, a unchanged, +a_min_2 = 7 after 1 null
 Rolling(Min) | allnull | ok, a all null, +a_min_2 all null
 Rolling(Min) | tiny | ok, a unchanged, +a_min_2 varies after 1 null
 Expanding(Mean) | zerorange | ok, a unchanged, +a_expanding_mean = 7
