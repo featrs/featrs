@@ -798,11 +798,8 @@ fn contract_batches() -> Vec<DataFrame> {
         .collect()
 }
 
-/// Run the whole contract on one transformer. `exact` is whether a batched
-/// fit on one batch matches `fit` exactly, which only the transformers
-/// without quantile estimates satisfy; the others are compared on larger
-/// data in the accuracy tests above.
-fn check_contract<T>(make: impl Fn() -> T, exact_single_batch: bool)
+/// Batches, the probe frame and the reference output of a fit on all batches.
+fn contract_setup<T>(make: &impl Fn() -> T) -> (Vec<DataFrame>, DataFrame, DataFrame)
 where
     T: Fit<DataFrame, Output = ()>
         + Transform<DataFrame, Output = DataFrame>
@@ -810,13 +807,29 @@ where
 {
     let parts = contract_batches();
     let probe = concat(&parts);
-    let fitted = |batches: &[DataFrame]| {
-        let mut t = make();
-        t.fit_batches(batches.to_vec()).unwrap();
-        t.transform(probe.clone()).unwrap()
-    };
-    let reference = fitted(&parts);
+    let reference = contract_fitted(make, &parts, &probe);
+    (parts, probe, reference)
+}
 
+/// Transform the probe with a transformer fitted on `batches`.
+fn contract_fitted<T>(make: &impl Fn() -> T, batches: &[DataFrame], probe: &DataFrame) -> DataFrame
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let mut t = make();
+    t.fit_batches(batches.to_vec()).unwrap();
+    t.transform(probe.clone()).unwrap()
+}
+
+fn contract_empty_batches<T>(make: &impl Fn() -> T)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let (parts, probe, reference) = contract_setup(make);
     // Empty batches are skipped, wherever they are.
     let empty = parts[0].clear();
     let mut with_empty = make();
@@ -842,7 +855,15 @@ where
     let err = t.fit_batches([empty.clone(), empty]).unwrap_err();
     assert!(matches!(err, Error::InvalidInput(_)), "got: {err}");
     assert!(err.to_string().contains("no batch with rows"), "got: {err}");
+}
 
+fn contract_finalize_without_batches<T>(make: &impl Fn() -> T)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let (_, probe, _) = contract_setup(make);
     // Finalize with no batch at all is an error, and the transformer is not
     // fitted.
     let mut t = make();
@@ -853,7 +874,15 @@ where
         t.transform(probe.clone()),
         Err(Error::NotFitted(_))
     ));
+}
 
+fn contract_schema_mismatch<T>(make: &impl Fn() -> T)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let (parts, probe, reference) = contract_setup(make);
     // A batch whose Float64 columns differ from the first is rejected
     // without changing anything, mid-stream and after `finalize_fit`.
     let a: Vec<f64> = column(&parts[0], "a").into_iter().flatten().collect();
@@ -886,7 +915,15 @@ where
     }
     t.finalize_fit().unwrap();
     assert!(same(&t.transform(probe.clone()).unwrap(), &reference));
+}
 
+fn contract_first_batch_fixes_columns<T>(make: &impl Fn() -> T)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let (parts, probe, reference) = contract_setup(make);
     // The first batch fixes the columns: one without Float64 columns is
     // rejected and a later Float64 batch can still start the fit.
     let mut t = make();
@@ -899,7 +936,15 @@ where
     }
     t.finalize_fit().unwrap();
     assert!(same(&t.transform(probe.clone()).unwrap(), &reference));
+}
 
+fn contract_resume<T>(make: &impl Fn() -> T)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let (parts, probe, reference) = contract_setup(make);
     // Resuming: not fitted between `partial_fit` and `finalize_fit`, and a
     // later `finalize_fit` covers every batch seen so far.
     let mut t = make();
@@ -910,7 +955,10 @@ where
     ));
     t.finalize_fit().unwrap();
     let first_only = t.transform(probe.clone()).unwrap();
-    assert!(same(&first_only, &fitted(&parts[..1])));
+    assert!(same(
+        &first_only,
+        &contract_fitted(make, &parts[..1], &probe)
+    ));
     t.partial_fit(parts[1].clone()).unwrap();
     assert!(matches!(
         t.transform(probe.clone()),
@@ -919,9 +967,17 @@ where
     t.partial_fit(parts[2].clone()).unwrap();
     t.finalize_fit().unwrap();
     assert!(same(&t.transform(probe.clone()).unwrap(), &reference));
+}
 
+fn contract_restart<T>(make: &impl Fn() -> T)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let (parts, probe, _) = contract_setup(make);
     // `reset_partial_fit`, `fit_batches` and `fit` each start over.
-    let only_last = fitted(&parts[2..]);
+    let only_last = contract_fitted(make, &parts[2..], &probe);
     let mut t = make();
     t.partial_fit(parts[0].clone()).unwrap();
     t.reset_partial_fit();
@@ -946,7 +1002,16 @@ where
     t.partial_fit(parts[2].clone()).unwrap();
     t.finalize_fit().unwrap();
     assert!(same(&t.transform(probe.clone()).unwrap(), &only_last));
+}
 
+fn contract_single_batch<T>(make: &impl Fn() -> T, exact_single_batch: bool)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    let (parts, probe, _) = contract_setup(make);
+    let only_last = contract_fitted(make, &parts[2..], &probe);
     // One batch is `fit`: exactly where no quantile is estimated.
     let mut eager = make();
     eager.fit(parts[2].clone()).unwrap();
@@ -954,6 +1019,25 @@ where
     if exact_single_batch {
         assert!(same(&only_last, &want));
     }
+}
+
+/// Run the whole contract on one transformer. `exact_single_batch` is whether
+/// a batched fit on one batch matches `fit` exactly, which only the
+/// transformers without quantile estimates satisfy; the others are compared on
+/// larger data in the accuracy tests above.
+fn check_contract<T>(make: impl Fn() -> T, exact_single_batch: bool)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FitPartial<DataFrame>,
+{
+    contract_empty_batches(&make);
+    contract_finalize_without_batches(&make);
+    contract_schema_mismatch(&make);
+    contract_first_batch_fixes_columns(&make);
+    contract_resume(&make);
+    contract_restart(&make);
+    contract_single_batch(&make, exact_single_batch);
 }
 
 #[test]
