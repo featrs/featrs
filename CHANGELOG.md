@@ -131,6 +131,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MutualInformationSelector` with `MITask::Regression` scores a feature with
+  fewer than three usable rows `0.0`. The estimator scores any two distinct
+  points `ψ(2) - ψ(1) = 1` nat whatever their relationship to the target, so a
+  mostly missing column with two usable rows used to outrank, and be selected
+  over, a fully observed feature that carries real signal (#278).
+- `CorrelationThreshold` treats a pair of columns with fewer than three
+  complete rows as uncorrelated (`0.0`) instead of measuring a correlation
+  from two rows. Two points always give a Pearson or Spearman correlation of
+  exactly `±1`, so on partially overlapping data a column whose only two shared
+  rows held unrelated values was dropped at any threshold. Frames with two rows
+  now keep their columns at every threshold above `0.0` (#250).
 - Changing the column selection, epsilon, or reciprocal setting of a fitted
   `RatioFeatures`, or the interaction or bias setting of a fitted
   `PolynomialFeatures`, now requires a fresh fit before using the new settings.
@@ -196,6 +207,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `n_bins` at or below `MAX_N_BINS`. `BinStrategy::KMeans` is unchanged (#393).
 - `DataQualityReport` recommends imputation for `Float64` columns whose only
   missing values are `NaN`, when the suggested fill value is finite (#343).
+- `StringCleaner::collapse_internal_ws` preserves the original leading and
+  trailing whitespace when trimming is disabled (#265).
 - `FeatureUnion::transform` and `feature_names_out` reject an input whose
   column set differs from the one fitted, returning `Error::InvalidInput` that
   names the first unexpected or missing column instead of silently widening the
@@ -291,14 +304,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frame. The trait is implemented by every transformer: pass-through and
   in-place transformers return their input names, selectors return the learned
   subset, and generators (encoders, interactions, lags, rolling windows, date
-  and text features, …) append the exact names they create. Calling it before
-  `fit` returns `Error::NotFitted`. `FeatureNamesOut` is now a supertrait of
+  and text features, …) append the exact names they create. Implementations
+  that require fitted state return `Error::NotFitted` before `fit`.
+  `FeatureNamesOut` is now a supertrait of
   `DataFrameTransformer`, so `Pipeline::feature_names_out` threads names through
   every step, and `ColumnTransformer`, `FeatureUnion`, `ConditionalPipeline`,
   and `CachedPipeline` aggregate their children in the same order their
   `transform` stacks them (#83). Custom `DataFrameTransformer` implementations
-  inherit an identity default, so they keep compiling, and should override it
-  when their `transform` drops, renames, or generates columns.
+  inherit an identity default that returns the input names even before `fit`.
+  Override it when `transform` drops, renames, or generates columns.
 
 - `InverseTransform<X>` in `src/traits/inverse.rs` reverses an invertible
   transformer: `inverse_transform` maps data from the transformer's output space
