@@ -314,7 +314,18 @@ pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Res
         .iter()
         .zip(ca_b.iter())
         .map(|(opt_a, opt_b)| match (opt_a, opt_b) {
-            (Some(va), Some(vb)) => Some(va / (vb + epsilon.copysign(vb))),
+            (Some(va), Some(vb)) => {
+                let denom = vb + epsilon.copysign(vb);
+                if denom.is_finite() || !vb.is_finite() || !va.is_finite() || epsilon == 0.0 {
+                    Some(va / denom)
+                } else {
+                    // denom overflowed to +/-inf, but both operands are finite and
+                    // epsilon is non-zero: the ratio itself may still be representable.
+                    // Rewrite a/(b + s*e) as (a/b)/(1 + s*e/b) to avoid the overflow.
+                    let sign_eps = epsilon.copysign(vb);
+                    Some((va / vb) / (1.0 + sign_eps / vb))
+                }
+            }
             _ => None,
         })
         .collect();

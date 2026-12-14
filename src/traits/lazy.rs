@@ -9,7 +9,7 @@
 //! (filters, joins, projections) and collected once at the end. [`FitLazy`]
 //! accepts a `LazyFrame` for fitting and collects it before the eager fit runs.
 
-use polars::prelude::{DataFrame, DataType, LazyFrame, PolarsError};
+use polars::prelude::{DataFrame, DataType, Expr, LazyFrame, PolarsError};
 
 use crate::traits::{Error, Result};
 
@@ -40,6 +40,16 @@ pub(crate) fn require_lazy_f64_columns<'a>(
         }
     }
     Ok(())
+}
+
+/// Build a reference to the column named `name`, taken literally.
+///
+/// [`col`](polars::prelude::col) treats a leading `*` as the wildcard selector
+/// and an anchored `^...$` string as a regex selector. Fitted column names are
+/// exact schema keys, so they must bypass that pattern namespace: a frame with
+/// a column literally named `*` scales that column and nothing else.
+pub(crate) fn literal_column(name: &str) -> Expr {
+    Expr::Column(name.into())
 }
 
 /// Collect a plan for fitting, naming the transformer that asked.
