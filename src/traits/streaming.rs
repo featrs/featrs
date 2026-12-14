@@ -27,6 +27,22 @@
 //! minima and maxima, and up to floating-point rounding for means and
 //! variances.
 //!
+//! # Approximate quantiles
+//!
+//! With the `quantiles` cargo feature the transformers that need quantiles
+//! also implement [`FitPartial`], from a t-digest per column: `RobustScaler`,
+//! `Winsorizer`, `QuantileTransformer`, and `OutlierClipper` and
+//! `KBinsDiscretizer` with the `IQR` rule and the quantile strategy. Their
+//! parameters are approximate: the error is smallest near the tails, and
+//! typically within about one percent of the rank in the middle of the
+//! distribution, and it depends on the order of the batches. The parts that
+//! need no quantile stay exact or exact up to rounding without the feature:
+//! `KBinsDiscretizer` with the uniform strategy, and `OutlierClipper` with the
+//! z-score rule. `OutlierClipper` with the `MAD` rule and `KBinsDiscretizer`
+//! with the k-means strategy cannot be fitted in batches and return
+//! [`Error::InvalidInput`](super::Error::InvalidInput). The documentation of
+//! each `FitPartial` implementation lists how its result can differ from `fit`.
+//!
 //! # Example
 //!
 //! ```rust

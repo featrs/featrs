@@ -28,6 +28,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and empty batches are skipped. `TransformStreaming::transform_batches`
   lazily transforms a stream of batches for every transformer, pipelines
   included (#80).
+- `FitPartial` is implemented for `RobustScaler`, `Winsorizer`,
+  `OutlierClipper`, `KBinsDiscretizer` and `QuantileTransformer`, so the
+  quantile-based transformers can be fitted on data larger than memory. With
+  the `quantiles` feature their median, quartiles, clipping bounds, bin edges
+  and reference grid come from a t-digest per column: they are approximate,
+  within about one percent of the rank on large columns, depend on the order of
+  the batches, and on a column of up to about fifty values can be off by half a
+  sample in rank. Everything else `fit` does is applied to the estimates:
+  validation before any batch is read, nulls, `NaN` and `±Inf` left out,
+  constant columns, repeated bin edges, and the errors. Two parts need no
+  quantile and work without the feature: `KBinsDiscretizer` with the uniform
+  strategy gives the same edges as `fit` bit for bit, and `OutlierClipper` with
+  the z-score rule matches `fit` up to rounding. `OutlierClipper` with the `MAD`
+  rule and `KBinsDiscretizer` with the k-means strategy cannot be fitted in
+  batches and return `InvalidInput`, as do the IQR rule and the quantile
+  strategy without the feature. `RobustScaler`'s `with_centering` and
+  `with_scaling` keep a batched fit in progress, and `Winsorizer::columns`,
+  `OutlierClipper::columns` and the `OutlierClipper::method` and
+  `KBinsDiscretizer::strategy` calls that change the running statistics drop it
+  and clear the fitted state (#80).
 - `OnlineStatistics` keeps a running count, mean, sample and population
   variance, standard deviation, minimum and maximum of a stream of values in
   O(1) memory, and two accumulators over disjoint data can be merged.
