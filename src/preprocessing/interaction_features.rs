@@ -4,7 +4,7 @@
 //! of input columns, without the pure-power terms (`a²`, `b²`, …) or
 //! higher-degree crosses (`a·b·c`) that [`PolynomialFeatures`] would
 //! produce. It is a focused alternative to
-//! `PolynomialFeatures::builder().degree(2).interaction_only(true).build()`,
+//! `PolynomialFeatures::builder().degree(2).interaction_only(true).include_bias(false).build()`,
 //! offered as a dedicated, more discoverable transformer.
 //!
 //! # Output semantics
