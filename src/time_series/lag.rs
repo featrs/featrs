@@ -104,6 +104,15 @@ impl Fit<DataFrame> for Lagger {
                 )));
             }
         }
+        for &p in &self.periods {
+            if p < 1 {
+                return Err(Error::InvalidInput(format!(
+                    "Lagger: period {} in periods {:?} must be at least 1. \
+                     Non-positive periods would read future rows.",
+                    p, self.periods
+                )));
+            }
+        }
         let mut seen: HashSet<i64> = HashSet::new();
         for &p in &self.periods {
             if !seen.insert(p) {

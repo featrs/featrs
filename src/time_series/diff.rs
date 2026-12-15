@@ -98,6 +98,13 @@ impl Fit<DataFrame> for Difference {
                 "Difference: at least one column is required.".into(),
             ));
         }
+        if self.period < 1 {
+            return Err(Error::InvalidInput(format!(
+                "Difference: period {} must be at least 1. \
+                 Non-positive periods would read future rows.",
+                self.period
+            )));
+        }
         for col in &self.columns {
             let c = x.column(col.as_str()).map_err(|_| {
                 Error::InvalidInput(format!("Difference: column '{}' not found.", col))
