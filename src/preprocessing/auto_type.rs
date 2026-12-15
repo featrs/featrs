@@ -217,15 +217,34 @@ impl AutoTypeDetector {
 
     /// Set the maximum unique values for a string column to be treated
     /// as categorical (one-hot). Default: 20.
+    ///
+    /// The threshold decides the fitted plan, so changing it after a
+    /// successful fit clears that plan and requires a fresh fit.
     pub fn cat_threshold(mut self, value: usize) -> Self {
-        self.cat_threshold = value;
+        if self.cat_threshold != value {
+            self.cat_threshold = value;
+            self.reset_fit();
+        }
         self
     }
 
     /// Set the number of hash buckets for high-cardinality columns. Default: 100.
+    ///
+    /// The bucket count is baked into the fitted hasher, so changing it after
+    /// a successful fit clears the plan and requires a fresh fit.
     pub fn hash_buckets(mut self, value: usize) -> Self {
-        self.hash_buckets = value;
+        if self.hash_buckets != value {
+            self.hash_buckets = value;
+            self.reset_fit();
+        }
         self
+    }
+
+    /// Discard the plan and encoders learned by the previous fit.
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.column_types = None;
+        self.encoders = None;
     }
 
     /// Set the one-hot output-cell budget for each categorical column.
@@ -242,9 +261,7 @@ impl AutoTypeDetector {
     pub fn max_output_cells(mut self, value: usize) -> Self {
         if self.max_output_cells != value {
             self.max_output_cells = value;
-            self.fitted = false;
-            self.column_types = None;
-            self.encoders = None;
+            self.reset_fit();
         }
         self
     }
@@ -257,9 +274,13 @@ impl AutoTypeDetector {
     /// frame order. A threshold of `0.0` classifies every string column with at
     /// least one non-empty value as `Numeric`; the value is only checked in
     /// [`Fit::fit`], which rejects `NaN` and anything outside `0.0..=1.0` with
-    /// [`Error::InvalidInput`].
+    /// [`Error::InvalidInput`]. Changing it after a successful fit clears the
+    /// fitted plan and requires a fresh fit.
     pub fn numeric_string_threshold(mut self, value: f64) -> Self {
-        self.numeric_string_threshold = value;
+        if self.numeric_string_threshold.to_bits() != value.to_bits() {
+            self.numeric_string_threshold = value;
+            self.reset_fit();
+        }
         self
     }
 
@@ -281,9 +302,7 @@ impl Fit<DataFrame> for AutoTypeDetector {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         // Reset first so a failed fit cannot leave a stale plan usable by a
         // later transform.
-        self.fitted = false;
-        self.column_types = None;
-        self.encoders = None;
+        self.reset_fit();
 
         if self.numeric_string_threshold.is_nan()
             || !(0.0..=1.0).contains(&self.numeric_string_threshold)
@@ -406,9 +425,12 @@ impl Transform<DataFrame> for AutoTypeDetector {
         for (name, ctype) in types {
             match ctype {
                 ColumnType::Numeric => {
-                    if let Ok(col) = x.column(name.as_str()) {
-                        out_cols.push(col.clone());
-                    }
+                    let col = x.column(name.as_str()).map_err(|_| {
+                        Error::InvalidInput(format!(
+                            "AutoTypeDetector.transform: input column '{name}' not found."
+                        ))
+                    })?;
+                    out_cols.push(col.clone());
                 }
                 ColumnType::Categorical | ColumnType::HighCardinality => {
                     // Sub-transformers were fitted during `fit`; reuse them so
@@ -475,9 +497,12 @@ impl FeatureNamesOut for AutoTypeDetector {
         for (name, ctype) in types {
             match ctype {
                 ColumnType::Numeric => {
-                    if input_columns.contains(name) {
-                        out.push(name.clone());
+                    if !input_columns.contains(name) {
+                        return Err(Error::InvalidInput(format!(
+                            "AutoTypeDetector.feature_names_out: input column '{name}' not found."
+                        )));
                     }
+                    out.push(name.clone());
                 }
                 ColumnType::Categorical | ColumnType::HighCardinality => {
                     if !input_columns.contains(name) {
@@ -512,6 +537,54 @@ mod tests {
         let cat = Column::from(Series::new("cat".into(), &["a", "b", "a"]));
         let high = Column::from(Series::new("high".into(), &["x1", "x2", "x3"]));
         DataFrame::new(3, vec![num, cat, high]).unwrap()
+    }
+
+    /// #198: a fitted numeric column missing at transform is an error, not
+    /// silently dropped, in `transform` and `feature_names_out` alike.
+    #[test]
+    fn test_missing_numeric_column_is_rejected() {
+        let mut atd = AutoTypeDetector::new().cat_threshold(5);
+        let df = make_test_df();
+        atd.fit(df.clone()).unwrap();
+        let without_num = df.drop("num").unwrap();
+        match atd.transform(without_num).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(msg.contains("'num' not found"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let names = ["cat".to_string(), "high".to_string()];
+        assert!(matches!(
+            atd.feature_names_out(&names),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    /// #267: every setter that shapes the fitted plan clears it when the
+    /// value changes; setting the current value keeps the fit.
+    #[test]
+    fn test_plan_setters_after_fit_require_refit() {
+        let df = make_test_df();
+        let setters: [fn(AutoTypeDetector) -> AutoTypeDetector; 3] = [
+            |d| d.cat_threshold(2),
+            |d| d.hash_buckets(4),
+            |d| d.numeric_string_threshold(0.5),
+        ];
+        for set in setters {
+            let mut atd = AutoTypeDetector::new();
+            atd.fit(df.clone()).unwrap();
+            let atd = set(atd);
+            assert!(matches!(
+                atd.transform(df.clone()),
+                Err(Error::NotFitted(_))
+            ));
+        }
+
+        let mut atd = AutoTypeDetector::new();
+        atd.fit(df.clone()).unwrap();
+        let atd = atd
+            .cat_threshold(20)
+            .hash_buckets(100)
+            .numeric_string_threshold(0.95);
+        assert!(atd.transform(df).is_ok());
     }
 
     #[test]
