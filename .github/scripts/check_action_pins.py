@@ -63,16 +63,14 @@ PROPERTY = (
 )
 # Any anchors and tags, in either order.
 PROPERTIES = r"(?:" + PROPERTY + r"\s*)*"
-# The reference after a `uses` key, which is empty when the value does not
-# start on the key's line.
-REFERENCE = PROPERTIES + r"([^\s,}\]#]*)"
-# A `uses` key in block style, after any list dashes, and its reference.
-BLOCK_USES = re.compile(
-    r"^\s*(?:-\s+)*" + PROPERTIES + r"uses\s*:\s*" + REFERENCE
-)
-# A `uses` key inside a flow collection, after its `{` or `[` or a `,`, and
-# its reference.
-FLOW_USES = re.compile(r"[\[{,]\s*" + PROPERTIES + r"uses\s*:\s*" + REFERENCE)
+# A `uses` key followed by any properties of its value. Comments have already
+# been removed; flow delimiters are ordinary scalar text outside collections.
+USES = PROPERTIES + r"uses\s*:\s*" + PROPERTIES
+LINE_USES = r"^\s*(?:-\s+)*" + USES
+BLOCK_USES = re.compile(LINE_USES + r"(.*)")
+FLOW_REFERENCE = r"([^,}\]]*)"
+FLOW_LINE_USES = re.compile(LINE_USES + FLOW_REFERENCE)
+FLOW_USES = re.compile(r"[\[{,]\s*" + USES + FLOW_REFERENCE)
 # A key that the check cannot read: an alias (`*name :`) or an explicit key
 # (`? ...`), in block style or inside a flow collection.
 UNREADABLE = r"(?:\*[^\s,\[\]{}]+\s*:(?:\s|$)|\?(?:\s|$))"
@@ -312,7 +310,7 @@ def unpinned_refs(path):
                 "read; write it as a plain key"
             )
         refs = []
-        match = BLOCK_USES.match(code)
+        match = (FLOW_LINE_USES if flow_depth else BLOCK_USES).match(code)
         if match:
             refs.append(match.group(1))
         if flow >= 0:
@@ -322,6 +320,7 @@ def unpinned_refs(path):
             closed = part.count("}") + part.count("]")
             flow_depth = max(0, flow_depth + opened - closed)
         for ref in refs:
+            ref = ref.rstrip()
             if not ref or ref.startswith(("|", ">")):
                 yield number, (
                     "uses has no reference on its own line; write the pinned "
