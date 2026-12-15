@@ -430,7 +430,7 @@ impl AutoPipeline {
     ///
     /// The internal [`OneHotEncoder`] rejects an output of more than `n` cells
     /// (rows times one-hot columns) before allocating it. The pipeline reports
-    /// this encoder error as [`Error::Computation`] with the original message.
+    /// this encoder error as [`Error::InvalidInput`] with the original message.
     ///
     /// The budget is baked into the assembled encoder when [`fit`](Fit::fit)
     /// runs. Changing it after a successful fit clears the fitted plan, so
@@ -1376,9 +1376,9 @@ mod tests {
             AutoPipeline::new(AutoPipelineConfig::default().cat_threshold(5)).max_output_cells(11);
         over.fit(x.clone()).unwrap();
         let err = over.transform(x.clone()).unwrap_err();
-        // The encoder returns InvalidInput; the assembled pipeline's wrapper
-        // preserves that message as the outer Computation error.
-        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        // The encoder returns InvalidInput, and the assembled pipeline keeps
+        // that variant while adding the step and transformer names.
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("max_output_cells budget of 11"), "{msg}");
         assert!(msg.contains("12 cells"), "{msg}");
@@ -1421,7 +1421,7 @@ mod tests {
 
         auto.fit(x.clone()).unwrap();
         let err = auto.transform(x).unwrap_err();
-        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert!(
             err.to_string().contains("max_output_cells budget of 11"),
             "{err}"
