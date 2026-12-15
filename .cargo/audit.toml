@@ -1,0 +1,17 @@
+# cargo-audit configuration, read by `cargo audit` (see the `audit` job in
+# .github/workflows/ci.yml). Every ignore needs a reason and a condition for
+# removing it; re-run `cargo audit` without this file after any dependency
+# bump to check whether an ignore is still needed.
+
+[advisories]
+ignore = [
+    # quick-xml 0.39.4: quadratic duplicate-attribute check (0194) and
+    # unbounded namespace allocation in NsReader (0195), fixed in 0.41.0.
+    # quick-xml is not built for featrs's default features. It enters the
+    # lockfile through polars -> object_store (`cargo tree -i quick-xml
+    # --all-features`), and no semver-compatible quick-xml >= 0.41 is
+    # available to that graph. Remove when polars moves object_store to a
+    # release that depends on quick-xml >= 0.41 (#184).
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]
