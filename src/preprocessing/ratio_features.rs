@@ -21,8 +21,9 @@
 //! # Division by zero
 //!
 //! Each ratio is computed as `col_i / (col_j + epsilon)` with
-//! `epsilon = 1e-12` by default, so an exact-zero divisor yields a very
-//! finite value when the resulting quotient is representable. Setting
+//! `epsilon = 1e-12` by default, so an exact-zero divisor yields a large
+//! finite value instead of `NaN`/`Inf`, as long as the quotient fits in an
+//! `f64`. Setting
 //! [`epsilon(0.0)`](RatioFeatures::epsilon) disables the floor: divisions
 //! by zero then produce `±Inf`/`NaN` per IEEE-754 semantics. The floor
 //! slightly biases ratios whose divisor is very small.
@@ -169,9 +170,10 @@ impl RatioFeatures {
     /// Set the additive floor added to the divisor before dividing.
     ///
     /// Default: `1e-12`. Each ratio is `col_i / (col_j + epsilon)`, so an
-    /// exact-zero divisor yields a finite value when the quotient is
-    /// representable. Set `0.0` to disable the floor: divisions by zero then
-    /// produce `±Inf`/`NaN` per IEEE-754 semantics.
+    /// exact-zero divisor yields a large finite value instead of `NaN`/`Inf`,
+    /// as long as the quotient fits in an `f64`. Set `0.0` to disable the
+    /// floor: divisions by zero then produce `±Inf`/`NaN` per IEEE-754
+    /// semantics.
     ///
     /// The floor is sign-aware (applied as `copysign(epsilon, col_j)`), so
     /// small negative divisors keep their sign instead of being flipped
