@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generated name (such as `x_lag_1`) already exists, instead of silently
   overwriting that column (#219). This includes a column configured twice and
   a frame that already went through the same transformer.
+- `ExpandingAggregator` does the same (#592). It used to replace an input
+  column named like a generated one (such as `x_expanding_mean`), as its
+  documentation described; `fit`, `transform` and `feature_names_out` now
+  return `Error::InvalidInput` instead.
 
 - `PolynomialFeatures::builder()` now defaults to `include_bias(true)`, as its
   documentation, `PolynomialFeatures::new` and `Default` already said
