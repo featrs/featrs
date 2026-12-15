@@ -308,6 +308,18 @@ impl Transform<DataFrame> for InteractionFeatures {
         let mut out = x.clone();
         let who = "InteractionFeatures";
 
+        // Check every fitted column up front: a selection that generates no
+        // pairs (such as a single column) never looks one up below.
+        for col in &self.fitted_columns {
+            out.column(col.as_str()).map_err(|e| {
+                Error::InvalidInput(format!(
+                    "{who}.transform: column '{col}' not found. The transformer was \
+                     fitted on columns: {:?}. {e}",
+                    self.fitted_columns
+                ))
+            })?;
+        }
+
         check_generated_name_collisions(
             &out,
             self.named_pairs(&self.fitted_columns)
@@ -412,6 +424,19 @@ mod tests {
             .map(|n| n.to_string())
             .collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn test_interaction_transform_rejects_missing_column_without_pairs() {
+        let df = make_two_col_df();
+        let mut xf = InteractionFeatures::builder().columns(&["a", "a"]).build();
+        xf.fit(df.clone()).unwrap();
+        let without_a = df.drop("a").unwrap();
+        let err = xf.transform(without_a).unwrap_err();
+        match err {
+            Error::InvalidInput(msg) => assert!(msg.contains("column 'a' not found"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
     }
 
     #[test]
