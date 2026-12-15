@@ -52,7 +52,7 @@ use polars::prelude::*;
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
@@ -385,8 +385,7 @@ impl FeatureNamesOut for RatioFeatures {
             .named_pairs(&self.fitted_columns)
             .map(|(_, _, name)| name)
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "RatioFeatures")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "RatioFeatures")
     }
 }
 

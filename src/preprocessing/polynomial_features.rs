@@ -472,8 +472,9 @@ impl Fit<DataFrame> for PolynomialFeatures {
 
         // A column passed through unchanged must not share a name with a
         // generated one, or every `transform` fails on a duplicate column.
+        let expanded: HashSet<_> = col_names.iter().map(String::as_str).collect();
         for name in x.get_column_names() {
-            if !col_names.iter().any(|c| c == name.as_str()) && seen.contains(name.as_str()) {
+            if !expanded.contains(name.as_str()) && seen.contains(name.as_str()) {
                 return Err(Error::InvalidInput(format!(
                     "PolynomialFeatures.fit: column '{name}', passed through unchanged, \
                      collides with a generated column. Rename the input column."
@@ -577,9 +578,10 @@ impl Transform<DataFrame> for PolynomialFeatures {
         // Columns that were not expanded (other dtypes) are carried through
         // unchanged, in input order, after the generated features.
         let generated: HashSet<String> = columns.iter().map(|c| c.name().to_string()).collect();
+        let expanded: HashSet<_> = input_columns.iter().map(String::as_str).collect();
         for col in x.columns() {
             let name = col.name().as_str();
-            if input_columns.iter().any(|c| c == name) {
+            if expanded.contains(name) {
                 continue;
             }
             if generated.contains(name) {
@@ -639,17 +641,22 @@ impl FeatureNamesOut for PolynomialFeatures {
                 Ok(())
             },
         )?;
+        let expanded: HashSet<_> = fitted_columns.iter().map(String::as_str).collect();
+        let mut seen: HashSet<_> = names.iter().map(String::as_str).collect();
+        let mut passthrough = Vec::new();
         for name in input_columns {
-            if !fitted_columns.contains(name) {
-                if names.contains(name) {
+            if !expanded.contains(name.as_str()) {
+                if !seen.insert(name.as_str()) {
                     return Err(Error::InvalidInput(format!(
                         "PolynomialFeatures.feature_names_out: column '{name}', passed through \
                          unchanged, collides with a generated column. Rename the input column."
                     )));
                 }
-                names.push(name.clone());
+                passthrough.push(name);
             }
         }
+        drop(seen);
+        names.extend(passthrough.into_iter().cloned());
         Ok(names)
     }
 }
