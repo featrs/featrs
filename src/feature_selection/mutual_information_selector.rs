@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn test_overflowing_feature_range_is_scale_invariant() {
         let n = 40usize;
-        let sign = |i: usize| if i % 2 == 0 { -1.0 } else { 1.0 };
+        let sign = |i: usize| if i.is_multiple_of(2) { -1.0 } else { 1.0 };
         let huge: Vec<f64> = (0..n).map(|i| sign(i) * 1.6e308).collect();
         let unit: Vec<f64> = (0..n).map(sign).collect();
         let dep: Vec<f64> = (0..n).map(|i| i as f64).collect();
