@@ -42,7 +42,11 @@ pub trait ScoreFunction: Send + Sync {
 /// feature scores zero. Deviations outside the finite `f64` range are rejected
 /// with [`Error::InvalidInput`]; center or scale the feature before scoring.
 ///
-/// Requires the target column to be [`Float64`](DataType::Float64).
+/// Requires the target column to be [`Float64`](DataType::Float64). When
+/// computing group statistics, each row contributes to every class whose
+/// label differs from its target by less than `1e-10`. Non-finite labels or
+/// more than 16 total group memberships per usable row on average are rejected
+/// with [`Error::InvalidInput`]. Use well-separated class labels to avoid overlap.
 pub struct FClassif;
 
 impl FClassif {
@@ -56,6 +60,48 @@ impl Default for FClassif {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn collect_class_groups(
+    observed: &[(f64, f64)],
+    classes: &[f64],
+    name: &str,
+) -> Result<Vec<Vec<f64>>> {
+    const TOLERANCE: f64 = 1e-10;
+    // Preserve all inputs with up to 16 classes while bounding membership
+    // work and storage by row count.
+    const MAX_MEMBERSHIPS_PER_ROW: usize = 16;
+
+    if classes.iter().any(|class| !class.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "FClassif: column '{name}' has non-finite target labels."
+        )));
+    }
+
+    // Search the sorted labels using the same strict tolerance as the old
+    // scan. Subtract the labels directly to avoid rounding the window bounds.
+    let mut remaining = observed.len().saturating_mul(MAX_MEMBERSHIPS_PER_ROW);
+    let mut memberships = Vec::with_capacity(observed.len());
+    for &(_, target) in observed {
+        let start = classes.partition_point(|&class| target - class >= TOLERANCE);
+        let end = classes.partition_point(|&class| class - target < TOLERANCE);
+        remaining = remaining.checked_sub(end - start).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "FClassif: column '{name}' exceeds the target class overlap limit of \
+                 {MAX_MEMBERSHIPS_PER_ROW} memberships per usable row on average. \
+                 Use well-separated class labels."
+            ))
+        })?;
+        memberships.push(start..end);
+    }
+
+    let mut groups = vec![Vec::new(); classes.len()];
+    for (&(value, _), membership) in observed.iter().zip(memberships) {
+        for group in &mut groups[membership] {
+            group.push(value);
+        }
+    }
+    Ok(groups)
 }
 
 impl ScoreFunction for FClassif {
@@ -149,39 +195,9 @@ impl ScoreFunction for FClassif {
             // derives a common scale from the deviations and squares the
             // scaled values. The F ratio is invariant under a common
             // rescale of both sums of squares.
-            // Well-separated finite labels match exactly one class under the
-            // existing tolerance. Group them in one pass, retaining row order.
-            // Overlapping labels still use the tolerance scan below.
-            let separated = observed_classes.len() >= 16
-                && observed_classes.iter().all(|v| v.is_finite())
-                && observed_classes.windows(2).all(|w| w[1] - w[0] >= 1e-10);
-            let mut group_values = if separated {
-                let mut values = vec![Vec::new(); observed_classes.len()];
-                for &(value, target) in &observed {
-                    let index = observed_classes.partition_point(|&class| class < target);
-                    values[index].push(value);
-                }
-                values
-            } else {
-                Vec::new()
-            };
-            let mut groups: Vec<(f64, Vec<f64>)> = Vec::with_capacity(observed_classes.len());
-            for (index, &cls) in observed_classes.iter().enumerate() {
-                let group_vals: Vec<f64> = if separated {
-                    std::mem::take(&mut group_values[index])
-                } else {
-                    observed
-                        .iter()
-                        .filter_map(|&(value, target)| {
-                            if (target - cls).abs() < 1e-10 {
-                                Some(value)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                };
-
+            let group_values = collect_class_groups(&observed, &observed_classes, &name)?;
+            let mut groups = Vec::with_capacity(observed_classes.len());
+            for mut group_vals in group_values {
                 let group_origin = group_vals[0];
                 let g_n = group_vals.len() as f64;
                 let group_mean_offset = group_vals
@@ -191,11 +207,10 @@ impl ScoreFunction for FClassif {
                     / g_n;
                 let group_to_feature_mean =
                     (group_origin - feature_origin) + group_mean_offset - feature_mean_offset;
-                let devs: Vec<f64> = group_vals
-                    .iter()
-                    .map(|&v| (v - group_origin) - group_mean_offset)
-                    .collect();
-                groups.push((group_to_feature_mean, devs));
+                for value in &mut group_vals {
+                    *value = (*value - group_origin) - group_mean_offset;
+                }
+                groups.push((group_to_feature_mean, group_vals));
             }
 
             let mut scale = 0.0f64;
@@ -748,6 +763,46 @@ mod tests {
             (score - (3500.0 / 15.0) / (44.0 / 16.0)).abs() < 1e-10,
             "{score}"
         );
+    }
+
+    #[test]
+    fn test_f_classif_limits_aggregate_class_overlap() {
+        for class_count in [16, 17] {
+            let targets: Vec<f64> = (0..2 * class_count)
+                .map(|row| (row % class_count) as f64 * 1e-12)
+                .collect();
+            let target = Column::from(Series::new("target".into(), targets));
+            let features = DataFrame::new(
+                2 * class_count,
+                vec![Column::from(Series::new(
+                    "constant".into(),
+                    vec![1.0_f64; 2 * class_count],
+                ))],
+            )
+            .unwrap();
+
+            let result = FClassif.score(&features, &target);
+            if class_count == 16 {
+                assert_eq!(result.unwrap(), vec![("constant".to_string(), 0.0)]);
+            } else {
+                assert!(
+                    matches!(result, Err(Error::InvalidInput(msg)) if msg.contains("overlap limit"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_f_classif_rejects_non_finite_labels_when_grouping() {
+        let features = make_features();
+        let target = Column::from(Series::new(
+            "target".into(),
+            &[0.0_f64, 0.0, 0.0, 1.0, 1.0, f64::INFINITY],
+        ));
+        assert!(matches!(
+            FClassif.score(&features, &target),
+            Err(Error::InvalidInput(msg)) if msg.contains("non-finite target labels")
+        ));
     }
 
     #[test]
