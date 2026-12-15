@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `builder().degree(n).build()` now emits a `bias` column and rejects an input
   column named `bias` at `fit`. Call `.include_bias(false)` to keep the
   previous output.
+- `ColumnTransformer` keeps a transformer's error variant instead of
+  reporting every `fit` and `transform` failure as `Error::Computation`
+  (#223). Errors from `AutoImputer`, `AutoScaler` and `AutoPipeline` that
+  start in a delegated transformer change with it: for example, a
+  non-finite `AutoImputer` fill and the `AutoPipeline` one-hot
+  `max_output_cells` budget now return `Error::InvalidInput`. Callers that
+  matched `Error::Computation` for those errors need to match the delegate's
+  variant.
 
 ## [0.7.0] - 2026-12-14
 
