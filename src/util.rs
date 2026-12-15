@@ -85,8 +85,8 @@ pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
 
 /// The default `max_ngram_work` budget for
 /// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer):
-/// the number of characters one document's n-grams may copy while `fit`
-/// enumerates them.
+/// the sum of candidate n-gram lengths allowed per document during `fit`
+/// or `transform`.
 ///
 /// This bounds time, not memory. Memory budgets cannot see a document that
 /// offers few distinct keys but walks a huge number of occurrences:
