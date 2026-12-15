@@ -766,6 +766,15 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                     .into(),
             )
         })?;
+        // The one-hot modes walk the input columns, so a fitted column that is
+        // absent would never be visited and would vanish from the output.
+        // Reject it up front in every mode, as Ordinal already did.
+        if let Some(missing) = bins.iter().find(|b| x.column(&b.column).is_err()) {
+            return Err(Error::InvalidInput(format!(
+                "KBinsDiscretizer.transform: column '{}' not found",
+                missing.column
+            )));
+        }
 
         match self.encode {
             EncodeMode::Ordinal => {
@@ -843,14 +852,11 @@ impl FeatureNamesOut for KBinsDiscretizer {
                     .into(),
             )
         })?;
+        // `transform` errors in every mode when a fitted column is missing.
+        let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
+        ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;
         match self.encode {
-            EncodeMode::Ordinal => {
-                // Ordinal `transform` rewrites each fitted column in place and
-                // errors when one is missing.
-                let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
-                ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;
-                Ok(input_columns.to_vec())
-            }
+            EncodeMode::Ordinal => Ok(input_columns.to_vec()),
             EncodeMode::OneHot | EncodeMode::OneHotDropFirst => {
                 let by_name: HashMap<&str, &BinEdges> =
                     bins.iter().map(|b| (b.column.as_str(), b)).collect();
@@ -893,6 +899,35 @@ mod tests {
 
     fn col_vals(df: &DataFrame, name: &str) -> Vec<Option<f64>> {
         df.column(name).unwrap().f64().unwrap().iter().collect()
+    }
+
+    /// #222: every encode mode rejects a frame missing a fitted column.
+    #[test]
+    fn test_transform_rejects_missing_fitted_column_in_every_mode() {
+        let df = DataFrame::new(
+            4,
+            vec![
+                Column::from(Series::new("x".into(), &[0.0f64, 1.0, 2.0, 3.0])),
+                Column::from(Series::new("y".into(), &[5.0f64, 6.0, 7.0, 8.0])),
+            ],
+        )
+        .unwrap();
+        for mode in [
+            EncodeMode::Ordinal,
+            EncodeMode::OneHot,
+            EncodeMode::OneHotDropFirst,
+        ] {
+            let mut kb = KBinsDiscretizer::new().n_bins(2).encode(mode);
+            kb.fit(df.clone()).unwrap();
+            match kb.transform(df.select(["y"]).unwrap()).unwrap_err() {
+                Error::InvalidInput(msg) => assert!(msg.contains("'x' not found"), "{msg}"),
+                other => panic!("expected InvalidInput for {mode:?}, got {other:?}"),
+            }
+            assert!(matches!(
+                kb.feature_names_out(&["y".to_string()]),
+                Err(Error::InvalidInput(_))
+            ));
+        }
     }
 
     fn onehot_kb() -> KBinsDiscretizer {

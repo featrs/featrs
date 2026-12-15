@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- `PolynomialFeatures::builder()` now defaults to `include_bias(true)`, as its
+  documentation, `PolynomialFeatures::new` and `Default` already said
+  (#543). The builder used to default to `false`, so
+  `builder().degree(n).build()` now emits a `bias` column and rejects an input
+  column named `bias` at `fit`. Call `.include_bias(false)` to keep the
+  previous output.
+- `ColumnTransformer` keeps a transformer's error variant instead of
+  reporting every `fit` and `transform` failure as `Error::Computation`
+  (#223). Errors from `AutoImputer`, `AutoScaler` and `AutoPipeline` that
+  start in a delegated transformer change with it: for example, a
+  non-finite `AutoImputer` fill and the `AutoPipeline` one-hot
+  `max_output_cells` budget now return `Error::InvalidInput`. Callers that
+  matched `Error::Computation` for those errors need to match the delegate's
+  variant.
+- `LabelEncoder` and `OrdinalEncoder` reject a category that was not seen
+  during `fit` with `Error::InvalidInput` instead of encoding it as null,
+  matching `OneHotEncoder` (#231, #197). Both take
+  `.handle_unknown(HandleUnknown::Ignore)` to keep the null. `LabelEncoder`
+  also requires its input to be exactly the fitted column, by name, in
+  `transform` and `feature_names_out`. It used to encode whatever column came
+  first, and panicked on a frame with no columns (#193).
+- `VarianceThreshold` now keeps a feature only when its variance is strictly
+  greater than the threshold, as scikit-learn does (#279). The default
+  `threshold = 0.0` therefore removes constant columns (and a column with one
+  finite value) instead of keeping every column, and a variance exactly equal
+  to a positive threshold is dropped. A non-constant column whose variance
+  underflows to `0.0` is still kept at the default threshold. When no feature
+  passes, `fit` and `finalize_fit` return `Error::InvalidInput` as before, so
+  the default threshold now errors on a frame of constant columns.
+
 ## [0.7.0] - 2026-12-14
 
 **Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)

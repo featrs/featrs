@@ -326,12 +326,24 @@ impl PolynomialFeatures {
 /// Builder for [`PolynomialFeatures`].
 ///
 /// Provides a more ergonomic way to configure polynomial feature generation.
-#[derive(Default)]
+/// Every setting except `degree` defaults to the value
+/// [`PolynomialFeatures::new`] uses.
 pub struct PolynomialFeaturesBuilder {
     degree: Option<usize>,
     interaction_only: bool,
     include_bias: bool,
     max_terms: Option<usize>,
+}
+
+impl Default for PolynomialFeaturesBuilder {
+    fn default() -> Self {
+        Self {
+            degree: None,
+            interaction_only: false,
+            include_bias: true,
+            max_terms: None,
+        }
+    }
 }
 
 impl PolynomialFeaturesBuilder {
@@ -460,8 +472,9 @@ impl Fit<DataFrame> for PolynomialFeatures {
 
         // A column passed through unchanged must not share a name with a
         // generated one, or every `transform` fails on a duplicate column.
+        let expanded: HashSet<_> = col_names.iter().map(String::as_str).collect();
         for name in x.get_column_names() {
-            if !col_names.iter().any(|c| c == name.as_str()) && seen.contains(name.as_str()) {
+            if !expanded.contains(name.as_str()) && seen.contains(name.as_str()) {
                 return Err(Error::InvalidInput(format!(
                     "PolynomialFeatures.fit: column '{name}', passed through unchanged, \
                      collides with a generated column. Rename the input column."
@@ -565,9 +578,10 @@ impl Transform<DataFrame> for PolynomialFeatures {
         // Columns that were not expanded (other dtypes) are carried through
         // unchanged, in input order, after the generated features.
         let generated: HashSet<String> = columns.iter().map(|c| c.name().to_string()).collect();
+        let expanded: HashSet<_> = input_columns.iter().map(String::as_str).collect();
         for col in x.columns() {
             let name = col.name().as_str();
-            if input_columns.iter().any(|c| c == name) {
+            if expanded.contains(name) {
                 continue;
             }
             if generated.contains(name) {
@@ -627,17 +641,22 @@ impl FeatureNamesOut for PolynomialFeatures {
                 Ok(())
             },
         )?;
+        let expanded: HashSet<_> = fitted_columns.iter().map(String::as_str).collect();
+        let mut seen: HashSet<_> = names.iter().map(String::as_str).collect();
+        let mut passthrough = Vec::new();
         for name in input_columns {
-            if !fitted_columns.contains(name) {
-                if names.contains(name) {
+            if !expanded.contains(name.as_str()) {
+                if !seen.insert(name.as_str()) {
                     return Err(Error::InvalidInput(format!(
                         "PolynomialFeatures.feature_names_out: column '{name}', passed through \
                          unchanged, collides with a generated column. Rename the input column."
                     )));
                 }
-                names.push(name.clone());
+                passthrough.push(name);
             }
         }
+        drop(seen);
+        names.extend(passthrough.into_iter().cloned());
         Ok(names)
     }
 }
@@ -1122,6 +1141,7 @@ mod tests {
         let mut pf = PolynomialFeatures::builder()
             .degree(2)
             .interaction_only(true)
+            .include_bias(false)
             .max_terms(5)
             .build()
             .unwrap();
@@ -1130,11 +1150,27 @@ mod tests {
         let mut pf = PolynomialFeatures::builder()
             .degree(2)
             .interaction_only(true)
+            .include_bias(false)
             .max_terms(6)
             .build()
             .unwrap();
         pf.fit(three.clone()).unwrap();
         assert_eq!(pf.transform(three).unwrap().width(), 6);
+    }
+
+    /// #543: the builder keeps the documented `include_bias(true)` default, so
+    /// it produces the same columns as `new`.
+    #[test]
+    fn test_builder_default_matches_new() {
+        let df = make_test_df();
+        let mut direct = PolynomialFeatures::new(2).unwrap();
+        let mut built = PolynomialFeatures::builder().degree(2).build().unwrap();
+        direct.fit(df.clone()).unwrap();
+        built.fit(df.clone()).unwrap();
+        let direct_out = direct.transform(df.clone()).unwrap();
+        let built_out = built.transform(df).unwrap();
+        assert!(built_out.column("bias").is_ok());
+        assert_eq!(direct_out.get_column_names(), built_out.get_column_names());
     }
 
     /// #391: `max_terms` can change after `fit`, so `transform` and
