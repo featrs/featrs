@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 /// How a document is split into tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Tokenizer {
     /// Split on Unicode whitespace, keeping every non-empty run as a token
     /// (`str::split_whitespace`). Single-character tokens are kept, unlike
@@ -118,6 +119,7 @@ pub enum Tokenizer {
 /// assert_eq!(counts.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CountVectorizer {
     fitted: bool,
     column: Option<String>,

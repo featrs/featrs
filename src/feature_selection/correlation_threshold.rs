@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 
 /// Method used to measure pairwise feature correlation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CorrelationMethod {
     /// Pearson product-moment correlation coefficient (linear correlation).
     Pearson,
@@ -61,6 +62,7 @@ pub enum CorrelationMethod {
 /// assert_eq!(kept.get_column_names()[0].as_str(), "a");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CorrelationThreshold {
     fitted: bool,
     threshold: f64,

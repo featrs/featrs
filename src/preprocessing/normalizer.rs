@@ -37,6 +37,7 @@ use rayon::prelude::*;
 /// assert_eq!(normalized.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Normalizer {
     fitted: bool,
     norm: Norm,
@@ -44,6 +45,7 @@ pub struct Normalizer {
 
 /// The norm to use for normalization.
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Norm {
     /// L1 norm — sum of absolute values.
     L1,

@@ -110,6 +110,9 @@ jobs:
       - name: Test (quantiles feature)
         run: cargo test --features quantiles --lib streaming
 
+      - name: Test (serde feature)
+        run: cargo test --features serde
+
   build-test-parallel:
     name: Test (parallel feature)
     runs-on: ubuntu-latest

@@ -106,6 +106,7 @@ let scaled = scaler.transform(data)?;
 | `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). Needs Rust 1.95+. |
 | `parallel` | Runs `Normalizer::transform` and `FeatureHasher::transform` on the rayon thread pool. Output is identical to the default build. |
 | `quantiles` | Approximate quantiles from a t-digest, for `OnlineStatistics::new_with_quantiles` and for fitting the quantile-based transformers (`RobustScaler`, `Winsorizer`, `OutlierClipper` IQR, `KBinsDiscretizer` quantile, `QuantileTransformer`, `SimpleImputer` median) in batches. Adds the `tdigest` dependency. |
+| `serde` | `Serialize`/`Deserialize` for every leaf transformer's parameters and finalized fitted state (pickling, saving fitted models); an in-progress `FitPartial` batch fit is not serialized, and the `Auto*` transformers and pipeline/automation types are excluded. Enables `polars/serde`. |
 
 ## Examples
 

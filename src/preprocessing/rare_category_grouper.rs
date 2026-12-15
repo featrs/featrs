@@ -15,6 +15,7 @@ use crate::traits::{Error, Fit, Result, Transform};
 
 /// The threshold that decides which categories are considered rare.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Threshold {
     /// Keep every category that appears at least `n` times.
     ///
@@ -84,6 +85,7 @@ pub enum Threshold {
 /// assert_eq!(grouped.column("city")?.str()?.get(3), Some("Other"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RareCategoryGrouper {
     fitted: bool,
     columns: Vec<String>,

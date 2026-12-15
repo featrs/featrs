@@ -55,6 +55,7 @@ fn column_unique_strings(col: &Column) -> Result<Vec<String>> {
 /// `OneHotEncoder`, a null for the integer encoders) and never trigger an
 /// unseen-category error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HandleUnknown {
     /// Reject unseen categories with [`Error::InvalidInput`], naming the
     /// column and the first offending value (default).
@@ -130,6 +131,7 @@ pub enum HandleUnknown {
 /// assert_eq!(encoded.column("color_red")?.f64()?.get(0), Some(0.0));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OneHotEncoder {
     fitted: bool,
     categories: Option<Vec<OneHotCategory>>,
@@ -138,6 +140,7 @@ pub struct OneHotEncoder {
     max_output_cells: usize,
 }
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct OneHotCategory {
     column: String,
     categories: Vec<String>,
@@ -425,6 +428,7 @@ impl Transform<DataFrame> for OneHotEncoder {
 /// assert_eq!(encoded.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LabelEncoder {
     fitted: bool,
     column: Option<String>,
@@ -601,6 +605,7 @@ impl Transform<DataFrame> for LabelEncoder {
 /// assert_eq!(encoded.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrdinalEncoder {
     fitted: bool,
     categories: Option<Vec<(String, HashMap<String, u32>)>>,
@@ -780,6 +785,7 @@ impl Transform<DataFrame> for OrdinalEncoder {
 /// assert_eq!(encoded.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CountEncoder {
     fitted: bool,
     counts: Option<Vec<(String, HashMap<String, u32>)>>,
@@ -943,6 +949,7 @@ impl Transform<DataFrame> for CountEncoder {
 /// assert_eq!(encoded.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FrequencyEncoder {
     fitted: bool,
     column_names: Option<Vec<String>>,
@@ -1146,6 +1153,7 @@ impl Transform<DataFrame> for FrequencyEncoder {
 /// assert_eq!(encoded.width(), 2);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BinaryEncoder {
     fitted: bool,
     column_names: Option<Vec<String>>,

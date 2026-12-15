@@ -37,6 +37,7 @@ use crate::util::{numeric_f64_columns, replace_f64_column};
 
 /// The logarithmic transformation to apply.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LogMethod {
     /// Natural logarithm `ln(x)`. Requires `x > 0`.
     Ln,
@@ -98,6 +99,7 @@ impl LogMethod {
 /// assert_eq!(result.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LogTransformer {
     fitted: bool,
     columns: Option<Vec<String>>,

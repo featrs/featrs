@@ -18,6 +18,7 @@ use crate::util::{replace_f64_column, require_f64_columns};
 
 /// The target distribution for [`QuantileTransformer`] output.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OutputDistribution {
     /// Values are mapped to ranks in `[0, 1]`, producing a uniform distribution.
     Uniform,
@@ -26,6 +27,7 @@ pub enum OutputDistribution {
 }
 
 /// Per-column quantile reference values learned during `fit`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct QuantileRef {
     name: String,
     references: Vec<f64>,
@@ -54,6 +56,7 @@ struct QuantileRef {
 /// assert_eq!(out.height(), 5);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QuantileTransformer {
     fitted: bool,
     n_quantiles: usize,
@@ -61,6 +64,7 @@ pub struct QuantileTransformer {
     references: Option<Vec<QuantileRef>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
     #[cfg(feature = "quantiles")]
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<QuantilePartial>,
 }
 
