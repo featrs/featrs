@@ -7,9 +7,11 @@
 //! values (e.g. all-`NaN` or all-`±Inf`) are dropped from selection, matching
 //! the crate-wide finite-values-only convention used by the scalers.
 
+use crate::streaming::online_stats::PerColumnOnlineStatistics;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::subset_names;
 use crate::traits::schema::{RequiresSchema, SchemaSpec, validate_schema};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::finite_f64_values;
 use polars::prelude::*;
@@ -48,6 +50,8 @@ pub struct VarianceThreshold {
     fitted: bool,
     threshold: f64,
     selected_columns: Option<Vec<String>>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    partial: Option<PerColumnOnlineStatistics>,
 }
 
 impl VarianceThreshold {
@@ -60,7 +64,24 @@ impl VarianceThreshold {
             fitted: false,
             threshold,
             selected_columns: None,
+            partial: None,
         }
+    }
+
+    /// Whether a column with this finite-value population variance is kept.
+    /// A variance that overflowed is unbounded, so the column is kept.
+    fn retains(&self, var: f64) -> bool {
+        var.is_nan() || var >= self.threshold
+    }
+
+    /// The error for a fit that keeps no column out of `n_columns`.
+    fn nothing_selected(&self, n_columns: usize) -> Error {
+        Error::InvalidInput(format!(
+            "VarianceThreshold: no features meet the variance threshold ({}) \
+             out of {} f64 columns. Try lowering the threshold or checking \
+             that your data has variance.",
+            self.threshold, n_columns
+        ))
     }
 }
 
@@ -74,6 +95,7 @@ impl Fit<DataFrame> for VarianceThreshold {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
+        self.partial = None;
         if x.width() == 0 {
             return Err(Error::InvalidInput(
                 "VarianceThreshold.fit received a DataFrame with 0 columns. \
@@ -110,30 +132,82 @@ impl Fit<DataFrame> for VarianceThreshold {
                 ))
             })?;
             let finite = finite_f64_values(ca, "VarianceThreshold")?;
-            let Some(var) = finite.var(0) else {
+            let Some(var) = population_variance(&finite) else {
                 continue;
             };
             // A finite column whose sum overflows f64 yields a non-finite
             // variance; treat an overflowed variance as unbounded so the
             // column is retained, as it was before the kernel switch.
-            if var.is_nan() || var >= self.threshold {
+            if self.retains(var) {
                 selected.push(name);
             }
         }
 
         if selected.is_empty() {
-            return Err(Error::InvalidInput(format!(
-                "VarianceThreshold: no features meet the variance threshold ({}) \
-                 out of {} f64 columns. Try lowering the threshold or checking \
-                 that your data has variance.",
-                self.threshold,
-                x.get_column_names().len()
-            )));
+            let n_f64 = x
+                .columns()
+                .iter()
+                .filter(|c| c.dtype() == &DataType::Float64)
+                .count();
+            return Err(self.nothing_selected(n_f64));
         }
 
         self.selected_columns = Some(selected);
         self.fitted = true;
         Ok(())
+    }
+}
+
+/// Batched fit: the running population variance of each column's finite
+/// values selects the same columns `fit` selects on the concatenated
+/// batches. The variances agree up to rounding, so a column whose variance
+/// is within rounding of the threshold can fall on either side.
+impl FitPartial<DataFrame> for VarianceThreshold {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.partial
+            .get_or_insert_with(PerColumnOnlineStatistics::new)
+            .add_batch(&x, "VarianceThreshold.partial_fit")?;
+        self.fitted = false;
+        self.selected_columns = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.fitted = false;
+        self.selected_columns = None;
+        let stats = self
+            .partial
+            .as_ref()
+            .filter(|stats| stats.is_started())
+            .ok_or_else(|| {
+                Error::InvalidInput(
+                    "VarianceThreshold.finalize_fit: no batch with rows was passed to \
+                     partial_fit."
+                        .into(),
+                )
+            })?;
+        // A column with no finite value has no variance and is dropped, as in
+        // `fit`.
+        let selected: Vec<String> = stats
+            .iter()
+            .filter(|(_, col)| col.count() > 0 && self.retains(col.population_variance()))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        if selected.is_empty() {
+            return Err(self.nothing_selected(stats.iter().count()));
+        }
+        self.selected_columns = Some(selected);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.fitted = false;
+        self.selected_columns = None;
+        self.partial = None;
     }
 }
 
@@ -187,6 +261,50 @@ impl FeatureNamesOut for VarianceThreshold {
             input_columns,
         )
     }
+}
+
+/// Population variance of the finite values in `ca`, or `None` when it holds
+/// no values.
+///
+/// The values are first shifted by the first finite value and only then are
+/// their deviations from the mean squared. For a column like
+/// `[offset, offset + 1]` with a huge common offset the shift is exact, so the
+/// small spread survives, whereas the one-pass `E[x^2] - E[x]^2` form cancels
+/// it away and can report a variance of zero. Both the mean and the sum of
+/// squared deviations use Neumaier-compensated summation, so a large number of
+/// terms does not accumulate rounding either.
+fn population_variance(ca: &ChunkedArray<Float64Type>) -> Option<f64> {
+    let mut values = ca.iter().flatten();
+    let origin = values.next()?;
+    let shifted: Vec<f64> = std::iter::once(0.0)
+        .chain(values.map(|v| v - origin))
+        .collect();
+    // Count the values actually shifted in, not `ca.len()`: `flatten()`
+    // skips any nulls, so the two differ if a null ever reaches here.
+    let n = shifted.len();
+
+    let mean = compensated_sum(shifted.iter().copied()) / n as f64;
+    let squared_deviations = shifted.iter().map(|v| {
+        let d = v - mean;
+        d * d
+    });
+    Some(compensated_sum(squared_deviations) / n as f64)
+}
+
+/// Neumaier-compensated sum of `values`.
+fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut compensation = 0.0_f64;
+    for v in values {
+        let t = sum + v;
+        if sum.abs() >= v.abs() {
+            compensation += (sum - t) + v;
+        } else {
+            compensation += (v - t) + sum;
+        }
+        sum = t;
+    }
+    sum + compensation
 }
 
 #[cfg(test)]
@@ -307,6 +425,88 @@ mod tests {
         let result = vt.transform(df).unwrap();
 
         assert_eq!(result.get_column_names(), &["huge"]);
+    }
+
+    /// The two observations of `a` are one unit apart, so their population
+    /// variance is 0.25. A huge but exactly representable common offset must
+    /// not erase that spread, in either order, and a threshold below 0.25 must
+    /// still keep the column.
+    #[test]
+    fn test_variance_threshold_common_offset_keeps_real_spread() {
+        let offset = 4503599627370496.0_f64;
+        for pair in [[offset, offset + 1.0], [offset + 1.0, offset]] {
+            let x = DataFrame::new(
+                2,
+                vec![
+                    Column::from(Series::new("a".into(), &pair)),
+                    Column::from(Series::new("b".into(), &[0.0_f64, 2.0])),
+                ],
+            )
+            .unwrap();
+
+            let mut vt = VarianceThreshold::new(0.4);
+            vt.fit(x.clone()).unwrap();
+            let out = vt.transform(x).unwrap();
+            assert_eq!(out.get_column_names(), ["b"], "pair {pair:?}");
+
+            let mut below = VarianceThreshold::new(0.24);
+            let single =
+                DataFrame::new(2, vec![Column::from(Series::new("a".into(), &pair))]).unwrap();
+            below.fit(single.clone()).unwrap();
+            let kept = below.transform(single).unwrap();
+            assert_eq!(kept.get_column_names(), ["a"], "pair {pair:?}");
+        }
+    }
+
+    #[test]
+    fn test_variance_threshold_one_row_at_zero() {
+        // A single finite value has population variance 0.0, so at threshold 0.0
+        // it is retained (variance >= threshold -> 0.0 >= 0.0 -> true -> keep).
+        let col = Column::from(Series::new("x".into(), &[7.0_f64]));
+        let df = DataFrame::new(1, vec![col]).unwrap();
+
+        let mut vt = VarianceThreshold::new(0.0);
+        vt.fit(df.clone()).unwrap();
+        let result = vt.transform(df).unwrap();
+
+        assert_eq!(result.width(), 1);
+        assert_eq!(result.get_column_names()[0].as_str(), "x");
+    }
+
+    #[test]
+    fn test_variance_threshold_one_finite_after_filter() {
+        // Column with one finite value after null/non-finite filtering at threshold 0.0.
+        // The column [1.0, null, NaN, inf] has finite values [1.0] -> variance = 0.0 -> retained at threshold 0.0.
+        let col = Column::from(Series::new(
+            "single_finite".into(),
+            &[Some(1.0f64), None, Some(f64::NAN), Some(f64::INFINITY)],
+        ));
+        let df = DataFrame::new(4, vec![col]).unwrap();
+
+        let mut vt = VarianceThreshold::new(0.0);
+        vt.fit(df.clone()).unwrap();
+        let result = vt.transform(df).unwrap();
+
+        assert_eq!(result.width(), 1);
+        assert_eq!(result.get_column_names()[0].as_str(), "single_finite");
+    }
+
+    #[test]
+    fn test_variance_threshold_one_finite_at_positive_threshold_dropped() {
+        // Same column but at positive threshold: variance 0.0 < threshold -> dropped,
+        // and fit returns Err because no features meet the threshold.
+        let col = Column::from(Series::new(
+            "single_finite".into(),
+            &[Some(1.0f64), None, Some(f64::NAN), Some(f64::INFINITY)],
+        ));
+        let df = DataFrame::new(4, vec![col]).unwrap();
+
+        let mut vt = VarianceThreshold::new(0.1);
+        let err = vt.fit(df).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no features meet the variance threshold")
+        );
     }
 
     #[test]

@@ -8,8 +8,10 @@
 //! target value prevents target leakage into the training features, which
 //! dramatically reduces overfitting compared to plain target encoding.
 
+use crate::streaming::string_columns::{StringColumns, target_values};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::identity_names;
+use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashMap;
@@ -136,6 +138,36 @@ pub struct LeaveOneOutEncoder {
     /// The training frame with fitted columns replaced by their per-row
     /// leave-one-out `Float64` encodings.
     training_loo: Option<DataFrame>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    partial: Option<PartialFit>,
+}
+
+/// The running target statistics of a batched fit: a running mean and count
+/// of the usable targets, `(mean, n)`, as `fit` accumulates them.
+struct PartialFit {
+    columns: StringColumns,
+    /// The usable targets of every row.
+    global: (f64, u64),
+    /// One map per tracked column, in the same order: the usable targets of
+    /// each category.
+    stats: Vec<HashMap<String, (f64, u64)>>,
+}
+
+impl PartialFit {
+    fn new(columns: StringColumns) -> Self {
+        let stats = columns.names().iter().map(|_| HashMap::new()).collect();
+        Self {
+            columns,
+            global: (0.0, 0),
+            stats,
+        }
+    }
+}
+
+/// Add a usable target to a running `(mean, n)`.
+fn push_running_mean((mean, n): &mut (f64, u64), value: f64) {
+    *n += 1;
+    *mean += scaled_difference(value, *mean, *n as f64);
 }
 
 impl LeaveOneOutEncoder {
@@ -152,6 +184,7 @@ impl LeaveOneOutEncoder {
             global_mean: None,
             training_source: None,
             training_loo: None,
+            partial: None,
         }
     }
 
@@ -161,9 +194,93 @@ impl LeaveOneOutEncoder {
     /// encoding closer to the prior (see the type docs); `0.0` disables smoothing
     /// (pure per-category leave-one-out means). Invalid values are rejected at
     /// [`fit`](FitSupervised::fit) time with [`Error::InvalidInput`].
+    ///
+    /// Calling this after `fit` clears the fitted state, so the encoder must
+    /// be refit before `transform`. A batched fit in progress keeps its
+    /// batches, and the next `finalize_fit` uses the new setting.
     pub fn alpha(mut self, a: f64) -> Self {
         self.alpha = a;
+        self.clear_fitted();
         self
+    }
+
+    /// Drop the fitted parameters but keep a batched fit in progress. Its
+    /// running statistics do not depend on `alpha`.
+    fn clear_fitted(&mut self) {
+        self.fitted = false;
+        self.column_names = None;
+        self.encodings = None;
+        self.global_mean = None;
+        self.training_source = None;
+        self.training_loo = None;
+    }
+
+    fn check_alpha(&self) -> Result<()> {
+        if !self.alpha.is_finite() || self.alpha < 0.0 {
+            return Err(Error::InvalidInput(format!(
+                "LeaveOneOutEncoder: invalid smoothing alpha {}. \
+                 Alpha must be finite and >= 0.",
+                self.alpha
+            )));
+        }
+        Ok(())
+    }
+
+    /// The finite global target mean, or the error `fit` and `finalize_fit`
+    /// return for a target with no usable value or a non-finite mean. `who`
+    /// names the caller in error messages.
+    fn checked_global_mean(who: &str, mean: f64, n: u64) -> Result<f64> {
+        if n == 0 {
+            return Err(Error::InvalidInput(format!(
+                "{who}: target column contains no non-null, non-NaN values. \
+                 Provide a target with at least one usable value."
+            )));
+        }
+        if !mean.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "{who}: target values accumulate to a non-finite global mean. \
+                 Scale the target values before fitting."
+            )));
+        }
+        Ok(mean)
+    }
+
+    /// The full-sample encoding of every category of one column, smoothed
+    /// toward the global mean. `who` names the caller in error messages.
+    fn category_mapping(
+        &self,
+        who: &str,
+        name: &str,
+        stats: &HashMap<String, (f64, u64)>,
+        global_mean: f64,
+    ) -> Result<HashMap<String, f64>> {
+        stats
+            .iter()
+            .map(|(c, (mean, n))| {
+                // encoded = (n * mean + alpha * global_mean) / (n + alpha),
+                // expressed as a convex combination. The prior weight is
+                // computed directly (not as `1.0 - w`) so a tiny alpha is
+                // not rounded away when `w` rounds to 1.0.
+                let w = *n as f64 / (*n as f64 + self.alpha);
+                let encoded = w * mean + (self.alpha / (*n as f64 + self.alpha)) * global_mean;
+                // When `n + alpha` rounds to `n` (e.g. n = 1, alpha =
+                // 1e-16) the two weights round to a sum slightly above 1,
+                // so the blend can round past f64::MAX even though both
+                // inputs are finite. The exact blend is a convex
+                // combination of the inputs, so bound it to their finite
+                // range instead of rejecting finite targets.
+                let encoded = encoded.clamp(mean.min(global_mean), mean.max(global_mean));
+                if encoded.is_finite() {
+                    Ok((c.clone(), encoded))
+                } else {
+                    Err(Error::InvalidInput(format!(
+                        "{who}: column '{name}' would encode to a \
+                         non-finite value for category '{c}' (n = {n}). Target values \
+                         or alpha are too large; scale the target or reduce alpha."
+                    )))
+                }
+            })
+            .collect()
     }
 
     /// Encode data with the full-sample per-category target means, opting in
@@ -356,20 +473,10 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
         // Reset any previously learned state so a failed re-fit cannot leave
         // stale mappings behind.
-        self.fitted = false;
-        self.column_names = None;
-        self.encodings = None;
-        self.global_mean = None;
-        self.training_source = None;
-        self.training_loo = None;
+        self.clear_fitted();
+        self.partial = None;
 
-        if !self.alpha.is_finite() || self.alpha < 0.0 {
-            return Err(Error::InvalidInput(format!(
-                "LeaveOneOutEncoder: invalid smoothing alpha {}. \
-                 Alpha must be finite and >= 0.",
-                self.alpha
-            )));
-        }
+        self.check_alpha()?;
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -419,20 +526,8 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                 global_mean += scaled_difference(v, global_mean, global_n as f64);
             }
         }
-        if global_n == 0 {
-            return Err(Error::InvalidInput(
-                "LeaveOneOutEncoder.fit: target column contains no non-null, non-NaN values. \
-                 Provide a target with at least one usable value."
-                    .into(),
-            ));
-        }
-        if !global_mean.is_finite() {
-            return Err(Error::InvalidInput(
-                "LeaveOneOutEncoder.fit: target values accumulate to a non-finite global mean. \
-                 Scale the target values before fitting."
-                    .into(),
-            ));
-        }
+        let global_mean =
+            Self::checked_global_mean("LeaveOneOutEncoder.fit", global_mean, global_n)?;
 
         // Per-row prior for the training encodings: the mean of the OTHER usable
         // targets. `None` marks the only usable target, for which no prior free
@@ -485,27 +580,8 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // A String column with no usable (finite, non-null) target rows
             // still gets registered with an empty mapping so its output is
             // consistently `Float64` (non-null values -> global mean).
-            let mapping: HashMap<String, f64> = stats
-                .iter()
-                .map(|(c, (mean, n))| {
-                    // encoded = (n * mean + alpha * global_mean) / (n + alpha),
-                    // expressed as a convex combination. The prior weight is
-                    // computed directly (not as `1.0 - w`) so a tiny alpha is
-                    // not rounded away when `w` rounds to 1.0.
-                    let w = *n as f64 / (*n as f64 + self.alpha);
-                    let encoded = w * mean + (self.alpha / (*n as f64 + self.alpha)) * global_mean;
-                    // When `n + alpha` rounds to `n` (e.g. n = 1, alpha =
-                    // 1e-16) the two weights round to a sum slightly above 1,
-                    // so the blend can round past f64::MAX even though both
-                    // inputs are finite. The exact blend is a convex
-                    // combination of the inputs, so bound it to their finite
-                    // range instead of rejecting finite targets.
-                    Ok((
-                        c.clone(),
-                        encoded.clamp(mean.min(global_mean), mean.max(global_mean)),
-                    ))
-                })
-                .collect::<Result<HashMap<String, f64>>>()?;
+            let mapping =
+                self.category_mapping("LeaveOneOutEncoder.fit", &name, &stats, global_mean)?;
 
             // Per-row leave-one-out encodings for the training data: exclude
             // each row's own target value (if usable) from its category's
@@ -589,6 +665,114 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
     }
 }
 
+/// Batched fit on `(features, target)` batches: the running mean and count of
+/// the usable targets of each category, and of the whole target, are the
+/// statistics `fit` accumulates over the concatenated batches, with the same
+/// smoothing, the same handling of null categories, null and non-finite
+/// targets, and the same checks. Fed the batches in the order of the rows, the
+/// running means are the same sequence of updates as `fit`'s, so the
+/// full-sample encodings match bit for bit. Fed in another order they match up
+/// to rounding.
+///
+/// The memory is one entry per distinct category of every `String` column,
+/// plus a fixed amount per column.
+///
+/// The result differs from `fit` in these ways:
+///
+/// * A batched fit does not keep the rows, so it has no training frame and
+///   no per-row leave-one-out encodings.
+///   [`transform`](Transform::transform) returns [`Error::InvalidInput`], and
+///   [`transform_unseen`](LeaveOneOutEncoder::transform_unseen) encodes with
+///   the full-sample category means, the same as after `fit`.
+/// * An invalid `alpha`, and a target that is not a single `Float64` column
+///   with one row per feature row, are rejected by `partial_fit` instead of
+///   `finalize_fit`, and so are batches that differ from the first.
+///
+/// The first batch with rows fixes the `String` columns, which every later
+/// batch must hold. The target may be named differently in each batch.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut enc = LeaveOneOutEncoder::new();
+/// enc.partial_fit((df!("cat" => ["a", "b"])?, df!("y" => [1.0, 0.0])?))?;
+/// enc.partial_fit((df!("cat" => ["a", "b"])?, df!("y" => [3.0, 2.0])?))?;
+/// enc.finalize_fit()?;
+///
+/// let out = enc.transform_unseen(df!("cat" => ["a", "b", "new"])?)?;
+/// let encoded: Vec<_> = out.column("cat")?.f64()?.into_no_null_iter().collect();
+/// assert_eq!(encoded, [2.0, 1.0, 1.5]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl FitPartial<(DataFrame, DataFrame)> for LeaveOneOutEncoder {
+    fn partial_fit(&mut self, (x, y): (DataFrame, DataFrame)) -> Result<()> {
+        const WHO: &str = "LeaveOneOutEncoder.partial_fit";
+        self.check_alpha()?;
+        if x.height() == 0 && y.height() == 0 {
+            return Ok(());
+        }
+        let targets = target_values(&y, x.height(), WHO)?;
+        let state = match self.partial.as_mut() {
+            Some(state) => state,
+            None => self
+                .partial
+                .insert(PartialFit::new(StringColumns::from_first_batch(&x, WHO)?)),
+        };
+        // Select before updating: a rejected batch must leave the statistics
+        // untouched.
+        let selected = state.columns.select(&x, WHO)?;
+
+        for value in targets.iter().flatten().filter(|v| v.is_finite()) {
+            push_running_mean(&mut state.global, value);
+        }
+        for (ca, stats) in selected.iter().zip(&mut state.stats) {
+            for (cat, value) in ca.iter().zip(targets.iter()) {
+                let (Some(cat), Some(value)) = (cat, value) else {
+                    continue;
+                };
+                if !value.is_finite() {
+                    continue;
+                }
+                match stats.get_mut(cat) {
+                    Some(category) => push_running_mean(category, value),
+                    None => push_running_mean(stats.entry(cat.to_owned()).or_default(), value),
+                }
+            }
+        }
+        self.clear_fitted();
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        const WHO: &str = "LeaveOneOutEncoder.finalize_fit";
+        self.clear_fitted();
+        self.check_alpha()?;
+        let state = self.partial.as_ref().ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{WHO}: no batch with rows was passed to partial_fit."
+            ))
+        })?;
+        let global_mean = Self::checked_global_mean(WHO, state.global.0, state.global.1)?;
+        let names = state.columns.names();
+        let encodings = names
+            .iter()
+            .zip(&state.stats)
+            .map(|(name, stats)| self.category_mapping(WHO, name, stats, global_mean))
+            .collect::<Result<Vec<_>>>()?;
+        self.column_names = Some(names.to_vec());
+        self.encodings = Some(encodings);
+        self.global_mean = Some(global_mean);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.clear_fitted();
+        self.partial = None;
+    }
+}
+
 impl Transform<DataFrame> for LeaveOneOutEncoder {
     type Output = DataFrame;
 
@@ -597,6 +781,15 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             return Err(Error::NotFitted(
                 "LeaveOneOutEncoder has not been fitted. \
                  Call .fit(x, y) before .transform()."
+                    .into(),
+            ));
+        }
+        if self.training_source.is_none() {
+            // Only a batched fit leaves a fitted encoder without its rows.
+            return Err(Error::InvalidInput(
+                "LeaveOneOutEncoder.transform: the encoder was fitted in batches, so the \
+                 training rows were not kept and there are no leave-one-out encodings. \
+                 Call .transform_unseen(x) to encode with full-sample per-category means."
                     .into(),
             ));
         }
@@ -676,13 +869,14 @@ impl FeatureNamesOut for LeaveOneOutEncoder {
     /// different column set is an [`Error::InvalidInput`].
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         let names = identity_names(self.fitted, "LeaveOneOutEncoder", input_columns)?;
-        let training_source = self.training_source.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "LeaveOneOutEncoder has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let Some(training_source) = self.training_source.as_ref() else {
+            // A batched fit keeps no training frame. Its encoder rewrites the
+            // fitted columns of any frame that holds them, in `transform_unseen`.
+            if let Some(column_names) = &self.column_names {
+                ensure_required_present(input_columns, column_names, "LeaveOneOutEncoder")?;
+            }
+            return Ok(names);
+        };
         let trained: Vec<String> = training_source
             .get_column_names()
             .iter()

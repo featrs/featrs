@@ -1,5 +1,6 @@
 //! Integration tests: lazy transforms must collect to the eager results.
 
+use approx::assert_relative_eq;
 use featrs::pipeline::{DataFrameTransformer, LazyPipeline, LazyTransformer, Pipeline};
 use featrs::prelude::{Binarizer, LogMethod, LogTransformer, MinMaxScaler, StandardScaler};
 use featrs::traits::{Error, FeatureNamesOut, Fit, FitLazy, Transform, TransformLazy};
@@ -71,6 +72,62 @@ fn min_max_scaler_lazy_matches_eager() {
     let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
     assert_frames_close(&lazy, &eager, TOL);
     assert_eq!(lazy.column("n").unwrap().dtype(), &DataType::Int64);
+}
+
+/// Regression for #496: a fitted `Float64` column literally named `*` must be
+/// read as that column, not expanded by Polars' wildcard selector.
+#[test]
+fn min_max_scaler_literal_star_column_matches_eager() {
+    let df = frame(vec![
+        Column::from(Series::new("*".into(), &[2.0_f64, 4.0])),
+        Column::from(Series::new("id".into(), &[3_i32, 6])),
+    ]);
+    let mut scaler = MinMaxScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let eager = scaler.transform(df.clone()).unwrap();
+    let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
+
+    assert_frames_close(&lazy, &eager, TOL);
+    assert_eq!(lazy.get_column_names(), vec!["*", "id"]);
+    assert_eq!(lazy.column("id").unwrap().dtype(), &DataType::Int32);
+    assert_relative_eq!(
+        lazy.column("*").unwrap().f64().unwrap().get(1).unwrap(),
+        1.0,
+        epsilon = TOL
+    );
+}
+
+/// Regression for #496: the same literal-name path must hold for the other
+/// fitted scaler, and an anchored-regex-shaped name is also a plain key.
+#[test]
+fn standard_scaler_literal_pattern_names_match_eager() {
+    let df = frame(vec![
+        Column::from(Series::new("^value$".into(), &[1.0_f64, 3.0])),
+        Column::from(Series::new("id".into(), &[2_i64, 4])),
+    ]);
+    let mut scaler = StandardScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let eager = scaler.transform(df.clone()).unwrap();
+    let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
+
+    assert_frames_close(&lazy, &eager, TOL);
+    assert_eq!(lazy.get_column_names(), vec!["^value$", "id"]);
+}
+
+/// Control for #496: the Polars wildcard selector still expands every column,
+/// and an ordinary fitted name still round-trips through the lazy path.
+#[test]
+fn wildcard_selector_and_ordinary_names_unaffected() {
+    let df = sample_frame();
+
+    let every = df.clone().lazy().select([col("*")]).collect().unwrap();
+    assert_eq!(every.get_column_names(), df.get_column_names());
+
+    let mut scaler = MinMaxScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let eager = scaler.transform(df.clone()).unwrap();
+    let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
+    assert_frames_close(&lazy, &eager, TOL);
 }
 
 #[test]
