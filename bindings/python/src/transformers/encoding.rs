@@ -3,11 +3,6 @@
 //! `BinaryEncoder`, `TargetEncoder`, `LeaveOneOutEncoder`, `FeatureHasher`,
 //! `RareCategoryGrouper` and `StringCleaner`.
 
-// `native_transformer!` with `inverse: no` leaves the `py` argument of the
-// generated `inverse_transform` unused (its `__inverse!(no, ..)` arm discards
-// `$lock` and `$x` but not `$py`). Remove once native.rs discards `$py` too.
-#![allow(unused_variables)]
-
 use featrs::traits::Fit;
 use featrs::{HandleUnknown, Threshold};
 use polars::prelude::{Column, DataFrame, NamedFrom, Series};
@@ -66,8 +61,7 @@ native_transformer! {
     class OneHotEncoder(featrs::OneHotEncoder) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (handle_unknown = "error".to_owned(), drop_first = false, max_output_cells = None))]
         fn new(
             handle_unknown: String,
@@ -90,8 +84,7 @@ native_transformer! {
     class LabelEncoder(featrs::LabelEncoder) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (handle_unknown = "error".to_owned()))]
         fn new(handle_unknown: String) -> PyResult<featrs::LabelEncoder> {
             Ok(featrs::LabelEncoder::new().handle_unknown(self::handle_unknown(&handle_unknown)?))
@@ -104,8 +97,7 @@ native_transformer! {
     class OrdinalEncoder(featrs::OrdinalEncoder) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (handle_unknown = "error".to_owned()))]
         fn new(handle_unknown: String) -> PyResult<featrs::OrdinalEncoder> {
             Ok(featrs::OrdinalEncoder::new().handle_unknown(self::handle_unknown(&handle_unknown)?))
@@ -118,8 +110,7 @@ native_transformer! {
     class CountEncoder(featrs::CountEncoder) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = ())]
         fn new() -> PyResult<featrs::CountEncoder> {
             Ok(featrs::CountEncoder::new())
@@ -132,8 +123,7 @@ native_transformer! {
     class FrequencyEncoder(featrs::FrequencyEncoder) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = ())]
         fn new() -> PyResult<featrs::FrequencyEncoder> {
             Ok(featrs::FrequencyEncoder::new())
@@ -146,8 +136,7 @@ native_transformer! {
     class BinaryEncoder(featrs::BinaryEncoder) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = ())]
         fn new() -> PyResult<featrs::BinaryEncoder> {
             Ok(featrs::BinaryEncoder::new())
@@ -160,8 +149,7 @@ native_transformer! {
     class TargetEncoder(featrs::TargetEncoder) {
         kind: supervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (smooth = 1.0))]
         fn new(smooth: f64) -> PyResult<featrs::TargetEncoder> {
             Ok(featrs::TargetEncoder::new().alpha(smoothing("smooth", smooth)?))
@@ -174,8 +162,7 @@ native_transformer! {
     class LeaveOneOutEncoder(featrs::LeaveOneOutEncoder) {
         kind: supervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (alpha = 0.0))]
         fn new(alpha: f64) -> PyResult<featrs::LeaveOneOutEncoder> {
             Ok(featrs::LeaveOneOutEncoder::new().alpha(smoothing("alpha", alpha)?))
@@ -195,8 +182,7 @@ native_transformer! {
     class FeatureHasher(featrs::FeatureHasher) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (columns, n_features = 1024, field_aware = false, max_output_cells = None))]
         fn new(
             columns: Vec<String>,
@@ -222,8 +208,7 @@ native_transformer! {
     class RareCategoryGrouper(featrs::RareCategoryGrouper) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (
             columns,
             min_count = None,
@@ -278,8 +263,7 @@ native_transformer! {
     class StringCleaner(featrs::StringCleaner) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (
             columns,
             trim = false,

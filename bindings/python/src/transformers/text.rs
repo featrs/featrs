@@ -1,11 +1,6 @@
 //! Text vectorizers: `CharacterNGramVectorizer`, `CountVectorizer`,
 //! `TFIDFVectorizer`.
 
-// `native_transformer!` with `inverse: no` leaves the `py` argument of the
-// generated `inverse_transform` unused (its `__inverse!(no, ..)` arm discards
-// `$lock` and `$x` but not `$py`). Remove once native.rs discards `$py` too.
-#![allow(unused_variables)]
-
 use featrs::traits::Fit;
 use featrs::{Analyzer, IDFWeighting, NormMethod, TfWeighting, Tokenizer};
 use pyo3::prelude::*;
@@ -74,8 +69,7 @@ native_transformer! {
     class CharacterNGramVectorizer(featrs::CharacterNGramVectorizer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (
             column = None,
             analyzer = "char".to_owned(),
@@ -142,8 +136,7 @@ native_transformer! {
     class CountVectorizer(featrs::CountVectorizer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (
             column = None,
             token_pattern = None,
@@ -208,8 +201,7 @@ native_transformer! {
     class TFIDFVectorizer(featrs::TFIDFVectorizer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (
             column = None,
             token_pattern = None,

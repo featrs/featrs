@@ -47,6 +47,27 @@ fn write<T>(lock: &RwLock<T>) -> CallResult<RwLockWriteGuard<'_, T>> {
     lock.write().map_err(|_| poisoned())
 }
 
+/// Wrap a result frame for the trip back to Python.
+///
+/// pyo3-polars converts the frame after the call returns, outside
+/// [`guarded`], and panics on a column name holding a NUL byte (a C string
+/// cannot). Such names can come from data (e.g. a one-hot category), so they
+/// are rejected here as invalid input instead.
+fn output(df: DataFrame) -> CallResult<PyDataFrame> {
+    if let Some(name) = df
+        .get_column_names()
+        .into_iter()
+        .find(|name| name.contains('\0'))
+    {
+        return Err(CallError::Featrs(featrs::Error::InvalidInput(format!(
+            "output column name {:?} contains a NUL byte, which Python Polars cannot \
+             represent; remove NUL characters from the input values first",
+            name.as_str()
+        ))));
+    }
+    Ok(PyDataFrame(df))
+}
+
 /// `Fit::fit` with the GIL released.
 pub fn fit<T>(py: Python<'_>, lock: &RwLock<T>, x: DataFrame) -> PyResult<()>
 where
@@ -73,7 +94,7 @@ pub fn transform<T>(py: Python<'_>, lock: &RwLock<T>, x: DataFrame) -> PyResult<
 where
     T: Transform<DataFrame, Output = DataFrame> + Send + Sync,
 {
-    run(py, || Ok(PyDataFrame(read(lock)?.transform(x)?)))
+    run(py, || output(read(lock)?.transform(x)?))
 }
 
 /// `fit` then `transform` under one write lock.
@@ -86,7 +107,7 @@ where
     run(py, || {
         let mut guard = write(lock)?;
         guard.fit(x.clone())?;
-        Ok(PyDataFrame(guard.transform(x)?))
+        output(guard.transform(x)?)
     })
 }
 
@@ -106,7 +127,7 @@ where
     run(py, || {
         let mut guard = write(lock)?;
         FitSupervised::fit(&mut *guard, x.clone(), y)?;
-        Ok(PyDataFrame(guard.transform(x)?))
+        output(guard.transform(x)?)
     })
 }
 
@@ -115,7 +136,7 @@ pub fn inverse_transform<T>(py: Python<'_>, lock: &RwLock<T>, x: DataFrame) -> P
 where
     T: InverseTransform<DataFrame, Output = DataFrame> + Send + Sync,
 {
-    run(py, || Ok(PyDataFrame(read(lock)?.inverse_transform(x)?)))
+    run(py, || output(read(lock)?.inverse_transform(x)?))
 }
 
 /// `FeatureNamesOut::feature_names_out`.

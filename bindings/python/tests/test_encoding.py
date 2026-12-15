@@ -612,19 +612,16 @@ def test_refit_with_different_data_and_params() -> None:
     assert first["c"][0] == pytest.approx(0.25)
 
 
-@pytest.mark.xfail(
-    raises=BaseException,
-    strict=True,
-    reason=(
-        "shared infrastructure: OneHotEncoder names its output '{column}_{category}', and a "
-        "name containing NUL makes pyo3-polars' Arrow export panic (CString::new(..).unwrap()) "
-        "while converting the result, outside native.rs' panic guard, so it surfaces as "
-        "pyo3's PanicException instead of InvalidInputError"
-    ),
-)
 def test_nul_in_generated_column_name() -> None:
-    with pytest.raises(InvalidInputError):
-        featrs.OneHotEncoder().fit_transform(pl.DataFrame({"c": ["a\x00b"]}))
+    # OneHotEncoder names its output '{column}_{category}'. Python Polars
+    # cannot take a column name with NUL through the Arrow C interface, so the
+    # bindings reject it as invalid input rather than letting the export panic.
+    df = pl.DataFrame({"c": ["a\x00b"]})
+    with pytest.raises(InvalidInputError, match="NUL byte"):
+        featrs.OneHotEncoder().fit_transform(df)
+    est = featrs.OneHotEncoder().fit(df)
+    with pytest.raises(InvalidInputError, match="NUL byte"):
+        est.transform(df)
 
 
 def test_nul_inside_values_is_fine() -> None:
