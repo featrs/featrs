@@ -313,9 +313,8 @@ impl Pipeline {
 }
 
 /// Shared empty-frame policy for the composition layer: `Pipeline`,
-/// `ColumnTransformer`, `ConditionalPipeline`, and `CachedPipeline` reject a
-/// frame with 0 rows in both `fit` and `transform`; [`FeatureUnion`] rejects
-/// one at `fit` only. `fit` checks the row count before the column count,
+/// `ColumnTransformer`, `ConditionalPipeline`, `CachedPipeline`, and
+/// [`FeatureUnion`] reject a frame with 0 rows in both `fit` and `transform`. `fit` checks the row count before the column count,
 /// because `DataFrame::empty()` is 0x0. `fit` additionally rejects a 0-column
 /// frame where it can produce no output.
 pub(crate) fn ensure_non_empty_rows(x: &DataFrame, who: &str) -> Result<()> {
