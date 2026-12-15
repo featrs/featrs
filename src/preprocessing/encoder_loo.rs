@@ -384,12 +384,6 @@ impl Default for LeaveOneOutEncoder {
 }
 
 /// Compute `(a - b) / n` for finite `a` and `b` without overflowing.
-///
-/// Retained for numerical-stability tests and local arithmetic where a
-/// difference of two means is needed. The encoder's fitted means use
-/// compensated sums instead of incremental updates so the result does not
-/// depend on row order.
-#[cfg(test)]
 fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
     let direct = (a - b) / n;
     if direct.is_finite() {
