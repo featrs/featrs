@@ -1006,7 +1006,27 @@ impl Fit<DataFrame> for AutoPipeline {
             .collect();
 
         let mut pipeline = self.assemble(&features, y.as_ref(), classification)?;
+        let feature_names: Vec<String> = self
+            .feature_schema
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         pipeline.fit(features)?;
+        // `Pipeline::fit` never transforms its last step, and the column
+        // transformer only rejects colliding output names (an input column
+        // named like a generated one, e.g. `color_red`) when it builds its
+        // output. Plan the names now, so a plan whose `transform` would always
+        // fail is rejected here.
+        if let Err(e) = pipeline.feature_names_out(&feature_names) {
+            self.feature_schema.clear();
+            return Err(match e {
+                Error::InvalidInput(msg) => Error::InvalidInput(format!(
+                    "AutoPipeline.fit: the fitted plan cannot produce its output: {msg} \
+                     Rename the input column that collides with a generated name."
+                )),
+                other => other,
+            });
+        }
         self.inner = Some(pipeline);
         self.fitted = true;
         Ok(())
@@ -1374,6 +1394,43 @@ mod tests {
 
     /// #404: the pipeline forwards its one-hot budget to the automatic encoder,
     /// and the default budget leaves a small output unchanged.
+    /// #614: an input column named like a generated output column makes every
+    /// `transform` fail, so `fit` rejects the plan instead of succeeding.
+    #[test]
+    fn fit_rejects_a_plan_whose_output_names_collide() {
+        // One-hot output `color_red` next to an input column `color_red`.
+        let one_hot = frame(vec![
+            str_column("color", &["red", "blue", "red", "blue"]),
+            f64_column("color_red", &[0.5, 1.5, 2.5, 3.5]),
+        ]);
+        // Hashed output `hashed_0` next to an input column `hashed_0`.
+        let hashed = frame(vec![
+            str_column("user", &["a", "b", "c", "d"]),
+            f64_column("hashed_0", &[0.5, 1.5, 2.5, 3.5]),
+        ]);
+        let configs = [
+            AutoPipelineConfig::default(),
+            AutoPipelineConfig::default()
+                .cat_threshold(2)
+                .hash_buckets(3),
+        ];
+        for (x, config, name) in [
+            (one_hot, configs[0].clone(), "color_red"),
+            (hashed, configs[1].clone(), "hashed_0"),
+        ] {
+            let mut pipeline = AutoPipeline::new(config);
+            let err = pipeline.fit(x.clone()).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput(m) if m.contains(name)),
+                "{name}: {err:?}"
+            );
+            assert!(matches!(
+                pipeline.transform(x).unwrap_err(),
+                Error::NotFitted(_)
+            ));
+        }
+    }
+
     #[test]
     fn max_output_cells_budget_is_forwarded_to_the_feature_hasher() {
         // #613: 4 distinct values over cat_threshold(2) are hashed into 3
