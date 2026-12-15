@@ -24,6 +24,11 @@ def _to_numpy(out: object) -> np.ndarray:
     return np.asarray(out, dtype=np.float64)
 
 
+def _columns_sorted(m: np.ndarray) -> np.ndarray:
+    """Columns in a canonical order (lexicographic on their values)."""
+    return m[:, np.lexsort(m[::-1])]
+
+
 def main() -> int:
     failures = 0
     for wl in workloads():
@@ -36,7 +41,17 @@ def main() -> int:
                 continue
             X = arr if name == "sklearn" else df
             got = _to_numpy(impl.transform(impl.fit(X), X))
-            ok = got.shape == ref.shape and np.allclose(got, ref, rtol=1e-6, atol=1e-9)
+            if got.shape == ref.shape and wl.name.startswith("PolynomialFeatures"):
+                # featrs orders the terms within a degree differently from
+                # scikit-learn (documented); compare the set of columns.
+                got, ref_cmp = _columns_sorted(got), _columns_sorted(ref)
+            else:
+                ref_cmp = ref
+            ok = got.shape == ref.shape and np.allclose(got, ref_cmp, rtol=1e-6, atol=1e-9)
+            if not ok and got.shape == ref.shape and wl.name.startswith("PowerTransformer"):
+                # Both libraries fit lambda with a Brent search; the optimum
+                # agrees to the optimizer's tolerance, not to the last ulp.
+                ok = np.allclose(got, ref, rtol=1e-5, atol=1e-6)
             if not ok and got.shape == ref.shape and wl.name.startswith("QuantileTransformer"):
                 # Quantile interpolation differs slightly between libraries.
                 ok = np.allclose(got, ref, atol=2e-3)

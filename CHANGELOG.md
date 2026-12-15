@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
+  fitted state of every leaf transformer. The `Auto*` transformers, pipeline
+  and automation types, and an in-progress `FitPartial` batch fit are not
+  serialized. Serialized fitted state is only guaranteed to load with the
+  same featrs version.
+- Python bindings in `bindings/python` (PyPI package `featrs`, not yet
+  published). They are built with PyO3 and maturin as a separate,
+  unpublished workspace crate and expose every transformer with
+  scikit-learn's estimator API. Polars input reaches Rust without a copy,
+  pandas and NumPy input is converted, and the GIL is released. Fitted
+  transformers can be pickled. See `docs/python.md`. The Rust crate's API is
+  unchanged.
+
 ### Changed (breaking)
 
 - `Lagger`, `Difference`, `CyclicalEncoder` and `RollingAggregator` return

@@ -214,6 +214,12 @@ General:
   reject a column with zero variance / range / IQR with
   `ComputationError`, instead of scaling it by 1. Drop such columns first
   (`featrs.ConstantColumnRemover`, `featrs.VarianceThreshold`).
+- **Imputation is planned at fit.** `SimpleImputer` (and `AutoImputer`)
+  only fill columns that had a missing value at `fit`; a null that first
+  appears at `transform` in another column stays null. scikit-learn fills
+  every column. If test data can have nulls where training data had none,
+  check for them (`MissingIndicator`, or `df.null_count()`) before relying
+  on the imputer.
 - **Dtype-driven column selection.** Numeric transformers act on `Float64`
   columns and pass other columns through, instead of requiring an all-numeric
   input. Encoders act on `String` columns.
@@ -397,9 +403,9 @@ cargo clippy -p featrs-python --all-targets -- -D warnings
 
 Plain `cargo build`, `cargo test` and `cargo clippy` at the repository root
 only build the Rust crate (the bindings are a workspace member but not a
-default member). `cargo build -p featrs-python` type-checks the bindings but
-cannot link them outside maturin; use `cargo check -p featrs-python` or
-`maturin develop`.
+default member). `cargo build -p featrs-python` fails at link time outside
+maturin, because an extension module does not link libpython; use
+`cargo check -p featrs-python` or `maturin develop`.
 
 The test suite is organised as:
 
@@ -410,9 +416,12 @@ The test suite is organised as:
 | `tests/test_<family>.py` | Numerical parity with scikit-learn / pandas, edge cases (nulls, NaN, empty data, constant columns, unseen categories, invalid input and parameters, repeated fitting), Hypothesis property tests |
 | `tests/test_serialization.py` | Pickle versioning, truncated and foreign payloads |
 | `tests/test_io.py` | Container conversion, copy behaviour, null/NaN semantics |
+| `tests/test_docs.py` | Runs every Python example in `README.md`, `docs/python.md` and `bindings/python/README.md` |
 
 `scripts/estimator_checks.py <Class>` runs `check_estimator` on one class and
-lists every failing check.
+lists every failing check. It also takes a constructor expression, for classes
+without usable defaults: `scripts/estimator_checks.py "RollingAggregator(window=3)"`.
+`scripts/api_table.py` prints the [API reference](#api-reference) table.
 
 ## Adding a transformer to the bindings
 

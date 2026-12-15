@@ -39,25 +39,29 @@ def render(path: Path) -> str:
         f"scikit-learn {env['scikit-learn']}, CPython {env['python']}; "
         f"{env['cpu']} ({env['logical_cpus']} logical CPUs), {env['platform']}.",
         "",
-        "Times are the best of several runs, in milliseconds. Speed-up columns are "
-        "*other ÷ featrs* (above 1 means featrs is faster). Peak memory is the growth "
-        "of peak RSS during one fit + transform, in MiB.",
+        "Times are the best of several runs, in milliseconds. featrs and Polars take a "
+        "Polars frame; scikit-learn takes the same data as a NumPy array. *featrs (NumPy)* "
+        "is featrs given that NumPy array, so it includes the conversion in and out. "
+        "Speed-up columns are *other / featrs* on Polars input (above 1 means featrs is "
+        "faster). Peak memory is the growth of peak RSS during one fit + transform, in MiB.",
         "",
         "| workload | rows | features | data | featrs fit | sklearn fit | polars fit "
         "| featrs transform | sklearn transform | polars transform "
+        "| featrs (NumPy) fit / transform "
         "| vs sklearn (fit / transform) | vs polars (fit / transform) "
         "| peak MiB featrs / sklearn / polars |",
-        "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---|---|---|",
+        "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|",
     ]
     for r in data["results"]:
         t = r["timing"]
         if "error" in t:
             lines.append(
                 f"| {r['workload']} | {r['rows']} | {r['features']} | {r['distribution']} "
-                f"| error: {t['error']} |||||||||"
+                f"| error: {t['error']} ||||||||||"
             )
             continue
         f, s, p = t.get("featrs"), t.get("sklearn"), t.get("polars")
+        fn = t.get("featrs_numpy_input")
         mem = r.get("peak_memory", {})
         data_desc = r["distribution"] + (
             f", {int(r['missing'] * 100)}% null" if r["missing"] else ""
@@ -66,6 +70,7 @@ def render(path: Path) -> str:
             f"| {r['workload']} | {r['rows']:,} | {r['features']} | {data_desc} "
             f"| {_ms(f, 'fit')} | {_ms(s, 'fit')} | {_ms(p, 'fit')} "
             f"| {_ms(f, 'transform')} | {_ms(s, 'transform')} | {_ms(p, 'transform')} "
+            f"| {_ms(fn, 'fit')} / {_ms(fn, 'transform')} "
             f"| {_ratio(f, s, 'fit')} / {_ratio(f, s, 'transform')} "
             f"| {_ratio(f, p, 'fit')} / {_ratio(f, p, 'transform')} "
             f"| {_mib(mem.get('featrs'))} / {_mib(mem.get('sklearn'))} "
@@ -79,9 +84,7 @@ def render(path: Path) -> str:
             "#### Conversion overhead (featrs Python layer)",
             "",
             "Best time in milliseconds for the input sizes above (one row per shape; "
-            "the conversions do not depend on the workload). *featrs (NumPy in/out)* is "
-            "the end-to-end transform with NumPy input and output, to compare with the "
-            "Polars-native *featrs transform* column above.",
+            "the conversions do not depend on the workload).",
             "",
             "| rows | features | Polars↔Rust round trip | NumPy→Polars | pandas→Polars "
             "| Polars→NumPy | Polars→pandas |",
