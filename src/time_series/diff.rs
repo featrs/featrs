@@ -7,10 +7,14 @@ use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
+use super::{column_names, ensure_new_column, push_generated};
+
 /// Compute differences and percentage changes.
 ///
 /// Every configured column must be [`Float64`](DataType::Float64); `fit`
-/// rejects any other dtype with [`Error::InvalidInput`].
+/// rejects any other dtype with [`Error::InvalidInput`]. `fit`, `transform`
+/// and `feature_names_out` also return [`Error::InvalidInput`] when a
+/// generated name already exists, instead of overwriting that column.
 ///
 /// # Example
 ///
@@ -61,6 +65,22 @@ impl Difference {
     }
 }
 
+impl Difference {
+    /// The input columns plus each generated column, in `transform` order.
+    /// A generated name that already exists is an error.
+    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
+        let suffix = if self.pct_change { "pct" } else { "diff" };
+        // `transform` reads each source from the growing output frame.
+        let mut names = input_columns.to_vec();
+        for col in &self.columns {
+            ensure_required_present(&names, std::slice::from_ref(col), "Difference")?;
+            let generated = format!("{col}_{suffix}_{}", self.period);
+            push_generated(&mut names, generated, "Difference", phase)?;
+        }
+        Ok(names)
+    }
+}
+
 impl Fit<DataFrame> for Difference {
     type Output = ();
 
@@ -89,6 +109,7 @@ impl Fit<DataFrame> for Difference {
                 )));
             }
         }
+        self.output_names(&column_names(&x), "fit")?;
         self.fitted = true;
         Ok(())
     }
@@ -114,6 +135,7 @@ impl Transform<DataFrame> for Difference {
 
             let suffix = if self.pct_change { "pct" } else { "diff" };
             let col_name = format!("{}_{}_{}", col, suffix, self.period);
+            ensure_new_column(&out, &col_name, "Difference")?;
 
             let orig = s.f64().map_err(|_| {
                 Error::InvalidInput(format!("Difference: column '{}' is not f64", col))
@@ -166,17 +188,7 @@ impl FeatureNamesOut for Difference {
     /// The input columns plus `{column}_{diff|pct}_{period}`.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "Difference")?;
-        let suffix = if self.pct_change { "pct" } else { "diff" };
-        // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
-        for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "Difference")?;
-            let generated = format!("{col}_{suffix}_{}", self.period);
-            if !names.contains(&generated) {
-                names.push(generated);
-            }
-        }
-        Ok(names)
+        self.output_names(input_columns, "feature_names_out")
     }
 }
 
