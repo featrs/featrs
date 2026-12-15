@@ -297,6 +297,20 @@ mod tests {
         assert_refit(|selector| selector.score_func(Box::new(FRegression)), 2);
     }
 
+    /// #269: the default FClassif scorer rejects a NaN label instead of
+    /// panicking inside `fit`.
+    #[test]
+    fn test_nan_target_is_rejected() {
+        let y = Column::from(Series::new(
+            "target".into(),
+            &[0.0f64, 0.0, 0.0, 1.0, 1.0, f64::NAN],
+        ));
+        let y = DataFrame::new(6, vec![y]).unwrap();
+        let mut sel = SelectPercentile::new();
+        let err = sel.fit(make_features(), y).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    }
+
     #[test]
     fn test_percentile_50_keeps_top_half() {
         let mut sp = SelectPercentile::new().percentile(50.0);
