@@ -148,10 +148,10 @@ impl Fit<DataFrame> for VarianceThreshold {
             let Some(var) = population_variance(&finite) else {
                 continue;
             };
+            let constant = finite.min() == finite.max();
             // A finite column whose sum overflows f64 yields a non-finite
             // variance; treat an overflowed variance as unbounded so the
             // column is retained, as it was before the kernel switch.
-            let constant = finite.min() == finite.max();
             if self.retains(var, constant) {
                 selected.push(name);
             }
@@ -381,6 +381,47 @@ mod tests {
             ["tiny"]
         );
         assert!(VarianceThreshold::new(1e-300).fit(df).is_err());
+    }
+
+    /// The batched fit applies the same strict rule as `fit`: constant and
+    /// equal-to-threshold columns are dropped, an underflowing one is kept.
+    #[test]
+    fn test_variance_threshold_partial_fit_matches_fit() {
+        let col = |name: &str, v: &[f64]| Column::from(Series::new(name.into(), v));
+        let batch = |c: &[f64], v: &[f64], t: &[f64], one: &[f64]| {
+            DataFrame::new(
+                c.len(),
+                vec![col("c", c), col("v", v), col("t", t), col("one", one)],
+            )
+            .unwrap()
+        };
+        let first = batch(&[0.1, 0.1], &[1.0, 2.0], &[1e-300, 2e-300], &[0.0, 2.0]);
+        let second = batch(&[0.1, 0.1], &[3.0, 4.0], &[3e-300, 4e-300], &[0.0, 2.0]);
+        let mut whole = first.clone();
+        whole.vstack_mut(&second).unwrap();
+
+        for threshold in [0.0, 1.0] {
+            let mut batched = VarianceThreshold::new(threshold);
+            batched.partial_fit(first.clone()).unwrap();
+            batched.partial_fit(second.clone()).unwrap();
+            batched.finalize_fit().unwrap();
+            let mut eager = VarianceThreshold::new(threshold);
+            eager.fit(whole.clone()).unwrap();
+            let names = |vt: &VarianceThreshold| {
+                vt.transform(whole.clone())
+                    .unwrap()
+                    .get_column_names_owned()
+            };
+            assert_eq!(names(&batched), names(&eager), "threshold {threshold}");
+        }
+        let mut default = VarianceThreshold::default();
+        default.partial_fit(first).unwrap();
+        default.partial_fit(second).unwrap();
+        default.finalize_fit().unwrap();
+        assert_eq!(
+            default.transform(whole).unwrap().get_column_names(),
+            ["v", "t", "one"]
+        );
     }
 
     /// A column whose variance equals the threshold is removed: only a
