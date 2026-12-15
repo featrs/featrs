@@ -401,12 +401,18 @@ impl Fit<DataFrame> for ConditionalPipeline {
         let routed_to_rule = plan.by_rule.iter().any(|columns| !columns.is_empty());
         let routed_to_fallback = self.fallback.is_some() && !plan.unmatched.is_empty();
         if !routed_to_rule && !routed_to_fallback {
-            return Err(Error::InvalidInput(
+            let rules: Vec<String> = self
+                .rules
+                .iter()
+                .map(|(predicate, _)| predicate.describe())
+                .collect();
+            return Err(Error::InvalidInput(format!(
                 "ConditionalPipeline.fit: no rule matched any column and there is no fallback, \
-                 so the output would have no columns. Add a matching rule or a fallback with \
-                 .fallback(..)."
-                    .into(),
-            ));
+                 so the output would have no columns. Rules: [{}]. Unmatched columns: {:?}. \
+                 Add a matching rule or a fallback with .fallback(..).",
+                rules.join(", "),
+                plan.unmatched
+            )));
         }
 
         for (i, columns) in plan.by_rule.iter().enumerate() {
@@ -935,7 +941,10 @@ mod tests {
         let mut cp = ConditionalPipeline::new()
             .rule(ColumnPredicate::IsFloat64, Box::new(StandardScaler::new()));
         match cp.fit(strings.clone()).unwrap_err() {
-            Error::InvalidInput(msg) => assert!(msg.contains("no rule matched"), "{msg}"),
+            Error::InvalidInput(msg) => {
+                assert!(msg.contains("no rule matched"), "{msg}");
+                assert!(msg.contains("IsFloat64") && msg.contains("city"), "{msg}");
+            }
             other => panic!("expected InvalidInput, got {other:?}"),
         }
         assert!(matches!(cp.transform(strings), Err(Error::NotFitted(_))));
