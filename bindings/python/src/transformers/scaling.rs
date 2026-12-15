@@ -9,7 +9,7 @@ native_transformer! {
     class StandardScaler(featrs::StandardScaler) {
         kind: unsupervised,
         inverse: yes,
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (with_mean = true, with_std = true))]
         fn new(with_mean: bool, with_std: bool) -> PyResult<featrs::StandardScaler> {
             Ok(featrs::StandardScaler::new().with_mean(with_mean).with_std(with_std))
@@ -22,7 +22,7 @@ native_transformer! {
     class MinMaxScaler(featrs::MinMaxScaler) {
         kind: unsupervised,
         inverse: yes,
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (feature_range = (0.0, 1.0)))]
         fn new(feature_range: (f64, f64)) -> PyResult<featrs::MinMaxScaler> {
             Ok(featrs::MinMaxScaler::new().feature_range(feature_range))
@@ -35,7 +35,7 @@ native_transformer! {
     class RobustScaler(featrs::RobustScaler) {
         kind: unsupervised,
         inverse: yes,
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (with_centering = true, with_scaling = true))]
         fn new(with_centering: bool, with_scaling: bool) -> PyResult<featrs::RobustScaler> {
             Ok(featrs::RobustScaler::new()
@@ -50,7 +50,7 @@ native_transformer! {
     class MaxAbsScaler(featrs::MaxAbsScaler) {
         kind: unsupervised,
         inverse: yes,
-        serde: no,
+        serde: yes,
         #[pyo3(signature = ())]
         fn new() -> PyResult<featrs::MaxAbsScaler> {
             Ok(featrs::MaxAbsScaler::new())

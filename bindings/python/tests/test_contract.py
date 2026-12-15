@@ -208,6 +208,9 @@ def test_input_is_not_mutated(case: Case) -> None:
 
 
 @pytest.mark.slow
+# featrs implements the estimator contract itself so scikit-learn stays an
+# optional dependency; check_estimator warns about that, which is expected.
+@pytest.mark.filterwarnings("ignore:Estimator .* does not inherit from:UserWarning")
 def test_sklearn_check_estimator(case: Case) -> None:
     if case.skip_check_estimator:
         pytest.skip(case.skip_check_estimator)
