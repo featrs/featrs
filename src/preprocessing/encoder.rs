@@ -432,6 +432,12 @@ impl Fit<DataFrame> for LabelEncoder {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
+        // Reset any previously learned state so a failed re-fit cannot leave
+        // stale mappings behind.
+        self.fitted = false;
+        self.classes = None;
+        self.mapping = None;
+
         if x.width() != 1 {
             return Err(Error::InvalidInput(format!(
                 "LabelEncoder.fit expects a single column but got {} columns. \
@@ -549,6 +555,11 @@ impl Fit<DataFrame> for OrdinalEncoder {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
+        // Reset any previously learned state so a failed re-fit cannot leave
+        // stale mappings behind.
+        self.fitted = false;
+        self.categories = None;
+
         if x.width() == 0 {
             return Err(Error::InvalidInput(
                 "OrdinalEncoder.fit received a DataFrame with 0 columns. \
@@ -699,6 +710,11 @@ impl Fit<DataFrame> for CountEncoder {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
+        // Reset any previously learned state so a failed re-fit cannot leave
+        // stale mappings behind.
+        self.fitted = false;
+        self.counts = None;
+
         if x.height() == 0 {
             return Err(Error::InvalidInput(
                 "CountEncoder.fit received a DataFrame with 0 rows. \
@@ -1583,6 +1599,50 @@ mod tests {
             matches!(err2, Error::NotFitted(_)),
             "failed re-fit must clear the output plan"
         );
+    }
+
+    fn string_frame(names: &[&str]) -> DataFrame {
+        DataFrame::new(
+            2,
+            names
+                .iter()
+                .map(|n| Column::from(Series::new((*n).into(), &["x", "y"])))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn int_frame() -> DataFrame {
+        DataFrame::new(2, vec![Column::from(Series::new("n".into(), &[1i64, 2]))]).unwrap()
+    }
+
+    /// #230: a failed re-fit must leave the encoder unfitted, not reusing the
+    /// previous fit's mapping.
+    #[test]
+    fn test_label_encoder_failed_refit_clears_state() {
+        let ok = string_frame(&["a"]);
+        let mut enc = LabelEncoder::new();
+        enc.fit(ok.clone()).unwrap();
+        assert!(enc.fit(string_frame(&["a", "b"])).is_err());
+        assert!(matches!(enc.transform(ok), Err(Error::NotFitted(_))));
+    }
+
+    #[test]
+    fn test_ordinal_encoder_failed_refit_clears_state() {
+        let ok = string_frame(&["a"]);
+        let mut enc = OrdinalEncoder::new();
+        enc.fit(ok.clone()).unwrap();
+        assert!(enc.fit(int_frame()).is_err());
+        assert!(matches!(enc.transform(ok), Err(Error::NotFitted(_))));
+    }
+
+    #[test]
+    fn test_count_encoder_failed_refit_clears_state() {
+        let ok = string_frame(&["a"]);
+        let mut enc = CountEncoder::new();
+        enc.fit(ok.clone()).unwrap();
+        assert!(enc.fit(int_frame()).is_err());
+        assert!(matches!(enc.transform(ok), Err(Error::NotFitted(_))));
     }
 
     fn one_hot_train() -> DataFrame {
