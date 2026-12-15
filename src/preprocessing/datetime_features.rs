@@ -162,17 +162,30 @@ impl DatetimeFeatures {
     /// present at fit time are auto-discovered on every fit. Each column must
     /// exist at fit time with dtype `Date` or `Datetime`; otherwise `fit`
     /// returns [`Error::InvalidInput`].
+    ///
+    /// Calling this on a fitted transformer clears the fit, so `transform`
+    /// returns [`Error::NotFitted`] until `fit` runs again.
     pub fn columns(mut self, cols: &[&str]) -> Self {
         self.column_config = Some(cols.iter().map(|s| s.to_string()).collect());
+        self.reset_fit();
         self
     }
 
     /// Set the components to extract.
     ///
     /// When omitted, the default set `[Year, Month, Day]` is used at fit time.
+    /// Calling this on a fitted transformer clears the fit, so `transform`
+    /// returns [`Error::NotFitted`] until `fit` runs again.
     pub fn components(mut self, comps: &[DatetimeComponent]) -> Self {
         self.components = comps.to_vec();
+        self.reset_fit();
         self
+    }
+
+    /// Discard the columns resolved by the previous fit.
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.columns.clear();
     }
 }
 
@@ -1004,5 +1017,41 @@ mod tests {
         // ...and must NOT leave the transformer in a fitted state
         let err = xf.transform(DataFrame::empty()).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)));
+    }
+
+    /// #235: reconfiguring after fit must invalidate the fit, so transform
+    /// cannot apply the old column list or the new components unfitted.
+    #[test]
+    fn test_setter_after_fit_invalidates() {
+        let a = datetime_col("a", &[Some(T0), Some(T0 + DAY_US)]);
+        let b = datetime_col("b", &[Some(T0), Some(T0 + DAY_US)]);
+        let df = DataFrame::new(2, vec![a, b]).unwrap();
+
+        let mut xf = DatetimeFeatures::new()
+            .columns(&["a"])
+            .components(&[DatetimeComponent::Year]);
+        xf.fit(df.clone()).unwrap();
+        xf = xf.columns(&["b"]);
+        assert!(matches!(
+            xf.transform(df.clone()).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+
+        xf.fit(df.clone()).unwrap();
+        xf = xf.components(&[DatetimeComponent::Year, DatetimeComponent::Month]);
+        assert!(matches!(
+            xf.transform(df.clone()).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+
+        xf.fit(df.clone()).unwrap();
+        let names: Vec<String> = xf
+            .transform(df)
+            .unwrap()
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(names, ["a", "b", "b_year", "b_month"]);
     }
 }
