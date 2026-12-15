@@ -25,7 +25,8 @@ polars = { version = "0.54", default-features = false }
 pyo3 = { version = "0.28", features = ["abi3-py311"] }
 # 0.27 is the pyo3-polars release built against polars 0.54 (and pyo3 0.28).
 pyo3-polars = "0.27"
-postcard = { version = "1", default-features = false, features = ["use-std"] }
+# MessagePack, already in the dependency tree through polars/serde.
+rmp-serde = "1"
 serde = "1"
 
 [lints.rust]

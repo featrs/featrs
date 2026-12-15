@@ -145,10 +145,11 @@ where
 // --- Serialization ---------------------------------------------------------
 //
 // Layout: MAGIC | FORMAT | len(version) | version | len(class) | class | body
-// where body is the postcard encoding of the transformer. postcard is not
-// self-describing, so a payload is only accepted by the exact bindings
-// version that wrote it; anything else fails with a clear message instead of
-// decoding garbage.
+// where body is the MessagePack encoding of the transformer, with named
+// fields. The layout of fitted state is private to featrs and may change in
+// any release, so a payload is only accepted by the exact bindings version
+// that wrote it; anything else fails with a clear message instead of decoding
+// into a subtly different state.
 
 const MAGIC: &[u8; 6] = b"FEATRS";
 const FORMAT: u8 = 1;
@@ -189,8 +190,9 @@ where
         push_str(&mut out, VERSION)?;
         push_str(&mut out, class)?;
         let guard = read(lock)?;
-        postcard::to_extend(&*guard, out)
-            .map_err(|e| CallError::Serialization(format!("cannot serialize {class}: {e}")))
+        rmp_serde::encode::write_named(&mut out, &*guard)
+            .map_err(|e| CallError::Serialization(format!("cannot serialize {class}: {e}")))?;
+        Ok(out)
     })?;
     Ok(PyBytes::new(py, &bytes).unbind())
 }
@@ -229,7 +231,7 @@ where
                 "payload holds a {stored}, not a {class}"
             )));
         }
-        postcard::from_bytes(rest)
+        rmp_serde::from_slice(rest)
             .map_err(|e| CallError::Serialization(format!("corrupt {class} payload: {e}")))
     })
 }

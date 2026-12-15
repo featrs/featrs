@@ -19,10 +19,20 @@ mod transformers;
 
 use pyo3::prelude::*;
 
+/// Return the frame unchanged after it crossed into Rust and back.
+///
+/// Used by the benchmarks and tests to measure (and check) the cost of the
+/// Polars <-> Rust boundary on its own, with no transformer work.
+#[pyfunction]
+fn _echo(df: pyo3_polars::PyDataFrame) -> pyo3_polars::PyDataFrame {
+    df
+}
+
 /// The native half of the `featrs` Python package.
 #[pymodule]
 fn _featrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", native::VERSION)?;
+    m.add_function(wrap_pyfunction!(_echo, m)?)?;
     transformers::register(m)?;
     Ok(())
 }

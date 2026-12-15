@@ -55,7 +55,7 @@ jobs:
           latest_tag=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
           if [ -n "$latest_tag" ]; then
             changed=$(git diff --name-only "$latest_tag"..HEAD \
-              | grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|.*\.md|\.github/|docs/)' \
+              | grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|.*\.md|\.github/|docs/|bindings/)' \
               || true)
             if [ -z "$changed" ]; then
               # Ignore the package version bump on synthetic nightly tags.
