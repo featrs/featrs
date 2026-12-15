@@ -201,13 +201,24 @@ impl OneHotEncoder {
     /// A column fitted with a single category then emits nothing, so
     /// `transform` accepts a frame without it, while
     /// [`required_schema`](RequiresSchema::required_schema) still lists it.
+    ///
+    /// Changing this value changes the output plan, so it clears any fitted
+    /// state: `transform` returns [`Error::NotFitted`] until `fit` runs again
+    /// and re-checks the new plan for name collisions.
     pub fn drop_first(mut self, value: bool) -> Self {
-        self.drop_first = value;
+        if self.drop_first != value {
+            self.drop_first = value;
+            self.fitted = false;
+            self.categories = None;
+        }
         self
     }
 
     /// How to treat a category seen at `transform` time but not at `fit` time
     /// (default: [`HandleUnknown::Error`]).
+    ///
+    /// This is a `transform`-time policy that leaves the fitted plan unchanged,
+    /// so it can be changed on a fitted encoder without refitting.
     pub fn handle_unknown(mut self, value: HandleUnknown) -> Self {
         self.handle_unknown = value;
         self
@@ -1643,6 +1654,38 @@ mod tests {
         enc.fit(ok.clone()).unwrap();
         assert!(enc.fit(int_frame()).is_err());
         assert!(matches!(enc.transform(ok), Err(Error::NotFitted(_))));
+    }
+
+    /// #229: flipping `drop_first` after fit changes the output plan, so the
+    /// fit is cleared and the collision guard runs again on the next fit.
+    #[test]
+    fn test_one_hot_drop_first_after_fit_requires_refit() {
+        let df = DataFrame::new(
+            2,
+            vec![
+                Column::from(Series::new("a".into(), &["b_c", "x"])),
+                Column::from(Series::new("a_b".into(), &["d", "c"])),
+            ],
+        )
+        .unwrap();
+        // With drop_first, "a_b_c" (from a = "b_c") is dropped, so no collision.
+        let mut enc = OneHotEncoder::new().drop_first(true);
+        enc.fit(df.clone()).unwrap();
+        enc = enc.drop_first(false);
+        assert!(matches!(
+            enc.transform(df.clone()).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+        // The refit sees the new plan and reports the collision itself.
+        let err = enc.fit(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+
+        // Setting the same value keeps the fit.
+        let ok = one_hot_train();
+        let mut enc = OneHotEncoder::new();
+        enc.fit(ok.clone()).unwrap();
+        enc = enc.drop_first(false).handle_unknown(HandleUnknown::Ignore);
+        assert!(enc.transform(ok).is_ok());
     }
 
     fn one_hot_train() -> DataFrame {
