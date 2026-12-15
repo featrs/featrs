@@ -1,0 +1,36 @@
+[package]
+name = "featrs-python"
+# The Python distribution's version. Python releases are versioned
+# independently of the `featrs` crate; see docs/python.md#versioning.
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Python bindings for featrs (PyO3 + Polars)"
+authors = ["Aditya Vikram Mahendru"]
+license = "MIT"
+repository = "https://github.com/featrs/featrs"
+publish = false
+
+[lib]
+name = "_featrs"
+crate-type = ["cdylib"]
+# The module is only usable inside a Python interpreter; its tests are pytest.
+test = false
+doctest = false
+
+[dependencies]
+featrs = { path = "../..", features = ["parallel"] }
+polars = { version = "0.54", default-features = false }
+# abi3-py311: one wheel per platform covers every CPython >= 3.11.
+pyo3 = { version = "0.28", features = ["abi3-py311"] }
+# 0.27 is the pyo3-polars release built against polars 0.54 (and pyo3 0.28).
+pyo3-polars = "0.27"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

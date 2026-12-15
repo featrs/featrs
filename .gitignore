@@ -9,3 +9,14 @@ Cargo.lock
 *.iml
 .vscode/
 *.orig
+# Python bindings
+bindings/python/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+*.so
+*.pyd
+bindings/python/dist/

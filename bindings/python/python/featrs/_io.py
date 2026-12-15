@@ -1,0 +1,244 @@
+"""Conversion between Python containers and the Polars frames featrs uses.
+
+featrs transformers operate on Polars ``DataFrame`` objects. This module turns
+every supported input into one and turns results back into the caller's
+container.
+
+Copy behaviour (measured in ``benchmarks/conversion.py``; see
+``docs/python.md#data-conversion-and-copies``):
+
+* **polars.DataFrame**: not copied on the Python side. Each column crosses into
+  Rust through the Arrow C Data Interface (``pyo3-polars``), which shares the
+  column buffers instead of copying them. The result comes back the same way.
+* **pandas.DataFrame**: converted with ``polars.from_pandas``, which copies
+  in general. Output is built with ``polars.DataFrame.to_pandas``, which copies
+  and needs ``pyarrow``.
+* **numpy.ndarray** (and anything ``numpy.asarray`` accepts): copied into one
+  Polars column per feature. Output is built with
+  ``polars.DataFrame.to_numpy``, which copies into a new 2-D array.
+
+Missing values: Polars separates ``null`` (missing) from ``NaN`` (a float
+value). NumPy and pandas have no ``null`` for floats, so ``NaN`` in NumPy or
+pandas input becomes ``null``, which matches scikit-learn, where ``NaN`` means
+missing. Polars input is passed through as-is, so ``NaN`` stays ``NaN``.
+"""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
+
+import numpy as np
+import polars as pl
+
+from .exceptions import InvalidInputError
+
+if TYPE_CHECKING:
+    import numpy.typing as npt
+
+__all__ = [
+    "ArrayDtype",
+    "Container",
+    "OutputKind",
+    "array_names",
+    "from_polars",
+    "target_to_polars",
+    "to_polars",
+]
+
+#: How a NumPy array's values are typed when it becomes a Polars frame.
+#: ``"float"``: numeric and boolean values become ``Float64`` (what the numeric
+#: transformers read). ``"string"``: every value becomes a ``String`` (what the
+#: encoders read). ``"infer"``: numeric arrays become ``Float64`` and everything
+#: else ``String``.
+ArrayDtype = Literal["float", "string", "infer"]
+
+#: Output container requested through ``set_output``.
+OutputKind = Literal["polars", "pandas", "numpy"]
+
+_PANDAS_MISSING = "pandas input/output needs pandas and pyarrow: pip install 'featrs[pandas]'"
+
+
+@dataclass(frozen=True, slots=True)
+class Container:
+    """Where an input came from, so the output can go back to the same place."""
+
+    kind: OutputKind
+    #: Column names were provided by the caller (DataFrame input).
+    named: bool
+    #: pandas row index, restored on pandas output when the row count matches.
+    index: Any = None
+
+
+def array_names(n: int) -> list[str]:
+    """Column names for array input: ``x0, x1, ...`` as in scikit-learn."""
+    return [f"x{i}" for i in range(n)]
+
+
+def _is_pandas_frame(X: object) -> bool:
+    module = type(X).__module__
+    return module.startswith("pandas") and type(X).__name__ == "DataFrame"
+
+
+def _is_pandas_series(X: object) -> bool:
+    module = type(X).__module__
+    return module.startswith("pandas") and type(X).__name__ == "Series"
+
+
+def _nan_to_null(df: pl.DataFrame) -> pl.DataFrame:
+    floats = [n for n, dt in df.schema.items() if dt in (pl.Float32, pl.Float64)]
+    if not floats:
+        return df
+    return df.with_columns(pl.col(floats).fill_nan(None))
+
+
+def _string_column(name: str, values: npt.NDArray[Any]) -> pl.Series:
+    out: list[str | None] = []
+    for v in values.tolist():
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            out.append(None)
+        else:
+            out.append(str(v))
+    return pl.Series(name, out, dtype=pl.String)
+
+
+def _from_array(X: Any, names: Sequence[str] | None, dtype: ArrayDtype) -> pl.DataFrame:
+    arr = np.asarray(X)
+    if arr.ndim == 1:
+        raise InvalidInputError(
+            "Expected 2D array, got 1D array instead. Reshape your data either using "
+            "array.reshape(-1, 1) if your data has a single feature or "
+            "array.reshape(1, -1) if it contains a single sample."
+        )
+    if arr.ndim != 2:
+        raise InvalidInputError(f"Expected a 2D array, got an array with {arr.ndim} dimensions.")
+    if arr.dtype.kind == "c":
+        raise InvalidInputError("Complex data not supported.")
+    n_cols = arr.shape[1]
+    cols = list(names) if names is not None else array_names(n_cols)
+    if len(cols) != n_cols:
+        raise InvalidInputError(f"X has {n_cols} features, but {len(cols)} names were given.")
+    numeric = arr.dtype.kind in "biuf"
+    if dtype == "string" or (dtype == "infer" and not numeric):
+        return pl.DataFrame([_string_column(c, arr[:, j]) for j, c in enumerate(cols)])
+    if not numeric:
+        try:
+            arr = arr.astype(np.float64)
+        except ValueError as e:
+            raise InvalidInputError(
+                f"This transformer needs numeric input; could not convert array of "
+                f"dtype {arr.dtype} to float64: {e}"
+            ) from None
+        # A TypeError (e.g. a dict inside an object array) propagates as-is,
+        # matching numpy and scikit-learn.
+    # Transposing to C order puts each feature in one contiguous buffer, so
+    # each Polars column is built from a contiguous 1-D slice.
+    columns_major = np.ascontiguousarray(arr.T, dtype=np.float64)
+    df = pl.DataFrame({c: columns_major[j] for j, c in enumerate(cols)})
+    return _nan_to_null(df)
+
+
+def to_polars(
+    X: Any,
+    *,
+    array_dtype: ArrayDtype = "infer",
+    names: Sequence[str] | None = None,
+) -> tuple[pl.DataFrame, Container]:
+    """Convert ``X`` to a Polars frame.
+
+    ``names`` renames the columns positionally (used when a transformer fitted
+    on one kind of input receives another kind).
+    """
+    if isinstance(X, pl.LazyFrame):
+        X = X.collect()
+    if isinstance(X, pl.DataFrame):
+        df = X
+        if names is not None:
+            df = df.rename(dict(zip(df.columns, names, strict=True)))
+        return df, Container("polars", named=names is None)
+    if isinstance(X, pl.Series):
+        raise InvalidInputError(
+            "Expected a 2D DataFrame, got a polars Series. Use series.to_frame()."
+        )
+    if _is_pandas_frame(X):
+        if not all(isinstance(c, str) for c in X.columns):
+            # Non-string labels (e.g. RangeIndex columns) carry no names.
+            cols = names if names is not None else array_names(X.shape[1])
+            frame = X.set_axis(list(cols), axis=1)
+            df = _nan_to_null(pl.from_pandas(frame, nan_to_null=True))
+            return df, Container("pandas", named=False, index=X.index)
+        df = _nan_to_null(pl.from_pandas(X, nan_to_null=True))
+        if names is not None:
+            df = df.rename(dict(zip(df.columns, names, strict=True)))
+        return df, Container("pandas", named=names is None, index=X.index)
+    if _is_pandas_series(X):
+        raise InvalidInputError(
+            "Expected a 2D DataFrame, got a pandas Series. Use series.to_frame()."
+        )
+    if hasattr(X, "__arrow_c_stream__") and not isinstance(X, np.ndarray):
+        # pyarrow tables and other Arrow producers.
+        frame = pl.DataFrame(X)
+        if names is not None:
+            frame = frame.rename(dict(zip(frame.columns, names, strict=True)))
+        return frame, Container("polars", named=names is None)
+    if hasattr(X, "toarray") or type(X).__module__.startswith("scipy.sparse"):
+        raise InvalidInputError(
+            "Sparse input is not supported; featrs operates on dense columns. "
+            "Convert with X.toarray()."
+        )
+    return _from_array(X, names, array_dtype), Container("numpy", named=False)
+
+
+def target_to_polars(y: Any, n_rows: int) -> pl.DataFrame:
+    """Convert a target to the single-column frame featrs' supervised fit takes.
+
+    Numeric targets become ``Float64``; anything else becomes ``String``.
+    """
+    if isinstance(y, pl.DataFrame) or _is_pandas_frame(y):
+        if y.shape[1] != 1:
+            raise InvalidInputError(f"y must have exactly one column, got {y.shape[1]}.")
+        y = y.to_numpy()[:, 0] if _is_pandas_frame(y) else y.to_series()
+    if isinstance(y, pl.Series):
+        s = y.alias("target")
+        if s.dtype.is_numeric() or s.dtype == pl.Boolean:
+            s = s.cast(pl.Float64).fill_nan(None)
+        elif s.dtype != pl.String:
+            s = s.cast(pl.String)
+    else:
+        arr = np.asarray(y)
+        if arr.ndim == 2 and arr.shape[1] == 1:
+            arr = arr[:, 0]
+        if arr.ndim != 1:
+            raise InvalidInputError(f"y must be 1-dimensional, got shape {arr.shape}.")
+        if arr.dtype.kind in "biuf":
+            s = pl.Series("target", arr.astype(np.float64)).fill_nan(None)
+        else:
+            s = _string_column("target", arr)
+    if s.len() != n_rows:
+        raise InvalidInputError(
+            f"Found input variables with inconsistent numbers of samples: [{n_rows}, {s.len()}]"
+        )
+    return s.to_frame()
+
+
+def from_polars(df: pl.DataFrame, container: Container, output: OutputKind | None) -> Any:
+    """Convert a result back to the requested container (default: the input's)."""
+    kind = output or container.kind
+    if kind == "polars":
+        return df
+    if kind == "numpy":
+        return df.to_numpy()
+    try:
+        out = df.to_pandas()
+    except ModuleNotFoundError as e:  # pragma: no cover - depends on environment
+        raise ModuleNotFoundError(_PANDAS_MISSING) from e
+    if container.index is not None and len(container.index) == len(out):
+        out.index = container.index
+    return out
+
+
+def warn_feature_names(message: str) -> None:
+    """Emit scikit-learn's feature-name mismatch warning."""
+    warnings.warn(message, UserWarning, stacklevel=4)
