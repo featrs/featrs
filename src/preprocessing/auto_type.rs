@@ -445,10 +445,11 @@ impl Transform<DataFrame> for AutoTypeDetector {
                                 name
                             ))
                         })?;
-                    let subset = x
-                        .clone()
-                        .select([name.as_str()])
-                        .map_err(|e| Error::Computation(e.to_string()))?;
+                    let subset = x.clone().select([name.as_str()]).map_err(|_| {
+                        Error::InvalidInput(format!(
+                            "AutoTypeDetector.transform: input column '{name}' not found."
+                        ))
+                    })?;
                     let out = enc.transform(subset).map_err(|e| {
                         let context = |msg: String| {
                             format!("AutoTypeDetector.transform: '{name}' failed: {msg}")
@@ -549,6 +550,11 @@ mod tests {
         let without_num = df.drop("num").unwrap();
         match atd.transform(without_num).unwrap_err() {
             Error::InvalidInput(msg) => assert!(msg.contains("'num' not found"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let without_cat = df.drop("cat").unwrap();
+        match atd.transform(without_cat).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(msg.contains("'cat' not found"), "{msg}"),
             other => panic!("expected InvalidInput, got {other:?}"),
         }
         let names = ["cat".to_string(), "high".to_string()];
