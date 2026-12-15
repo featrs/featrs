@@ -120,9 +120,10 @@ impl ColumnPredicate {
 ///
 /// # Empty results
 ///
-/// A configuration with neither rules nor a fallback is rejected by `fit`, as is
-/// a `transform` where every transformer dropped the columns it received: in
-/// both cases the output would have no columns at all. An individual unmatched
+/// A configuration with neither rules nor a fallback is rejected by `fit`, and
+/// so is a frame where no rule claims any column and no fallback is configured.
+/// A `transform` where every transformer dropped the columns it received is
+/// rejected too: in each case the output would have no columns at all. An individual unmatched
 /// column being dropped is not an error, as long as something produced output.
 ///
 /// # Example
@@ -397,6 +398,16 @@ impl Fit<DataFrame> for ConditionalPipeline {
         }
 
         let plan = resolve_plan(&self.rules, self.fallback.is_some(), &x)?;
+        let routed_to_rule = plan.by_rule.iter().any(|columns| !columns.is_empty());
+        let routed_to_fallback = self.fallback.is_some() && !plan.unmatched.is_empty();
+        if !routed_to_rule && !routed_to_fallback {
+            return Err(Error::InvalidInput(
+                "ConditionalPipeline.fit: no rule matched any column and there is no fallback, \
+                 so the output would have no columns. Add a matching rule or a fallback with \
+                 .fallback(..)."
+                    .into(),
+            ));
+        }
 
         for (i, columns) in plan.by_rule.iter().enumerate() {
             if columns.is_empty() {
@@ -910,6 +921,24 @@ mod tests {
         let mut cp = ConditionalPipeline::new();
         let err = cp.fit(make_test_df()).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+    }
+
+    /// #224: a frame no rule claims, with no fallback, is rejected at fit
+    /// instead of fitting and then failing at transform.
+    #[test]
+    fn test_fit_rejects_frame_no_rule_claims_without_fallback() {
+        let strings = DataFrame::new(
+            2,
+            vec![Column::from(Series::new("city".into(), &["oslo", "rome"]))],
+        )
+        .unwrap();
+        let mut cp = ConditionalPipeline::new()
+            .rule(ColumnPredicate::IsFloat64, Box::new(StandardScaler::new()));
+        match cp.fit(strings.clone()).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(msg.contains("no rule matched"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert!(matches!(cp.transform(strings), Err(Error::NotFitted(_))));
     }
 
     #[test]
