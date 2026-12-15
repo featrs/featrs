@@ -203,9 +203,9 @@ impl Transform<DataFrame> for RollingAggregator {
                 RollingFn::Max => "max",
                 RollingFn::Sum => "sum",
             };
-            let rolled = self.rolling_series(&s)?;
             let rolled_name = format!("{}_{}_{}", col, fn_name, self.window_size);
             ensure_new_column(&out, &rolled_name, "RollingAggregator")?;
+            let rolled = self.rolling_series(&s)?;
             out.with_column(rolled.with_name(rolled_name.as_str().into()).into())
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }

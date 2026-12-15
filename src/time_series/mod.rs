@@ -28,7 +28,7 @@ pub(crate) fn push_generated(
     if names.contains(&generated) {
         return Err(Error::InvalidInput(format!(
             "{who}.{phase}: generated column '{generated}' collides with an existing column. \
-             Rename the input column."
+             Rename the input column or remove the repeated configured column."
         )));
     }
     names.push(generated);
@@ -41,7 +41,7 @@ pub(crate) fn ensure_new_column(out: &DataFrame, generated: &str, who: &str) -> 
     if out.column(generated).is_ok() {
         return Err(Error::InvalidInput(format!(
             "{who}.transform: generated column '{generated}' collides with an existing column. \
-             Rename the input column."
+             Rename the input column or remove the repeated configured column."
         )));
     }
     Ok(())
