@@ -53,6 +53,9 @@ impl Difference {
     }
 
     /// Create a pct_change transformer (`(x[t] - x[t-1]) / x[t-1]`).
+    ///
+    /// A row whose previous value is exactly zero is null. Any nonzero
+    /// previous value divides, however small.
     pub fn pct_change(columns: &[&str], period: i64) -> Self {
         Self::new(columns, period, true)
     }
@@ -126,7 +129,7 @@ impl Transform<DataFrame> for Difference {
                 .map(|(a, b)| match (a, b) {
                     (Some(va), Some(vb)) => {
                         if self.pct_change {
-                            if vb.abs() > f64::EPSILON {
+                            if vb != 0.0 {
                                 let diff = va - vb;
                                 // Finite values of opposite sign can overflow the difference;
                                 // their ratio cannot cancel, so a / b - 1 is accurate there.
@@ -234,6 +237,29 @@ mod tests {
         // The zero-denominator and non-finite policies are unchanged.
         assert_eq!(pct(&[0.0, 1.0]), None);
         assert_eq!(pct(&[1.0, f64::INFINITY]), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_pct_change_of_tiny_values_is_not_null() {
+        // A previous value below f64::EPSILON is still a real denominator.
+        let vals = Column::from(Series::new("x".into(), &[1e-300_f64, 2e-300, 3e-300]));
+        let df = DataFrame::new(3, vec![vals]).unwrap();
+        let mut d = Difference::pct_change(&["x"], 1);
+        d.fit(df.clone()).unwrap();
+        let out = d.transform(df).unwrap();
+        let pct = out.column("x_pct_1").unwrap().f64().unwrap();
+        assert!(pct.get(0).is_none());
+        assert_relative_eq!(pct.get(1).unwrap(), 1.0, max_relative = 1e-12);
+        assert_relative_eq!(pct.get(2).unwrap(), 0.5, max_relative = 1e-12);
+        let vals = Column::from(Series::new("x".into(), &[1e-17_f64, 3e-17, -0.0, 1.0]));
+        let df = DataFrame::new(4, vec![vals]).unwrap();
+        d.fit(df.clone()).unwrap();
+        let out = d.transform(df).unwrap();
+        let pct = out.column("x_pct_1").unwrap().f64().unwrap();
+        assert_relative_eq!(pct.get(1).unwrap(), 2.0, max_relative = 1e-12);
+        assert_eq!(pct.get(2), Some(-1.0));
+        // Negative zero is still zero.
+        assert!(pct.get(3).is_none());
     }
 
     #[test]

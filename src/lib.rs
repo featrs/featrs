@@ -26,9 +26,10 @@
 //! | [`automation`] | Data-quality diagnostics (`DataQualityReport`) and schema-driven `AutoPipeline` |
 //! | [`prelude`] | Convenient glob-import of the most common types |
 //! | [`preprocessing`] | Scaling, encoding, normalization, imputation, binarization, polynomial features, feature hashing, log transformation, auto-type detection |
-//! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) |
+//! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) and `StreamingPipeline` (fitted on batches) |
 //! | [`feature_selection`] | `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` |
 //! | [`traits`] | Core `Fit`, `Transform`, `FitTransform` traits and error types |
+//! | [`streaming`] | Running statistics over batches (`OnlineStatistics`, `PerColumnOnlineStatistics`); batched fitting is the `FitPartial` trait in [`traits::streaming`] |
 //! | [`time_series`] | Lag features, rolling windows, difference, cyclical encoding |
 //! | [`util`] | Helpers for finding, validating, and replacing `Float64` columns, plus default limits for feature generation |
 
@@ -43,6 +44,7 @@ pub mod automation;
 pub mod feature_selection;
 pub mod pipeline;
 pub mod preprocessing;
+pub mod streaming;
 pub mod time_series;
 pub mod traits;
 pub mod util;
@@ -80,6 +82,8 @@ pub mod prelude {
     #[cfg(feature = "lazy")]
     pub use crate::pipeline::LazyPipeline;
     pub use crate::pipeline::Pipeline;
+    pub use crate::pipeline::StreamingPipeline;
+    pub use crate::pipeline::StreamingTransformer;
     pub use crate::pipeline::column_transformer::Remainder;
     pub use crate::pipeline::conditional_pipeline::ColumnPredicate;
     pub use crate::preprocessing::auto_imputer::{
@@ -140,6 +144,7 @@ pub mod prelude {
     };
     pub use crate::preprocessing::time_since::{ReferenceTime, TimeSince, TimeUnit};
     pub use crate::preprocessing::winsorizer::Winsorizer;
+    pub use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
     pub use crate::time_series::cyclical::CyclicalEncoder;
     pub use crate::time_series::diff::Difference;
     pub use crate::time_series::ewma::{
@@ -154,6 +159,7 @@ pub mod prelude {
         ColumnRequirement, RequiresSchema, SchemaSpec, SchemaViolation, check_schema,
         validate_schema,
     };
+    pub use crate::traits::streaming::{FitPartial, TransformStreaming};
     pub use crate::traits::{Error, Fit, FitSupervised, FitTransform, Result, Transform};
     #[cfg(feature = "lazy")]
     pub use crate::traits::{FitLazy, TransformLazy};

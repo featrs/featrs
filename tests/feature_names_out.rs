@@ -188,8 +188,10 @@ fn feature_generators_match() {
         frame(
             4,
             vec![
+                str_col("label", &["w", "x", "y", "z"]),
                 f64_col("a", &[1.0, 2.0, 3.0, 4.0]),
                 f64_col("b", &[2.0, 3.0, 4.0, 5.0]),
+                str_col("id", &["4", "3", "2", "1"]),
             ],
         ),
     );
@@ -227,6 +229,22 @@ fn feature_generators_match() {
     );
     assert_names_match(Difference::diff(&["a"], 1), numeric_df());
     assert_names_match(CyclicalEncoder::new(&["a"], 24), numeric_df());
+}
+
+#[test]
+fn polynomial_schema_rejects_passthrough_name_collisions() {
+    let mut polynomial = PolynomialFeatures::new(2).unwrap().include_bias(true);
+    polynomial.fit(numeric_df()).unwrap();
+
+    for input in [
+        ["a", "b", "c", "bias", "label"],
+        ["a", "b", "c", "label", "label"],
+    ] {
+        let error = polynomial
+            .feature_names_out(&input.map(str::to_owned))
+            .unwrap_err();
+        assert!(matches!(error, featrs::traits::Error::InvalidInput(_)));
+    }
 }
 
 #[test]
@@ -396,6 +414,43 @@ fn pipeline_threads_names_through_every_step() {
     let predicted = pipeline.feature_names_out(&names(&df)).unwrap();
     let output = pipeline.transform(df).unwrap();
     assert_eq!(predicted, names(&output));
+}
+
+#[test]
+fn pipeline_rejects_zero_column_output_in_schema_plan() {
+    let df = frame(2, vec![str_col("text", &["", ""])]);
+    let mut pipeline = Pipeline::new(vec![(
+        "tokens".into(),
+        Box::new(CountVectorizer::new().column("text")),
+    )])
+    .unwrap();
+    pipeline.fit(df.clone()).unwrap();
+
+    let planned = pipeline.feature_names_out(&names(&df));
+    let transformed = pipeline.transform(df).map(|out| names(&out));
+    for (phase, result) in [("transform", transformed), ("feature_names_out", planned)] {
+        let Err(Error::InvalidInput(message)) = &result else {
+            panic!("{phase}: expected a zero-column error, got {result:?}");
+        };
+        assert!(message.contains("step 0 ('tokens')"), "{message}");
+        assert!(message.contains("0 columns"), "{message}");
+    }
+}
+
+#[test]
+fn pipeline_plan_preserves_nonempty_vectorizer_output_order() {
+    let df = text_df();
+    let mut pipeline = Pipeline::new(vec![(
+        "tokens".into(),
+        Box::new(CountVectorizer::new().column("text")),
+    )])
+    .unwrap();
+    pipeline.fit(df.clone()).unwrap();
+
+    let planned = pipeline.feature_names_out(&names(&df)).unwrap();
+    let actual = names(&pipeline.transform(df).unwrap());
+    assert!(actual.len() > 1);
+    assert_eq!(planned, actual);
 }
 
 #[test]
