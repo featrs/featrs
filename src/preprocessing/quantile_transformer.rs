@@ -2,10 +2,17 @@
 //! by ranking values against a fitted quantile reference grid.
 use polars::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
+use std::cmp::Ordering;
 
+#[cfg(feature = "quantiles")]
+use crate::streaming::online_stats::PerColumnOnlineStatistics;
+#[cfg(feature = "quantiles")]
+use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 use crate::traits::output_names::{ensure_required_present, identity_names};
+#[cfg(feature = "quantiles")]
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{replace_f64_column, require_f64_columns};
 
@@ -52,6 +59,17 @@ pub struct QuantileTransformer {
     n_quantiles: usize,
     output_distribution: OutputDistribution,
     references: Option<Vec<QuantileRef>>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg(feature = "quantiles")]
+    partial: Option<QuantilePartial>,
+}
+
+/// The running statistics of a batched fit, and the rows they cover.
+#[cfg(feature = "quantiles")]
+struct QuantilePartial {
+    stats: PerColumnOnlineStatistics,
+    /// Rows of every batch seen, which `fit` reads as `n_samples`.
+    rows: usize,
 }
 
 impl QuantileTransformer {
@@ -63,7 +81,21 @@ impl QuantileTransformer {
             n_quantiles: 1000,
             output_distribution: OutputDistribution::Uniform,
             references: None,
+            #[cfg(feature = "quantiles")]
+            partial: None,
         }
+    }
+
+    /// Reject an `n_quantiles` that `fit` and a batched fit cannot use. `who`
+    /// names the caller in the error.
+    fn check_n_quantiles(&self, who: &str) -> Result<()> {
+        if self.n_quantiles == 0 {
+            return Err(Error::InvalidInput(format!(
+                "{who}: n_quantiles must be positive, got 0. \
+                 Set a positive value via .n_quantiles()."
+            )));
+        }
+        Ok(())
     }
 
     /// Set the number of quantile reference points (default: `1000`).
@@ -72,7 +104,9 @@ impl QuantileTransformer {
     /// More quantiles give a finer-grained approximation of the distribution.
     ///
     /// Calling this after `fit` clears the fitted state, so the transformer
-    /// must be refit before `transform` or `inverse_transform`.
+    /// must be refit before `transform` or `inverse_transform`. A batched fit
+    /// in progress keeps its batches, and the next `finalize_fit` uses the new
+    /// value.
     pub fn n_quantiles(mut self, n: usize) -> Self {
         self.n_quantiles = n;
         self.fitted = false;
@@ -99,6 +133,10 @@ impl Fit<DataFrame> for QuantileTransformer {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.fitted = false;
         self.references = None;
+        #[cfg(feature = "quantiles")]
+        {
+            self.partial = None;
+        }
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -108,13 +146,7 @@ impl Fit<DataFrame> for QuantileTransformer {
             ));
         }
 
-        if self.n_quantiles == 0 {
-            return Err(Error::InvalidInput(
-                "QuantileTransformer.fit: n_quantiles must be positive, got 0. \
-                 Set a positive value via .n_quantiles()."
-                    .into(),
-            ));
-        }
+        self.check_n_quantiles("QuantileTransformer.fit")?;
 
         let col_names = require_f64_columns(&x, "QuantileTransformer")?;
         let n_quantiles = self.n_quantiles.min(x.height());
@@ -149,7 +181,7 @@ impl Fit<DataFrame> for QuantileTransformer {
                 )));
             }
 
-            vals.sort_by(|a, b| a.total_cmp(b));
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
 
             let references = compute_quantile_references(&vals, n_quantiles);
 
@@ -163,6 +195,120 @@ impl Fit<DataFrame> for QuantileTransformer {
         self.fitted = true;
 
         Ok(())
+    }
+}
+
+/// Batched fit: the reference grid of each column comes from a
+/// [t-digest](crate::streaming::online_stats::OnlineStatistics::new_with_quantiles),
+/// so it is approximate. The error is smallest near the tails. On the
+/// uniform and skewed samples in the tests (20,000 values in 100 batches) the
+/// references stayed within about 1% of the exact rank, but that is a
+/// measurement, not a bound: heavily tied data can put a single reference or
+/// transformed value off by more, a few percentage points in one probe. The
+/// first and last
+/// references are the exact minimum and maximum. Every other rule of `fit`
+/// applies: `n_quantiles` is validated before any batch is read, the grid has
+/// `min(n_quantiles, n_samples)` points where `n_samples` counts the rows of
+/// every batch (nulls and `NaN` included), a column with all values equal gets
+/// a degenerate grid, and a column with no finite value is an error.
+/// Differences from `fit`:
+///
+/// * The references depend on the order of the batches.
+/// * They differ from `fit` even for one batch: the digest places each value at the middle of
+///   its rank interval where `fit` interpolates between order statistics, so on a column of up
+///   to about fifty values a reference can be off by up to `0.5 / n` in rank for `n` values (the
+///   quartiles of `1..=5` are `1.75` and `4.25`, where `fit` gives `2` and `4`). From about a
+///   hundred values the digest compresses and the error is the one stated above.
+/// * The digest keeps about 100 centroids, so a grid denser than that
+///   interpolates between centroids and adds no resolution.
+/// * Memory is bounded (about 100 centroids and a buffer of 500 values per
+///   column), whatever the number of rows.
+///
+/// Available with the `quantiles` cargo feature.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut qt = QuantileTransformer::new();
+/// qt.partial_fit(df!("x" => [1.0, 2.0, 3.0])?)?;
+/// qt.partial_fit(df!("x" => [4.0, 5.0])?)?;
+/// qt.finalize_fit()?;
+/// let out = qt.transform(df!("x" => [1.0, 5.0, 9.0])?)?;
+/// let x = out.column("x")?.f64()?;
+/// // The minimum and maximum are exact references; larger values clip to 1.
+/// assert_eq!((x.get(0), x.get(1), x.get(2)), (Some(0.0), Some(1.0), Some(1.0)));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(feature = "quantiles")]
+impl FitPartial<DataFrame> for QuantileTransformer {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        const WHO: &str = "QuantileTransformer.partial_fit";
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.check_n_quantiles(WHO)?;
+        let partial = self.partial.get_or_insert_with(|| QuantilePartial {
+            stats: PerColumnOnlineStatistics::new_with_quantiles(),
+            rows: 0,
+        });
+        partial.stats.add_batch(&x, WHO)?;
+        partial.rows = partial.rows.saturating_add(x.height());
+        self.fitted = false;
+        self.references = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        const WHO: &str = "QuantileTransformer.finalize_fit";
+        self.fitted = false;
+        self.references = None;
+        let stats = require_started(
+            self.partial.as_ref().map(|p| &p.stats),
+            "QuantileTransformer",
+        )?;
+        self.check_n_quantiles(WHO)?;
+        let rows = self.partial.as_ref().map_or(0, |p| p.rows);
+        let n_quantiles = self.n_quantiles.min(rows);
+        let qs: Vec<f64> = if n_quantiles == 1 {
+            vec![0.5]
+        } else {
+            (0..n_quantiles)
+                .map(|i| i as f64 / (n_quantiles - 1) as f64)
+                .collect()
+        };
+
+        let refs = stats
+            .iter()
+            .map(|(name, col)| {
+                let Some(mut references) = col.quantiles(&qs) else {
+                    return Err(Error::Computation(format!(
+                        "QuantileTransformer: column '{name}' has no non-null, finite values. \
+                         Cannot compute quantiles for an all-null or all-NaN column. \
+                         Impute first or drop the column."
+                    )));
+                };
+                // The outer references are the exact extremes, as in `fit`.
+                if n_quantiles > 1 {
+                    references[0] = col.min();
+                    references[n_quantiles - 1] = col.max();
+                }
+                Ok(QuantileRef {
+                    name: name.to_owned(),
+                    references,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        self.references = Some(refs);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.fitted = false;
+        self.references = None;
+        self.partial = None;
     }
 }
 
@@ -385,7 +531,7 @@ fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q
         return 1.0;
     }
 
-    let lo = match references.binary_search_by(|r| r.total_cmp(&v)) {
+    let lo = match references.binary_search_by(|r| r.partial_cmp(&v).unwrap_or(Ordering::Equal)) {
         Ok(i) => {
             return i as f64 / (n_q - 1) as f64;
         }
