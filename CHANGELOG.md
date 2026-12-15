@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- `PolynomialFeatures::builder()` now defaults to `include_bias(true)`, as its
+  documentation, `PolynomialFeatures::new` and `Default` already said
+  (#543). The builder used to default to `false`, so
+  `builder().degree(n).build()` now emits a `bias` column and rejects an input
+  column named `bias` at `fit`. Call `.include_bias(false)` to keep the
+  previous output.
+
 ## [0.7.0] - 2026-12-14
 
 **Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)
