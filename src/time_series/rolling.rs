@@ -9,6 +9,8 @@ use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
+use super::{column_names, ensure_new_column, push_generated};
+
 /// Rolling window function to apply.
 #[derive(Clone, Copy)]
 pub enum RollingFn {
@@ -33,7 +35,9 @@ pub enum RollingFn {
 /// `NaN` propagates through [`RollingFn::Mean`], [`RollingFn::Sum`], and
 /// [`RollingFn::Std`]: a complete window containing a `NaN` produces `NaN`.
 /// Every configured column must be [`Float64`](DataType::Float64); `fit`
-/// rejects any other dtype with [`Error::InvalidInput`].
+/// rejects any other dtype with [`Error::InvalidInput`]. `fit`, `transform`
+/// and `feature_names_out` also return [`Error::InvalidInput`] when a
+/// generated name already exists, instead of overwriting that column.
 ///
 /// # Example
 ///
@@ -109,6 +113,28 @@ impl RollingAggregator {
     }
 }
 
+impl RollingAggregator {
+    /// The input columns plus each generated column, in `transform` order.
+    /// A generated name that already exists is an error.
+    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
+        let fn_name = match self.function {
+            RollingFn::Mean => "mean",
+            RollingFn::Std => "std",
+            RollingFn::Min => "min",
+            RollingFn::Max => "max",
+            RollingFn::Sum => "sum",
+        };
+        // `transform` reads each source from the growing output frame.
+        let mut names = input_columns.to_vec();
+        for col in &self.columns {
+            ensure_required_present(&names, std::slice::from_ref(col), "RollingAggregator")?;
+            let generated = format!("{col}_{fn_name}_{}", self.window_size);
+            push_generated(&mut names, generated, "RollingAggregator", phase)?;
+        }
+        Ok(names)
+    }
+}
+
 impl Fit<DataFrame> for RollingAggregator {
     type Output = ();
 
@@ -144,6 +170,7 @@ impl Fit<DataFrame> for RollingAggregator {
                 )));
             }
         }
+        self.output_names(&column_names(&x), "fit")?;
         self.fitted = true;
         Ok(())
     }
@@ -178,6 +205,7 @@ impl Transform<DataFrame> for RollingAggregator {
             };
             let rolled = self.rolling_series(&s)?;
             let rolled_name = format!("{}_{}_{}", col, fn_name, self.window_size);
+            ensure_new_column(&out, &rolled_name, "RollingAggregator")?;
             out.with_column(rolled.with_name(rolled_name.as_str().into()).into())
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
@@ -190,23 +218,7 @@ impl FeatureNamesOut for RollingAggregator {
     /// The input columns plus `{column}_{function}_{window}`.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "RollingAggregator")?;
-        let fn_name = match self.function {
-            RollingFn::Mean => "mean",
-            RollingFn::Std => "std",
-            RollingFn::Min => "min",
-            RollingFn::Max => "max",
-            RollingFn::Sum => "sum",
-        };
-        // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
-        for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "RollingAggregator")?;
-            let generated = format!("{col}_{fn_name}_{}", self.window_size);
-            if !names.contains(&generated) {
-                names.push(generated);
-            }
-        }
-        Ok(names)
+        self.output_names(input_columns, "feature_names_out")
     }
 }
 
