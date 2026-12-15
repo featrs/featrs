@@ -665,7 +665,7 @@ OutlierClipper(MAD) | tiny | ok, a unchanged
 Winsorizer | zerorange | ok, a unchanged
 Winsorizer | allnull | fit error Computation
 Winsorizer | tiny | ok, a varies
-VarianceThreshold | zerorange | ok, a unchanged
+VarianceThreshold | zerorange | fit error InvalidInput
 VarianceThreshold | allnull | fit error InvalidInput
 VarianceThreshold | tiny | ok, a unchanged
 CorrelationThreshold(Pearson) | zerorange | ok, a unchanged

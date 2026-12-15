@@ -30,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also requires its input to be exactly the fitted column, by name, in
   `transform` and `feature_names_out`. It used to encode whatever column came
   first, and panicked on a frame with no columns (#193).
+- `VarianceThreshold` now keeps a feature only when its variance is strictly
+  greater than the threshold, as scikit-learn does (#279). The default
+  `threshold = 0.0` therefore removes constant columns (and a column with one
+  finite value) instead of keeping every column, and a variance exactly equal
+  to a positive threshold is dropped. A non-constant column whose variance
+  underflows to `0.0` is still kept at the default threshold. When no feature
+  passes, `fit` and `finalize_fit` return `Error::InvalidInput` as before, so
+  the default threshold now errors on a frame of constant columns.
 
 ## [0.7.0] - 2026-12-14
 
