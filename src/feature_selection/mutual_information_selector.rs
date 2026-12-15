@@ -375,14 +375,15 @@ fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 
 
     let (x_lo, x_hi) = range_of(pairs, |&(x, _)| x);
     let (y_lo, y_hi) = range_of(pairs, |&(_, y)| y);
-    let (x_span, y_span) = (x_hi - x_lo, y_hi - y_lo);
-    if x_span <= 0.0 || y_span <= 0.0 {
+    if x_hi <= x_lo || y_hi <= y_lo {
         // A constant feature carries no information about the target, and a
         // constant target carries none about any feature.
         return 0.0;
     }
+    let x_unit = UnitScale::new(x_lo, x_hi);
+    let y_unit = UnitScale::new(y_lo, y_hi);
 
-    let features: Vec<f64> = pairs.iter().map(|&(x, _)| (x - x_lo) / x_span).collect();
+    let features: Vec<f64> = pairs.iter().map(|&(x, _)| x_unit.apply(x)).collect();
     let targets: Vec<f64> = pairs.iter().map(|&(_, y)| y).collect();
 
     match task {
@@ -393,7 +394,7 @@ fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 
             let scaled: Vec<(f64, f64)> = features
                 .iter()
                 .zip(&targets)
-                .map(|(&x, &y)| (x, (y - y_lo) / y_span))
+                .map(|(&x, &y)| (x, y_unit.apply(y)))
                 .collect();
             estimate_mi(&scaled, n_neighbors).max(0.0)
         }
@@ -427,6 +428,43 @@ fn without_singleton_labels(pairs: &[(f64, f64)]) -> Vec<(f64, f64)> {
         .filter(|&&(_, label)| counts[&label_key(label)] >= 2)
         .copied()
         .collect()
+}
+
+/// Maps `[lo, hi]` onto `[0, 1]` as `(v - lo) / (hi - lo)`.
+///
+/// Finite endpoints of opposite sign can have a span past `f64::MAX`, which
+/// would send every value to 0. Then all three are first divided by the larger
+/// endpoint magnitude, which keeps the span finite and the ranking intact. An
+/// in-range span keeps the plain formula, so ordinary inputs score exactly as
+/// before.
+struct UnitScale {
+    divisor: f64,
+    lo: f64,
+    span: f64,
+}
+
+impl UnitScale {
+    fn new(lo: f64, hi: f64) -> Self {
+        let span = hi - lo;
+        if span.is_finite() {
+            return Self {
+                divisor: 1.0,
+                lo,
+                span,
+            };
+        }
+        let divisor = lo.abs().max(hi.abs());
+        let (lo, hi) = (lo / divisor, hi / divisor);
+        Self {
+            divisor,
+            lo,
+            span: hi - lo,
+        }
+    }
+
+    fn apply(&self, v: f64) -> f64 {
+        (v / self.divisor - self.lo) / self.span
+    }
 }
 
 /// Smallest and largest value of one coordinate of `pairs`.
@@ -716,6 +754,48 @@ mod tests {
             .iter()
             .map(|n| n.to_string())
             .collect()
+    }
+
+    /// #244: a finite feature whose range overflows `f64` scores like the
+    /// same feature at an ordinary scale, instead of collapsing to one point
+    /// and outranking the informative feature.
+    #[test]
+    fn test_overflowing_feature_range_is_scale_invariant() {
+        let n = 40usize;
+        let sign = |i: usize| if i % 2 == 0 { -1.0 } else { 1.0 };
+        let huge: Vec<f64> = (0..n).map(|i| sign(i) * 1.6e308).collect();
+        let unit: Vec<f64> = (0..n).map(sign).collect();
+        let dep: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let mut state = 7u64;
+        let target: Vec<f64> = dep
+            .iter()
+            .map(|d| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                d + 20.0 * (((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0)
+            })
+            .collect();
+        let col = |name: &str, v: &[f64]| Column::from(Series::new(name.into(), v));
+        let x = DataFrame::new(
+            n,
+            vec![col("huge", &huge), col("unit", &unit), col("dep", &dep)],
+        )
+        .unwrap();
+        let y = DataFrame::new(n, vec![col("target", &target)]).unwrap();
+        let mut selector = MutualInformationSelector::new()
+            .k(1)
+            .task(MITask::Regression);
+        selector.fit(x.clone(), y).unwrap();
+        let scores: std::collections::HashMap<&str, f64> = selector
+            .scores()
+            .unwrap()
+            .iter()
+            .map(|(name, score)| (name.as_str(), *score))
+            .collect();
+        assert_eq!(scores["huge"], scores["unit"]);
+        let selected = selector.transform(x).unwrap();
+        assert_eq!(selected.get_column_names()[0].as_str(), "dep");
     }
 
     #[test]
