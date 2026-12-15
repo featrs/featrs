@@ -12,6 +12,7 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
+use std::collections::HashSet;
 
 /// How the EWMA smoothing factor is configured.
 ///
@@ -405,7 +406,8 @@ impl Fit<DataFrame> for ExponentiallyWeightedMovingAverage {
         let alpha = self.resolve_alpha()?;
         self.alpha = alpha;
 
-        let mut generated = Vec::with_capacity(self.columns.len());
+        // Every output name has the same suffix, so only repeated sources can collide.
+        let mut seen_sources = HashSet::with_capacity(self.columns.len());
         for col in &self.columns {
             let c = x
                 .column(col.as_str())
@@ -424,13 +426,12 @@ impl Fit<DataFrame> for ExponentiallyWeightedMovingAverage {
                     name
                 )));
             }
-            if generated.contains(&name) {
+            if !seen_sources.insert(col.as_str()) {
                 return Err(Error::InvalidInput(format!(
                     "EWMA: generated output name '{}' collides with another generated column.",
                     name
                 )));
             }
-            generated.push(name);
         }
 
         self.fitted = true;

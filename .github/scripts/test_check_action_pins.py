@@ -41,6 +41,16 @@ class UnpinnedRefsTest(unittest.TestCase):
         workflow = "steps:\n  - uses: actions/checkout@v4\n"
         self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])
 
+    def test_block_plain_reference_keeps_punctuation(self):
+        for suffix in (",preview", "]preview", "}preview", "#preview"):
+            with self.subTest(suffix=suffix):
+                ref = f"example/action@v1{suffix}"
+                workflow = f"steps:\n  - uses: {ref} # release\n"
+                self.assertEqual(
+                    problems(workflow),
+                    [(2, f"{ref} is not pinned to a full-length commit SHA")],
+                )
+
     def test_tag_on_the_next_line_fails(self):
         workflow = "steps:\n  - uses:\n      actions/checkout@v4\n"
         self.assertEqual(problems(workflow), [(2, NOT_ON_LINE)])
@@ -73,7 +83,7 @@ class UnpinnedRefsTest(unittest.TestCase):
             "  - { name: Check out,\n"
             "      id: checkout, uses: actions/checkout@v4 }\n"
             "  - { name: Check out,\n"
-            f"      id: pinned, uses: actions/checkout@{SHA} }}\n"
+            f"      uses: actions/checkout@{SHA}, id: pinned }}\n"
         )
         self.assertEqual(problems(workflow), [(3, TAG_PROBLEM)])
 

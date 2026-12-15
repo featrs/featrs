@@ -45,6 +45,12 @@ pub enum Remainder {
 /// With `Remainder::Passthrough`, later inputs must include every fitted
 /// remainder column. Additional unspecified columns are ignored.
 ///
+/// Every transformer output must keep the input row count; `transform` returns
+/// [`Error::InvalidInput`] naming the transformer otherwise. A transformer that
+/// returns no columns contributes nothing to the output. A transformer's error
+/// keeps its variant ([`Error::InvalidInput`], [`Error::NotFitted`] or
+/// [`Error::Computation`]) and gains its name and the failing phase.
+///
 /// # Output column names
 ///
 /// Transformers preserve their input names or generate new ones, and a
@@ -101,10 +107,12 @@ impl ColumnTransformer {
     }
 }
 
-fn wrap_child_error(e: Error, t_name: &str) -> Error {
+/// Name the failing child and phase while keeping the child's error variant,
+/// as `Pipeline` and `FeatureUnion` do.
+fn wrap_child_error(e: Error, t_name: &str, phase: &str) -> Error {
     let msg = format!(
-        "ColumnTransformer: transformer '{}' failed during feature_names_out: {}",
-        t_name, e
+        "ColumnTransformer: transformer '{}' failed during {}: {}",
+        t_name, phase, e
     );
     match e {
         Error::NotFitted(_) => Error::NotFitted(msg),
@@ -175,12 +183,9 @@ impl Fit<DataFrame> for ColumnTransformer {
                     e
                 ))
             })?;
-            transformer.fit(subset).map_err(|e| {
-                Error::Computation(format!(
-                    "ColumnTransformer: transformer '{}' failed during fit: {}",
-                    t_name, e
-                ))
-            })?;
+            transformer
+                .fit(subset)
+                .map_err(|e| wrap_child_error(e, t_name, "fit"))?;
         }
         self.fitted_remainder = Some(remainder);
         Ok(())
@@ -216,12 +221,23 @@ impl Transform<DataFrame> for ColumnTransformer {
                     e
                 ))
             })?;
-            let transformed = transformer.transform(subset).map_err(|e| {
-                Error::Computation(format!(
-                    "ColumnTransformer: transformer '{}' failed during transform: {}",
-                    t_name, e
-                ))
-            })?;
+            let transformed = transformer
+                .transform(subset)
+                .map_err(|e| wrap_child_error(e, t_name, "transform"))?;
+            // Check the row count first, so a zero-width output cannot skip
+            // it: stacking would otherwise truncate or fail on a short part.
+            if transformed.height() != x.height() {
+                return Err(Error::InvalidInput(format!(
+                    "ColumnTransformer: transformer '{}' returned {} rows but the input has {} rows.",
+                    t_name,
+                    transformed.height(),
+                    x.height()
+                )));
+            }
+            if transformed.width() == 0 {
+                // A transformer that drops every column contributes nothing.
+                continue;
+            }
             parts.push((format!("transformer '{}'", t_name), transformed));
         }
 
@@ -302,7 +318,7 @@ impl FeatureNamesOut for ColumnTransformer {
             names.extend(
                 transformer
                     .feature_names_out(columns)
-                    .map_err(|e| wrap_child_error(e, t_name))?,
+                    .map_err(|e| wrap_child_error(e, t_name, "feature_names_out"))?,
             );
         }
         for name in remainder {
@@ -342,11 +358,160 @@ mod tests {
         DataFrame::new(3, vec![a, b, c]).unwrap()
     }
 
+    /// Test-only transformer that keeps only the first row.
+    struct RowDropper;
+
+    impl Fit<DataFrame> for RowDropper {
+        type Output = ();
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for RowDropper {
+        type Output = DataFrame;
+        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+            Ok(x.head(Some(1)))
+        }
+    }
+
+    /// Test-only transformer that drops every column but keeps the rows.
+    struct ColumnDropper;
+
+    impl Fit<DataFrame> for ColumnDropper {
+        type Output = ();
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for ColumnDropper {
+        type Output = DataFrame;
+        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+            let none: Vec<&str> = Vec::new();
+            x.select(none)
+                .map_err(|e| Error::Computation(e.to_string()))
+        }
+    }
+
+    impl FeatureNamesOut for RowDropper {
+        fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
+            Ok(input_columns.to_vec())
+        }
+    }
+    impl FeatureNamesOut for ColumnDropper {
+        fn feature_names_out(&self, _input_columns: &[String]) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
     fn names(df: &DataFrame) -> Vec<String> {
         df.get_column_names()
             .iter()
             .map(|name| name.to_string())
             .collect()
+    }
+
+    /// #232: a delegate that changes the row count is rejected by name.
+    #[test]
+    fn test_column_transformer_rejects_row_count_change() {
+        let mut ct = ColumnTransformer::new(
+            vec![("drop_rows".into(), Box::new(RowDropper), vec!["a".into()])],
+            Remainder::Passthrough,
+        );
+        let df = make_test_df();
+        ct.fit(df.clone()).unwrap();
+        match ct.transform(df).unwrap_err() {
+            Error::InvalidInput(msg) => {
+                assert!(msg.contains("'drop_rows' returned 1 rows"), "{msg}")
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    /// #232: a zero-width delegate output contributes nothing; with nothing
+    /// else to emit, transform reports that no output columns were produced.
+    #[test]
+    fn test_column_transformer_skips_zero_width_output() {
+        let df = make_test_df();
+        let mut ct = ColumnTransformer::new(
+            vec![
+                (
+                    "drop_cols".into(),
+                    Box::new(ColumnDropper),
+                    vec!["a".into()],
+                ),
+                (
+                    "scale_b".into(),
+                    Box::new(StandardScaler::new()),
+                    vec!["b".into()],
+                ),
+            ],
+            Remainder::Drop,
+        );
+        ct.fit(df.clone()).unwrap();
+        assert_eq!(names(&ct.transform(df.clone()).unwrap()), ["b"]);
+
+        let mut ct = ColumnTransformer::new(
+            vec![(
+                "drop_cols".into(),
+                Box::new(ColumnDropper),
+                vec!["a".into()],
+            )],
+            Remainder::Drop,
+        );
+        ct.fit(df.clone()).unwrap();
+        match ct.transform(df).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(msg.contains("no output columns"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    /// #223: a delegate's InvalidInput stays InvalidInput, naming the
+    /// transformer and phase.
+    #[test]
+    fn test_column_transformer_preserves_delegate_error_variant() {
+        let df =
+            DataFrame::new(2, vec![Column::from(Series::new("s".into(), &["x", "y"]))]).unwrap();
+        let mut ct = ColumnTransformer::new(
+            vec![(
+                "scale".into(),
+                Box::new(StandardScaler::new()),
+                vec!["s".into()],
+            )],
+            Remainder::Drop,
+        );
+        match ct.fit(df).unwrap_err() {
+            Error::InvalidInput(msg) => {
+                assert!(
+                    msg.contains("transformer 'scale' failed during fit"),
+                    "{msg}"
+                )
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+
+        let df = make_test_df();
+        let mut ct = ColumnTransformer::new(
+            vec![(
+                "scale".into(),
+                Box::new(StandardScaler::new()),
+                vec!["a".into()],
+            )],
+            Remainder::Drop,
+        );
+        ct.fit(df.clone()).unwrap();
+        let mut renamed = df.select(["a"]).unwrap();
+        renamed
+            .with_column(Column::from(Series::new("a".into(), &["p", "q", "r"])))
+            .unwrap();
+        match ct.transform(renamed).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(
+                msg.contains("transformer 'scale' failed during transform"),
+                "{msg}"
+            ),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
     }
 
     #[test]

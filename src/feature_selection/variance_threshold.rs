@@ -95,6 +95,10 @@ impl Fit<DataFrame> for VarianceThreshold {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
+        // Reset first so a failed re-fit cannot leave the previous selection
+        // usable by transform.
+        self.fitted = false;
+        self.selected_columns = None;
         self.partial = None;
         if x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -315,6 +319,16 @@ mod tests {
         let a = Column::from(Series::new("low_var".into(), &[1.0f64, 1.0, 1.0]));
         let b = Column::from(Series::new("high_var".into(), &[1.0f64, 5.0, 9.0]));
         DataFrame::new(3, vec![a, b]).unwrap()
+    }
+
+    /// #227: a failed re-fit leaves the selector unfitted.
+    #[test]
+    fn test_variance_threshold_failed_refit_clears_state() {
+        let df = make_test_df();
+        let mut vt = VarianceThreshold::new(0.0);
+        vt.fit(df.clone()).unwrap();
+        assert!(vt.fit(df.head(Some(0))).is_err());
+        assert!(matches!(vt.transform(df).unwrap_err(), Error::NotFitted(_)));
     }
 
     #[test]
