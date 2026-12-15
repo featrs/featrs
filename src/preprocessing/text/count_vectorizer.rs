@@ -434,7 +434,10 @@ impl Fit<DataFrame> for CountVectorizer {
         let mut kept: Vec<(String, u64)> = stats
             .into_iter()
             .filter(|(_, (doc_freq, _))| {
-                *doc_freq >= self.min_df as u64 && *doc_freq as f64 <= self.max_df * n_docs
+                // Divide rather than multiply: `df / n_docs` is correctly
+                // rounded, so a term in exactly `max_df` of the documents
+                // compares equal, where `max_df * n_docs` can round below it.
+                *doc_freq >= self.min_df as u64 && *doc_freq as f64 / n_docs <= self.max_df
             })
             .map(|(term, (_, total_freq))| (term, total_freq))
             .collect();
@@ -671,6 +674,16 @@ mod tests {
         let (v, df) = fit_on(&pair, CountVectorizer::new().column("text").max_df(0.5));
         let out = v.transform(df).unwrap();
         assert_eq!(names(&out), vec!["dog"]);
+    }
+
+    /// #234: a term whose document frequency equals `max_df` exactly is kept,
+    /// even where `max_df * n_docs` rounds below the count (0.29 * 100).
+    #[test]
+    fn test_max_df_keeps_term_at_exact_threshold() {
+        let corpus: Vec<&str> = (0..100).map(|i| if i < 29 { "x q" } else { "q" }).collect();
+        let (v, df) = fit_on(&corpus, CountVectorizer::new().column("text").max_df(0.29));
+        let out = v.transform(df).unwrap();
+        assert_eq!(names(&out), vec!["x"]);
     }
 
     /// `max_features` ranks by corpus frequency and breaks ties alphabetically.
