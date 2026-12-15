@@ -22,6 +22,8 @@ use std::collections::HashSet;
 /// Only the `Float64` columns seen at fit are expanded. Every other column
 /// (an identifier, a label, or a column that only appears at transform) is
 /// preserved unchanged in the output, after the generated features.
+/// `transform` rejects a fitted column that arrives with another dtype with
+/// [`Error::InvalidInput`], whatever the degree.
 ///
 /// The number of generated terms grows as a power of the input column count
 /// (`C(n + degree, degree) - 1`, or the sum of `C(n, k)` for `k` up to
@@ -507,6 +509,27 @@ impl Transform<DataFrame> for PolynomialFeatures {
             )
         })?;
         self.check_term_budget(input_columns.len())?;
+        // Check every fitted column up front. A degree-1 term reuses the
+        // column as is, so without this an `Int64` or `String` column would
+        // pass through at degree 1 while higher degrees reject it.
+        for name in input_columns {
+            let dtype = x
+                .column(name)
+                .map_err(|e| {
+                    Error::InvalidInput(format!(
+                        "PolynomialFeatures.transform: column '{}' not found. \
+                         The transformer was fitted on columns: {:?}. {}",
+                        name, input_columns, e
+                    ))
+                })?
+                .dtype();
+            if *dtype != DataType::Float64 {
+                return Err(Error::InvalidInput(format!(
+                    "PolynomialFeatures.transform: column '{name}' was Float64 at fit \
+                     but is {dtype}. Cast it to Float64 before transform."
+                )));
+            }
+        }
 
         let mut columns: Vec<Column> = Vec::new();
         let n_rows = x.height();
@@ -1298,5 +1321,39 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("1001819 terms"), "{msg}");
         assert!(msg.contains("max_terms budget of 1000000"), "{msg}");
+    }
+
+    #[test]
+    fn test_transform_rejects_dtype_change_at_every_degree() {
+        let fit_df = DataFrame::new(
+            3,
+            vec![Column::from(Series::new("a".into(), &[1.0_f64, 2.0, 3.0]))],
+        )
+        .unwrap();
+        let ints = DataFrame::new(
+            3,
+            vec![Column::from(Series::new("a".into(), &[1_i64, 2, 3]))],
+        )
+        .unwrap();
+        let strings = DataFrame::new(
+            3,
+            vec![Column::from(Series::new("a".into(), &["1", "2", "3"]))],
+        )
+        .unwrap();
+        for degree in [1, 2] {
+            for interaction_only in [false, true] {
+                let mut pf = PolynomialFeatures::new(degree)
+                    .unwrap()
+                    .interaction_only(interaction_only);
+                pf.fit(fit_df.clone()).unwrap();
+                for bad in [&ints, &strings] {
+                    let err = pf.transform(bad.clone()).unwrap_err();
+                    assert!(
+                        matches!(&err, Error::InvalidInput(m) if m.contains("'a' was Float64 at fit")),
+                        "degree {degree}, interaction_only {interaction_only}: {err:?}"
+                    );
+                }
+            }
+        }
     }
 }
