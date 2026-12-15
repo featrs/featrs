@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_output_cells` budget now return `Error::InvalidInput`. Callers that
   matched `Error::Computation` for those errors need to match the delegate's
   variant.
+- `LabelEncoder` and `OrdinalEncoder` reject a category that was not seen
+  during `fit` with `Error::InvalidInput` instead of encoding it as null,
+  matching `OneHotEncoder` (#231, #197). Both take
+  `.handle_unknown(HandleUnknown::Ignore)` to keep the null. `LabelEncoder`
+  also requires its input to be exactly the fitted column, by name, in
+  `transform` and `feature_names_out`. It used to encode whatever column came
+  first, and panicked on a frame with no columns (#193).
 
 ## [0.7.0] - 2026-12-14
 

@@ -46,11 +46,13 @@ fn column_unique_strings(col: &Column) -> Result<Vec<String>> {
     Ok(unique)
 }
 
-/// How [`OneHotEncoder`] treats a category that is present at `transform`
-/// time but was never observed during `fit`.
+/// How [`OneHotEncoder`], [`LabelEncoder`] and [`OrdinalEncoder`] treat a
+/// category that is present at `transform` time but was never observed during
+/// `fit`.
 ///
 /// The policy only applies to non-null values: a null is not a category, so
-/// nulls keep the encoder's usual all-zeros encoding and never trigger an
+/// nulls keep the encoder's usual encoding (an all-zeros row for
+/// `OneHotEncoder`, a null for the integer encoders) and never trigger an
 /// unseen-category error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HandleUnknown {
@@ -62,7 +64,9 @@ pub enum HandleUnknown {
     /// baseline category when `drop_first` is enabled.
     #[default]
     Error,
-    /// Encode unseen categories as an all-zeros row instead of failing.
+    /// Encode unseen categories instead of failing: as an all-zeros row in
+    /// [`OneHotEncoder`], and as a null in [`LabelEncoder`] and
+    /// [`OrdinalEncoder`].
     ///
     /// This makes the historical behaviour explicit for callers who want it.
     ///
@@ -399,6 +403,11 @@ impl Transform<DataFrame> for OneHotEncoder {
 /// Encode labels as integers `0` to `n_classes - 1`.
 ///
 /// Operates on a single string column. The mapping is sorted alphabetically.
+/// `transform` expects a frame holding exactly the column `fit` saw, by name,
+/// and rejects any other frame with [`Error::InvalidInput`]. A class that was
+/// not seen during `fit` is rejected too, unless
+/// [`handle_unknown`](Self::handle_unknown) is [`HandleUnknown::Ignore`], which
+/// encodes it as null. A null input stays null under either policy.
 ///
 /// # Example
 ///
@@ -418,18 +427,53 @@ impl Transform<DataFrame> for OneHotEncoder {
 /// ```
 pub struct LabelEncoder {
     fitted: bool,
+    column: Option<String>,
     classes: Option<Vec<String>>,
     mapping: Option<HashMap<String, usize>>,
+    handle_unknown: HandleUnknown,
 }
 
 impl LabelEncoder {
-    /// Create a new `LabelEncoder`.
+    /// Create a new `LabelEncoder`. Unseen classes are rejected at
+    /// `transform` time; see [`handle_unknown`](Self::handle_unknown).
     pub fn new() -> Self {
         Self {
             fitted: false,
+            column: None,
             classes: None,
             mapping: None,
+            handle_unknown: HandleUnknown::default(),
         }
+    }
+
+    /// How to treat a class seen at `transform` time but not at `fit` time
+    /// (default: [`HandleUnknown::Error`]). [`HandleUnknown::Ignore`] encodes
+    /// it as null.
+    ///
+    /// This is a `transform`-time policy, so it can be changed on a fitted
+    /// encoder without refitting.
+    pub fn handle_unknown(mut self, value: HandleUnknown) -> Self {
+        self.handle_unknown = value;
+        self
+    }
+
+    /// The single fitted column, or an error naming what `transform` and
+    /// `feature_names_out` received instead.
+    fn check_columns<'a>(&'a self, names: &[&str], op: &str) -> Result<&'a str> {
+        let column = self.column.as_deref().ok_or_else(|| {
+            Error::NotFitted(
+                "LabelEncoder has not been fitted. \
+                 Call .fit(dataframe) before .transform()."
+                    .into(),
+            )
+        })?;
+        if names != [column] {
+            return Err(Error::InvalidInput(format!(
+                "LabelEncoder.{op}: expected the single fitted column '{column}', \
+                 got columns {names:?}."
+            )));
+        }
+        Ok(column)
     }
 }
 
@@ -446,6 +490,7 @@ impl Fit<DataFrame> for LabelEncoder {
         // Reset any previously learned state so a failed re-fit cannot leave
         // stale mappings behind.
         self.fitted = false;
+        self.column = None;
         self.classes = None;
         self.mapping = None;
 
@@ -473,6 +518,7 @@ impl Fit<DataFrame> for LabelEncoder {
             .map(|(i, c)| (c.clone(), i))
             .collect();
 
+        self.column = Some(col.name().to_string());
         self.classes = Some(classes);
         self.mapping = Some(mapping);
         self.fitted = true;
@@ -498,6 +544,8 @@ impl Transform<DataFrame> for LabelEncoder {
                     .into(),
             )
         })?;
+        let names: Vec<&str> = x.get_column_names().iter().map(|n| n.as_str()).collect();
+        let column = self.check_columns(&names, "transform")?;
         let s = x.columns()[0].as_materialized_series();
         let ca = s.str().map_err(|e| {
             Error::InvalidInput(format!(
@@ -508,6 +556,15 @@ impl Transform<DataFrame> for LabelEncoder {
             ))
         })?;
 
+        if self.handle_unknown == HandleUnknown::Error
+            && let Some(unseen) = ca.iter().flatten().find(|v| !mapping.contains_key(*v))
+        {
+            return Err(Error::InvalidInput(format!(
+                "LabelEncoder.transform: column '{column}' has class '{unseen}', which \
+                 was not seen during fit. Refit on data that includes it, or use \
+                 .handle_unknown(HandleUnknown::Ignore) to encode unseen classes as null."
+            )));
+        }
         let encoded: ChunkedArray<UInt32Type> = ca
             .iter()
             .map(|opt| opt.and_then(|v| mapping.get(v).copied().map(|x| x as u32)))
@@ -523,7 +580,10 @@ impl Transform<DataFrame> for LabelEncoder {
 /// Encode categorical features as integer columns.
 ///
 /// Similar to [`LabelEncoder`] but operates on multiple columns at once.
-/// Each column receives its own `0..n_categories` mapping.
+/// Each column receives its own `0..n_categories` mapping. A category that was
+/// not seen during `fit` is rejected with [`Error::InvalidInput`], unless
+/// [`handle_unknown`](Self::handle_unknown) is [`HandleUnknown::Ignore`], which
+/// encodes it as null. A null input stays null under either policy.
 ///
 /// # Example
 ///
@@ -544,12 +604,26 @@ impl Transform<DataFrame> for LabelEncoder {
 pub struct OrdinalEncoder {
     fitted: bool,
     categories: Option<Vec<(String, HashMap<String, u32>)>>,
+    handle_unknown: HandleUnknown,
 }
 
 impl OrdinalEncoder {
-    /// Create a new `OrdinalEncoder`.
+    /// How to treat a category seen at `transform` time but not at `fit` time
+    /// (default: [`HandleUnknown::Error`]). [`HandleUnknown::Ignore`] encodes
+    /// it as null.
+    ///
+    /// This is a `transform`-time policy, so it can be changed on a fitted
+    /// encoder without refitting.
+    pub fn handle_unknown(mut self, value: HandleUnknown) -> Self {
+        self.handle_unknown = value;
+        self
+    }
+
+    /// Create a new `OrdinalEncoder`. Unseen categories are rejected at
+    /// `transform` time; see [`handle_unknown`](Self::handle_unknown).
     pub fn new() -> Self {
         Self {
+            handle_unknown: HandleUnknown::default(),
             fitted: false,
             categories: None,
         }
@@ -651,6 +725,16 @@ impl Transform<DataFrame> for OrdinalEncoder {
                 ))
             })?;
 
+            if self.handle_unknown == HandleUnknown::Error
+                && let Some(unseen) = ca.iter().flatten().find(|v| !mapping.contains_key(*v))
+            {
+                return Err(Error::InvalidInput(format!(
+                    "OrdinalEncoder.transform: column '{name}' has category '{unseen}', \
+                     which was not seen during fit. Refit on data that includes it, or \
+                     use .handle_unknown(HandleUnknown::Ignore) to encode unseen \
+                     categories as null."
+                )));
+            }
             let encoded: ChunkedArray<UInt32Type> = ca
                 .iter()
                 .map(|opt| opt.and_then(|v| mapping.get(v).copied()))
@@ -1366,17 +1450,12 @@ impl FeatureNamesOut for OneHotEncoder {
 }
 
 impl FeatureNamesOut for LabelEncoder {
-    /// `transform` renames the input's single column to its own name.
+    /// The single fitted column, under its own name.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "LabelEncoder")?;
-        let first = input_columns.first().ok_or_else(|| {
-            Error::InvalidInput(
-                "LabelEncoder.feature_names_out: the input must contain at least one \
-                 column."
-                    .into(),
-            )
-        })?;
-        Ok(vec![first.clone()])
+        let names: Vec<&str> = input_columns.iter().map(String::as_str).collect();
+        let column = self.check_columns(&names, "feature_names_out")?;
+        Ok(vec![column.to_string()])
     }
 }
 
@@ -1686,6 +1765,98 @@ mod tests {
         enc.fit(ok.clone()).unwrap();
         enc = enc.drop_first(false).handle_unknown(HandleUnknown::Ignore);
         assert!(enc.transform(ok).is_ok());
+    }
+
+    fn opt_str_frame(name: &str, values: &[Option<&str>]) -> DataFrame {
+        DataFrame::new(
+            values.len(),
+            vec![Column::from(Series::new(name.into(), values))],
+        )
+        .unwrap()
+    }
+
+    fn u32_values(df: &DataFrame, name: &str) -> Vec<Option<u32>> {
+        df.column(name).unwrap().u32().unwrap().iter().collect()
+    }
+
+    /// #193: transform binds to the fitted column by name and rejects any
+    /// other frame instead of encoding its first column (or panicking).
+    #[test]
+    fn test_label_encoder_transform_requires_the_fitted_column() {
+        let mut enc = LabelEncoder::new();
+        enc.fit(opt_str_frame("color", &[Some("red"), Some("blue")]))
+            .unwrap();
+
+        let renamed = opt_str_frame("size", &[Some("red")]);
+        let two = DataFrame::new(
+            1,
+            vec![
+                Column::from(Series::new("color".into(), &["red"])),
+                Column::from(Series::new("other".into(), &["blue"])),
+            ],
+        )
+        .unwrap();
+        for frame in [renamed, two, DataFrame::empty()] {
+            match enc.transform(frame).unwrap_err() {
+                Error::InvalidInput(msg) => assert!(msg.contains("'color'"), "{msg}"),
+                other => panic!("expected InvalidInput, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            enc.feature_names_out(&["size".to_string()]),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(
+            enc.feature_names_out(&["color".to_string()]).unwrap(),
+            ["color"]
+        );
+    }
+
+    /// #231: an unseen class is rejected by default, encoded as null under
+    /// `Ignore`, and a null input stays null under either policy.
+    #[test]
+    fn test_label_encoder_unseen_class_policy() {
+        let mut enc = LabelEncoder::new();
+        enc.fit(opt_str_frame("color", &[Some("a"), Some("b"), Some("a")]))
+            .unwrap();
+        let test = opt_str_frame("color", &[Some("a"), Some("zzz"), None]);
+        match enc.transform(test.clone()).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(msg.contains("'zzz'"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let nulls = opt_str_frame("color", &[Some("b"), None]);
+        let out = enc.transform(nulls).unwrap();
+        assert_eq!(u32_values(&out, "color"), [Some(1), None]);
+
+        let enc = enc.handle_unknown(HandleUnknown::Ignore);
+        let out = enc.transform(test).unwrap();
+        assert_eq!(u32_values(&out, "color"), [Some(0), None, None]);
+    }
+
+    /// #197: the same policy for `OrdinalEncoder`, per column.
+    #[test]
+    fn test_ordinal_encoder_unseen_category_policy() {
+        let mut enc = OrdinalEncoder::new();
+        enc.fit(opt_str_frame("c", &[Some("a"), Some("b"), Some("a")]))
+            .unwrap();
+        let test = opt_str_frame("c", &[Some("a"), Some("zzz"), Some("b"), None]);
+        match enc.transform(test.clone()).unwrap_err() {
+            Error::InvalidInput(msg) => {
+                assert!(msg.contains("'c'") && msg.contains("'zzz'"), "{msg}")
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let nulls = opt_str_frame("c", &[Some("b"), None]);
+        assert_eq!(
+            u32_values(&enc.transform(nulls).unwrap(), "c"),
+            [Some(1), None]
+        );
+
+        let enc = enc.handle_unknown(HandleUnknown::Ignore);
+        assert_eq!(
+            u32_values(&enc.transform(test).unwrap(), "c"),
+            [Some(0), None, Some(1), None]
+        );
     }
 
     fn one_hot_train() -> DataFrame {
