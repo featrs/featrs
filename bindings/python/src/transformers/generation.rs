@@ -1,11 +1,6 @@
 //! Feature generation: `PolynomialFeatures`, `InteractionFeatures`,
 //! `RatioFeatures`.
 
-// `native_transformer!` with `inverse: no` leaves `inverse_transform`'s `py`
-// argument unused (native.rs `__inverse!(no, ..)` drops `$py`). Remove once
-// the macro discards it.
-#![allow(unused_variables)]
-
 use pyo3::prelude::*;
 
 use crate::errors::invalid_param;
@@ -17,7 +12,7 @@ native_transformer! {
     class PolynomialFeatures(featrs::PolynomialFeatures) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (degree = 2, interaction_only = false, include_bias = true))]
         fn new(
             degree: usize,
@@ -46,7 +41,7 @@ native_transformer! {
     class InteractionFeatures(featrs::InteractionFeatures) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns = None, include_self_products = false))]
         fn new(
             columns: Option<Vec<String>>,
@@ -72,7 +67,7 @@ native_transformer! {
     class RatioFeatures(featrs::RatioFeatures) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns = None, include_reciprocal = false, epsilon = 1e-12))]
         fn new(
             columns: Option<Vec<String>>,

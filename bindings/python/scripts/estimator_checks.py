@@ -1,6 +1,11 @@
 """Run scikit-learn's check_estimator on one featrs transformer and list failures.
 
-Usage: python scripts/estimator_checks.py StandardScaler
+Usage:
+    python scripts/estimator_checks.py StandardScaler
+    python scripts/estimator_checks.py "RollingAggregator(window=3)"
+
+The argument is a class name (constructed with its defaults) or a constructor
+expression evaluated with every public featrs name in scope.
 
 Unlike ``check_estimator(...)`` with the default ``on_fail="raise"``, this
 runs every check and prints each failing one with its error, which is what you
@@ -19,8 +24,12 @@ from sklearn.utils.estimator_checks import check_estimator
 import featrs
 
 
-def main(name: str) -> int:
-    est = getattr(featrs, name)()
+def main(spec: str) -> int:
+    if spec.isidentifier():
+        est = getattr(featrs, spec)()
+    else:
+        scope = {name: getattr(featrs, name) for name in featrs.__all__}
+        est = eval(spec, {"__builtins__": {}}, scope)
     failures: list[tuple[str, str]] = []
 
     def callback(*, check_name: str, exception: Any, status: str, **_: Any) -> None:

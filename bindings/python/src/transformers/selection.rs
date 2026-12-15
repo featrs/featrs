@@ -2,11 +2,6 @@
 //! `DuplicateColumnRemover`, `SelectKBest`, `SelectPercentile`,
 //! `CorrelationThreshold`, `MutualInformationSelector`.
 
-// `native_transformer!` with `inverse: no` leaves `inverse_transform`'s `py`
-// argument unused (native.rs `__inverse!(no, ..)` drops `$py`). Remove once
-// the macro discards it.
-#![allow(unused_variables)]
-
 use featrs::feature_selection::select_kbest::ScoreFunction;
 use featrs::{CorrelationMethod, FClassif, FRegression, MITask};
 use pyo3::prelude::*;
@@ -57,7 +52,7 @@ native_transformer! {
     class VarianceThreshold(featrs::VarianceThreshold) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (threshold = 0.0))]
         fn new(threshold: f64) -> PyResult<featrs::VarianceThreshold> {
             let threshold = finite("threshold", threshold)?;
@@ -74,7 +69,7 @@ native_transformer! {
     class ConstantColumnRemover(featrs::ConstantColumnRemover) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (ignore_nulls = true))]
         fn new(ignore_nulls: bool) -> PyResult<featrs::ConstantColumnRemover> {
             Ok(featrs::ConstantColumnRemover::new().ignore_nulls(ignore_nulls))
@@ -87,7 +82,7 @@ native_transformer! {
     class DuplicateColumnRemover(featrs::DuplicateColumnRemover) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (consider_nulls = false))]
         fn new(consider_nulls: bool) -> PyResult<featrs::DuplicateColumnRemover> {
             Ok(featrs::DuplicateColumnRemover::new().consider_nulls(consider_nulls))
@@ -100,7 +95,7 @@ native_transformer! {
     class SelectKBest(featrs::SelectKBest) {
         kind: supervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (score_func = "f_classif".to_owned(), k = Some(10)))]
         fn new(score_func: String, k: Option<usize>) -> PyResult<featrs::SelectKBest> {
             let score = self::score_func(&score_func)?;
@@ -120,7 +115,7 @@ native_transformer! {
     class SelectPercentile(featrs::SelectPercentile) {
         kind: supervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (score_func = "f_classif".to_owned(), percentile = 10.0))]
         fn new(score_func: String, percentile: f64) -> PyResult<featrs::SelectPercentile> {
             let score = self::score_func(&score_func)?;
@@ -149,7 +144,7 @@ native_transformer! {
     class CorrelationThreshold(featrs::CorrelationThreshold) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (threshold = 0.9, method = "pearson".to_owned()))]
         fn new(threshold: f64, method: String) -> PyResult<featrs::CorrelationThreshold> {
             if !(0.0..=1.0).contains(&threshold) {
@@ -178,7 +173,7 @@ native_transformer! {
     class MutualInformationSelector(featrs::MutualInformationSelector) {
         kind: supervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (k = Some(10), task = "classification".to_owned(), n_neighbors = 3))]
         fn new(
             k: Option<usize>,

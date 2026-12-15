@@ -9,9 +9,6 @@
 //! pickling, NumPy/pandas input) lives in the pure-Python `featrs` package,
 //! which builds a fresh native object on every `fit`.
 
-// Helpers become used as transformer families are added.
-#![allow(dead_code)]
-
 mod errors;
 mod native;
 mod params;

@@ -1,10 +1,5 @@
 //! Automatic type detection: `AutoTypeDetector`.
 
-// `native_transformer!` with `inverse: no` leaves `inverse_transform`'s `py`
-// argument unused (native.rs `__inverse!(no, ..)` drops `$py`). Remove once
-// the macro discards it.
-#![allow(unused_variables)]
-
 use featrs::ColumnType;
 use pyo3::prelude::*;
 

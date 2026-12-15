@@ -61,6 +61,9 @@ class AutoTypeDetector(FeatrsTransformer):
     """
 
     _native_name = "AutoTypeDetector"
+    _unpicklable_reason = (
+        "its fitted encoders are chosen at fit time and featrs cannot serialize them yet"
+    )
     _array_dtype = "infer"
     _accepts_strings = True
 

@@ -1,10 +1,5 @@
 //! Datetime features: `DatetimeFeatures`, `TimeSince`, `HolidayEncoder`.
 
-// `native_transformer!` with `inverse: no` leaves `inverse_transform`'s `py`
-// argument unused (native.rs `__inverse!(no, ..)` drops `$py`). Remove once
-// the macro discards it.
-#![allow(unused_variables)]
-
 use featrs::{DatetimeComponent, HolidayCountry, ReferenceTime, TimeUnit};
 use pyo3::prelude::*;
 
@@ -43,7 +38,7 @@ native_transformer! {
     class DatetimeFeatures(featrs::DatetimeFeatures) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns = None, components = vec!["year".to_owned(), "month".to_owned(), "day".to_owned()]))]
         fn new(
             columns: Option<Vec<String>>,
@@ -72,7 +67,7 @@ native_transformer! {
     class TimeSince(featrs::TimeSince) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (
             columns = None,
             unit = "days".to_owned(),
@@ -120,7 +115,7 @@ native_transformer! {
     class HolidayEncoder(featrs::HolidayEncoder) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns = None, country = "US".to_owned()))]
         fn new(columns: Option<Vec<String>>, country: String) -> PyResult<featrs::HolidayEncoder> {
             let country = choice(

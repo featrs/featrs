@@ -5,11 +5,6 @@
 //! The Python layer resolves `columns=None` to every input column before it
 //! builds these, so `columns` is always explicit here.
 
-// `native_transformer!` with `inverse: no` leaves `inverse_transform`'s `py`
-// argument unused (native.rs `__inverse!(no, ..)` drops `$py`). Remove once
-// the macro discards it.
-#![allow(unused_variables)]
-
 use std::collections::HashSet;
 
 use featrs::{EWMASmoothing, EWMAStatistic, ExpandingFn, RollingFn};
@@ -48,7 +43,7 @@ native_transformer! {
     class Lagger(featrs::Lagger) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns, periods))]
         fn new(columns: Vec<String>, periods: Vec<i64>) -> PyResult<featrs::Lagger> {
             non_empty(&columns)?;
@@ -71,7 +66,7 @@ native_transformer! {
     class RollingAggregator(featrs::RollingAggregator) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns, window, function = "mean".to_owned()))]
         fn new(
             columns: Vec<String>,
@@ -93,7 +88,7 @@ native_transformer! {
     class ExpandingAggregator(featrs::ExpandingAggregator) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns, function = "mean".to_owned(), min_periods = 1))]
         fn new(
             columns: Vec<String>,
@@ -161,7 +156,7 @@ native_transformer! {
     class ExponentiallyWeightedMovingAverage(featrs::ExponentiallyWeightedMovingAverage) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (
             columns,
             com = None,
@@ -211,7 +206,7 @@ native_transformer! {
     class Difference(featrs::Difference) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (columns, periods = 1, pct_change = false))]
         fn new(
             columns: Vec<String>,
@@ -229,7 +224,7 @@ native_transformer! {
     class CyclicalEncoder(featrs::CyclicalEncoder) {
         kind: unsupervised,
         inverse: no,
-        serde: no, // serde: yes once featrs/serde lands
+        serde: yes,
         #[pyo3(signature = (periods))]
         fn new(periods: Vec<(String, usize)>) -> PyResult<featrs::CyclicalEncoder> {
             if periods.is_empty() {
