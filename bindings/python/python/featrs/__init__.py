@@ -25,7 +25,7 @@ __all__ = [
     "feature_selection",
     "preprocessing",
     "time_series",
-    *feature_selection.__all__,
-    *preprocessing.__all__,
-    *time_series.__all__,
 ]
+__all__ += feature_selection.__all__
+__all__ += preprocessing.__all__
+__all__ += time_series.__all__

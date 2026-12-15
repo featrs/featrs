@@ -13,15 +13,12 @@ from ._scaling import *  # noqa: F403
 from ._text import *  # noqa: F403
 from ._transforms import *  # noqa: F403
 
-__all__ = sorted(
-    [
-        *_auto.__all__,
-        *_datetime.__all__,
-        *_encoding.__all__,
-        *_generation.__all__,
-        *_imputation.__all__,
-        *_scaling.__all__,
-        *_text.__all__,
-        *_transforms.__all__,
-    ]
-)
+__all__: list[str] = []
+__all__ += _auto.__all__
+__all__ += _datetime.__all__
+__all__ += _encoding.__all__
+__all__ += _generation.__all__
+__all__ += _imputation.__all__
+__all__ += _scaling.__all__
+__all__ += _text.__all__
+__all__ += _transforms.__all__

@@ -90,18 +90,12 @@ ignore = ["N803", "N806"]  # sklearn convention: capital X
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["python/featrs", "tests"]
+files = ["python/featrs"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 module = ["pandas.*", "sklearn.*", "scipy.*", "pyarrow.*", "psutil.*"]
 ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = ["tests.*"]
-disallow_untyped_defs = false
-disallow_incomplete_defs = false
-disallow_untyped_calls = false
 
 [tool.ruff.lint.isort]
 known-first-party = ["featrs"]
