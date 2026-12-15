@@ -195,7 +195,8 @@ impl AutoImputer {
     }
 
     /// Null fraction at or above which a column is left unchanged instead of
-    /// imputed (default `0.5`). Values above `1.0` disable the skip.
+    /// imputed (default `0.5`). The threshold must be nonnegative. Values above
+    /// `1.0`, including `f64::INFINITY`, disable the skip.
     pub fn high_null_threshold(mut self, t: f64) -> Self {
         self.high_null_threshold = t;
         self.clear_plan();
@@ -203,8 +204,8 @@ impl AutoImputer {
     }
 
     /// `|skewness|` above which a column is imputed with its median instead of
-    /// its mean (default `1.0`). A `NaN` here disables the heuristic and picks
-    /// the mean for every column.
+    /// its mean (default `1.0`). The threshold must be finite and nonnegative,
+    /// or `NaN` to disable the heuristic and use the mean.
     pub fn skew_threshold(mut self, s: f64) -> Self {
         self.skew_threshold = s;
         self.clear_plan();
@@ -245,12 +246,16 @@ impl Fit<DataFrame> for AutoImputer {
 
     /// Fit the per-column plan and the delegating [`ColumnTransformer`].
     ///
+    /// Returns [`Error::InvalidInput`] for a threshold outside the range
+    /// documented by its builder.
+    ///
     /// When the heuristic examines a column that contains `+-Inf` alongside
     /// missing values, `skewness` returns `0.0` because the mean is not finite,
     /// so it selects [`ImputationStrategy::Mean`] under the default
     /// `skew_threshold`, and the fit fails because `Mean` cannot produce a
     /// finite fill. The [`ColumnTransformer`] surfaces that delegated failure
-    /// as [`Error::Computation`], with the [`SimpleImputer`] message included.
+    /// with the [`SimpleImputer`]'s variant ([`Error::InvalidInput`]) and
+    /// message, prefixed with the transformer name.
     /// Columns skipped by
     /// [`high_null_threshold`](AutoImputer::high_null_threshold) and columns
     /// covered by a forced strategy do not take this path.
@@ -265,6 +270,20 @@ impl Fit<DataFrame> for AutoImputer {
                  Provide data with at least 1 row and 1 column."
                     .into(),
             ));
+        }
+
+        let high_null_threshold = self.high_null_threshold;
+        if high_null_threshold.is_nan() || high_null_threshold < 0.0 {
+            return Err(Error::InvalidInput(format!(
+                "AutoImputer.fit: high_null_threshold must be nonnegative, got {high_null_threshold}."
+            )));
+        }
+
+        let skew_threshold = self.skew_threshold;
+        if skew_threshold.is_infinite() || skew_threshold < 0.0 {
+            return Err(Error::InvalidInput(format!(
+                "AutoImputer.fit: skew_threshold must be finite and nonnegative, or NaN to disable the heuristic, got {skew_threshold}."
+            )));
         }
 
         let col_names = require_f64_columns(&x, "AutoImputer")?;
@@ -335,11 +354,9 @@ impl Fit<DataFrame> for AutoImputer {
 
             let strat = match self.force_strategy {
                 Some(s) => from_delegate_strategy(s),
-                None if nulls as f64 / height >= self.high_null_threshold => {
-                    ImputationStrategy::Skipped
-                }
+                None if nulls as f64 / height >= high_null_threshold => ImputationStrategy::Skipped,
                 None => {
-                    if skewness(&vals).abs() > self.skew_threshold {
+                    if skewness(&vals).abs() > skew_threshold {
                         ImputationStrategy::Median
                     } else {
                         ImputationStrategy::Mean
@@ -825,6 +842,60 @@ mod tests {
         let mut imp = AutoImputer::new().skew_threshold(10.0);
         imp.fit(df.clone()).unwrap();
         assert_eq!(imp.chosen_name(), Some("Mean"));
+    }
+
+    #[test]
+    fn test_fit_rejects_invalid_high_null_threshold() {
+        let df = frame(vec![symmetric_col("x")], 6);
+        for threshold in [-0.1, f64::NEG_INFINITY, f64::NAN] {
+            let mut imputer = AutoImputer::new().high_null_threshold(threshold);
+            let result = imputer.fit(df.clone());
+            assert!(
+                matches!(result, Err(Error::InvalidInput(message)) if message.contains("high_null_threshold")),
+                "expected InvalidInput for high_null_threshold={threshold}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fit_rejects_invalid_skew_threshold() {
+        let df = frame(vec![skewed_col("x")], 6);
+        for threshold in [-0.1, f64::NEG_INFINITY, f64::INFINITY] {
+            let mut imputer = AutoImputer::new().skew_threshold(threshold);
+            let result = imputer.fit(df.clone());
+            assert!(
+                matches!(result, Err(Error::InvalidInput(message)) if message.contains("skew_threshold")),
+                "expected InvalidInput for skew_threshold={threshold}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fit_preserves_high_null_threshold_opt_out() {
+        let df = frame(
+            vec![f64_col("x", &[Some(2.0), Some(4.0), None, None, None])],
+            5,
+        );
+        for threshold in [1.1, f64::INFINITY] {
+            let mut imputer = AutoImputer::new().high_null_threshold(threshold);
+            imputer.fit(df.clone()).unwrap();
+            assert_eq!(imputer.chosen_name(), Some("Mean"));
+            let output = imputer.transform(df.clone()).unwrap();
+            assert_eq!(
+                vals(&output, "x"),
+                [Some(2.0), Some(4.0), Some(3.0), Some(3.0), Some(3.0)]
+            );
+        }
+    }
+
+    #[test]
+    fn test_fit_preserves_skew_threshold_opt_out() {
+        let df = frame(vec![skewed_col("x")], 6);
+        let mut imputer = AutoImputer::new().skew_threshold(f64::NAN);
+        imputer.fit(df.clone()).unwrap();
+        assert_eq!(imputer.chosen_name(), Some("Mean"));
+        let output = imputer.transform(df).unwrap();
+        assert_relative_eq!(vals(&output, "x")[5].unwrap(), 22.0);
     }
 
     #[test]

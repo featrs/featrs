@@ -15,9 +15,11 @@
 //! [`KBinsDiscretizer::effective_bins`] to read the actual count per fitted
 //! column rather than sizing by `n_bins`.
 
-use crate::preprocessing::scaler::percentile_sorted;
+use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
+use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{replace_f64_column, require_f64_columns};
 use polars::prelude::*;
@@ -110,6 +112,15 @@ pub struct KBinsDiscretizer {
     strategy: BinStrategy,
     encode: EncodeMode,
     bin_edges: Option<Vec<BinEdges>>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    partial: Option<KBinsPartial>,
+}
+
+/// The running statistics of a batched fit, and the column names of the first
+/// batch, which the one-hot name-collision check needs.
+struct KBinsPartial {
+    stats: PerColumnOnlineStatistics,
+    input_names: Vec<String>,
 }
 
 impl KBinsDiscretizer {
@@ -133,6 +144,7 @@ impl KBinsDiscretizer {
             strategy: BinStrategy::Uniform,
             encode: EncodeMode::Ordinal,
             bin_edges: None,
+            partial: None,
         }
     }
 
@@ -141,21 +153,188 @@ impl KBinsDiscretizer {
     /// Must be at least `2`, and at most [`MAX_N_BINS`](Self::MAX_N_BINS) for
     /// [`BinStrategy::Uniform`] and [`BinStrategy::Quantile`]; an
     /// [`Error::InvalidInput`] is returned from [`fit`](Fit::fit) otherwise.
+    /// A batched fit in progress keeps its batches, and the next
+    /// `finalize_fit` uses the new value.
     pub fn n_bins(mut self, k: usize) -> Self {
         self.n_bins = k;
         self
     }
 
     /// Set the bin-boundary strategy (default: [`BinStrategy::Uniform`]).
+    ///
+    /// Calling this drops a batched fit in progress and the fitted state when
+    /// the strategy needs other running statistics: [`BinStrategy::Quantile`]
+    /// keeps a t-digest per column and [`BinStrategy::Uniform`] only the
+    /// minimum and maximum.
     pub fn strategy(mut self, s: BinStrategy) -> Self {
+        if (s == BinStrategy::Quantile) != (self.strategy == BinStrategy::Quantile) {
+            self.fitted = false;
+            self.bin_edges = None;
+            self.partial = None;
+        }
         self.strategy = s;
         self
     }
 
     /// Set how bins are encoded (default: [`EncodeMode::Ordinal`]).
+    ///
+    /// A batched fit in progress keeps its batches, and the next
+    /// `finalize_fit` uses the new mode.
     pub fn encode(mut self, e: EncodeMode) -> Self {
         self.encode = e;
         self
+    }
+
+    /// Reject an `n_bins` that `fit` and a batched fit cannot use. `who` names
+    /// the caller in the error.
+    fn check_n_bins(&self, who: &str) -> Result<()> {
+        if self.n_bins < 2 {
+            return Err(Error::InvalidInput(format!(
+                "{who}: n_bins must be at least 2, got {}.",
+                self.n_bins
+            )));
+        }
+        // Uniform and quantile allocate `n_bins + 1` edges per column no
+        // matter how many distinct values there are, so bound them before
+        // any edge builder runs. KMeans stops at the distinct-value count.
+        if self.strategy != BinStrategy::KMeans && self.n_bins > Self::MAX_N_BINS {
+            return Err(Error::InvalidInput(format!(
+                "{who}: n_bins must be at most {} for the {:?} strategy, got {}.",
+                Self::MAX_N_BINS,
+                self.strategy,
+                self.n_bins
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reject a strategy that cannot be fitted in batches.
+    fn check_streamable(&self, who: &str) -> Result<()> {
+        match self.strategy {
+            BinStrategy::Uniform => Ok(()),
+            BinStrategy::Quantile if cfg!(feature = "quantiles") => Ok(()),
+            BinStrategy::Quantile => Err(Error::InvalidInput(format!(
+                "{who}: BinStrategy::Quantile needs the `quantiles` cargo feature to be fitted \
+                 in batches. Enable it, use BinStrategy::Uniform, or fit on the whole DataFrame."
+            ))),
+            BinStrategy::KMeans => Err(Error::InvalidInput(format!(
+                "{who}: BinStrategy::KMeans cannot be fitted in batches: k-means needs every \
+                 value in memory to iterate. Use BinStrategy::Uniform or BinStrategy::Quantile, \
+                 or fit on the whole DataFrame."
+            ))),
+        }
+    }
+
+    /// The running statistics a batched fit needs for the current strategy.
+    fn new_stats(&self) -> PerColumnOnlineStatistics {
+        #[cfg(feature = "quantiles")]
+        if self.strategy == BinStrategy::Quantile {
+            return PerColumnOnlineStatistics::new_with_quantiles();
+        }
+        PerColumnOnlineStatistics::new()
+    }
+
+    /// The raw edges of a column with at least one finite value, from its
+    /// running statistics.
+    fn raw_edges_from_stats(&self, col: &OnlineStatistics) -> Result<Vec<f64>> {
+        let (min, max) = (col.min(), col.max());
+        // A constant column admits only a single bin, as in `fit`.
+        if min == max {
+            return Ok(vec![min, min]);
+        }
+        match self.strategy {
+            BinStrategy::Uniform => Ok(uniform_edges_between(min, max, self.n_bins)),
+            #[cfg(feature = "quantiles")]
+            BinStrategy::Quantile => {
+                let k = self.n_bins;
+                let qs: Vec<f64> = (0..=k).map(|i| i as f64 / k as f64).collect();
+                let mut edges = col.quantiles(&qs).ok_or_else(|| {
+                    Error::Computation("KBinsDiscretizer: no quantile estimate.".into())
+                })?;
+                // The outer edges are the exact extremes, as in `fit`.
+                edges[0] = min;
+                edges[k] = max;
+                Ok(edges)
+            }
+            // `check_streamable` rejected every other strategy.
+            strategy => Err(Error::InvalidInput(format!(
+                "KBinsDiscretizer.finalize_fit: {strategy:?} cannot be fitted in batches."
+            ))),
+        }
+    }
+
+    /// Collapse repeated boundaries of a column's raw edges and check them
+    /// against the encoding. `fit` and `finalize_fit` share it.
+    fn finish_edges(&self, name: &str, raw: &[f64], who: &str) -> Result<BinEdges> {
+        // Collapse repeated boundaries (e.g. duplicate quantile
+        // percentiles on skewed data). Kept as adjacent duplicates they
+        // would create unreachable bins that leave gaps in the ordinal
+        // indices and always-zero one-hot columns.
+        let mut edges: Vec<f64> = Vec::with_capacity(raw.len());
+        for &e in raw {
+            if edges.last().is_none_or(|&l| l != e) {
+                edges.push(e);
+            }
+        }
+        // Guarantee at least two edges (one interval) so a fully
+        // collapsed column still discretizes into a single bin.
+        if edges.len() < 2 {
+            let first = edges[0];
+            edges.push(first);
+        }
+
+        // `OneHotDropFirst` would drop the only bin of a single-bin column,
+        // silently removing the feature entirely. Reject that configuration
+        // here instead of returning a frame with fewer columns.
+        if self.encode == EncodeMode::OneHotDropFirst && edges.len() - 1 < 2 {
+            return Err(Error::InvalidInput(format!(
+                "{who}: column '{name}' collapses to a single bin; \
+                 EncodeMode::OneHotDropFirst would drop its only bin and remove the \
+                 feature entirely. Use EncodeMode::OneHot, EncodeMode::Ordinal, or \
+                 remove the column."
+            )));
+        }
+        Ok(BinEdges {
+            column: name.to_owned(),
+            edges,
+        })
+    }
+
+    /// Reject name collisions up front: in one-hot mode `transform` replaces
+    /// each discretized column with `{column}_bin_{j}` columns and passes
+    /// every other column through, so a generated name equal to a
+    /// pass-through column would only fail later, inside a fitted
+    /// pipeline, as an opaque duplicate-column error. (Two generated names
+    /// cannot collide: each ends in `_bin_<digits>`.) `input_names` are the
+    /// names of every column of the fitted frame.
+    fn check_name_collisions<'a>(
+        &self,
+        bins: &[BinEdges],
+        input_names: impl Iterator<Item = &'a str>,
+        cols: &[String],
+        who: &str,
+    ) -> Result<()> {
+        if self.encode == EncodeMode::Ordinal {
+            return Ok(());
+        }
+        let start = usize::from(self.encode == EncodeMode::OneHotDropFirst);
+        let mut seen: HashSet<String> = input_names
+            .filter(|n| !cols.iter().any(|c| c == n))
+            .map(str::to_owned)
+            .collect();
+        for be in bins {
+            for j in start..be.edges.len() - 1 {
+                let out_name = format!("{}_bin_{j}", be.column);
+                if !seen.insert(out_name.clone()) {
+                    return Err(Error::InvalidInput(format!(
+                        "{who}: generated column '{out_name}' collides with \
+                         an input column that is passed through unchanged. Rename the \
+                         conflicting input column."
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Number of effective bins produced for a fitted discretized column.
@@ -206,11 +385,22 @@ fn bin_index(edges: &[f64], v: f64) -> usize {
 /// `max=6.7`, `k=3` yields `6.700000000000001`), breaking the
 /// inclusive-last-bin contract documented on [`BinEdges`].
 fn uniform_edges(sorted: &[f64], k: usize) -> Vec<f64> {
-    let min = sorted[0];
-    let max = sorted[sorted.len() - 1];
+    uniform_edges_between(sorted[0], sorted[sorted.len() - 1], k)
+}
+
+/// [`uniform_edges`] from the minimum and maximum alone.
+fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
     let span = max - min;
     let mut edges: Vec<f64> = (0..=k)
-        .map(|i| min + span * (i as f64) / (k as f64))
+        .map(|i| {
+            let t = i as f64 / k as f64;
+            if span.is_finite() {
+                min + span * t
+            } else {
+                // A finite column whose span overflows: the weighted form stays finite.
+                min * (1.0 - t) + max * t
+            }
+        })
         .collect();
     // Pin the endpoints so the last edge is exactly the observed maximum
     // (`span * k / k` does not always round back to `span`).
@@ -221,11 +411,27 @@ fn uniform_edges(sorted: &[f64], k: usize) -> Vec<f64> {
 
 /// Build equal-population bin edges over sorted `values`.
 ///
-/// `edges[i]` is the percentile at `100 * i / k`, interpolated between the
-/// two nearest elements (see [`percentile_sorted`]).
+/// `edges[i]` is the `i / k` quantile, interpolated between the two nearest
+/// elements. The position is computed in integer arithmetic
+/// (`i * (n - 1) / k`) so a boundary that falls exactly on an observation is
+/// that observation bit-for-bit. Going through a percentage first
+/// (`(100 * i / k) / 100 * (n - 1)`) rounds e.g. the 7th of 25 boundaries
+/// over 26 points up to `7.000000000000001`, pushing the value 7 into the
+/// preceding bin (#494).
 fn quantile_edges(sorted: &[f64], k: usize) -> Vec<f64> {
+    let n = sorted.len();
     (0..=k)
-        .map(|i| percentile_sorted(sorted, 100.0 * i as f64 / k as f64))
+        .map(|i| {
+            let pos = (i as u128) * ((n - 1) as u128);
+            let lo = (pos / k as u128) as usize;
+            let rem = (pos % k as u128) as usize;
+            if rem == 0 {
+                sorted[lo]
+            } else {
+                let frac = rem as f64 / k as f64;
+                sorted[lo] * (1.0 - frac) + sorted[lo + 1] * frac
+            }
+        })
         .collect()
 }
 
@@ -243,7 +449,13 @@ fn edges_from_centers(values: &[f64], centers: &[f64]) -> Vec<f64> {
     let mut edges = Vec::with_capacity(centers.len() + 1);
     edges.push(min);
     for pair in centers.windows(2) {
-        edges.push((pair[0] + pair[1]) / 2.0);
+        let mid = (pair[0] + pair[1]) / 2.0;
+        // Halve first when the sum of two finite centers overflows.
+        edges.push(if mid.is_finite() {
+            mid
+        } else {
+            pair[0] / 2.0 + pair[1] / 2.0
+        });
     }
     edges.push(max);
     edges
@@ -284,9 +496,17 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
         let mut changed = iter == 0;
         for (i, &v) in values.iter().enumerate() {
             let mut best = 0;
-            let mut best_d = f64::INFINITY;
+            let mut best_d = (true, f64::INFINITY);
             for (ci, &c) in centers.iter().enumerate() {
-                let d = (v - c).abs();
+                // Exact distance when finite. When `v - c` overflows, compare halved
+                // distances instead, ranked after every finite one (halving would
+                // round subnormals, so it is only the fallback).
+                let full = (v - c).abs();
+                let d = if full.is_finite() {
+                    (false, full)
+                } else {
+                    (true, (v / 2.0 - c / 2.0).abs())
+                };
                 if d < best_d {
                     best_d = d;
                     best = ci;
@@ -308,8 +528,22 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
             counts[assignment[i]] += 1;
         }
         for (ci, c) in centers.iter_mut().enumerate() {
-            if counts[ci] > 0 {
-                *c = sums[ci] / counts[ci] as f64;
+            if counts[ci] == 0 {
+                continue;
+            }
+            *c = sums[ci] / counts[ci] as f64;
+            if !c.is_finite() {
+                // The sum of finite values overflowed: take the mean as a running
+                // convex combination, which stays finite.
+                let mut mean = 0.0;
+                let mut n = 0.0;
+                for (i, &v) in values.iter().enumerate() {
+                    if assignment[i] == ci {
+                        n += 1.0;
+                        mean = mean * ((n - 1.0) / n) + v / n;
+                    }
+                }
+                *c = mean;
             }
         }
     }
@@ -332,6 +566,7 @@ impl Fit<DataFrame> for KBinsDiscretizer {
         // Reset at the top so a failed re-fit cannot leave stale state.
         self.fitted = false;
         self.bin_edges = None;
+        self.partial = None;
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -340,23 +575,7 @@ impl Fit<DataFrame> for KBinsDiscretizer {
                     .into(),
             ));
         }
-        if self.n_bins < 2 {
-            return Err(Error::InvalidInput(format!(
-                "KBinsDiscretizer.fit: n_bins must be at least 2, got {}.",
-                self.n_bins
-            )));
-        }
-        // Uniform and quantile allocate `n_bins + 1` edges per column no
-        // matter how many distinct values there are, so bound them before
-        // any edge builder runs. KMeans stops at the distinct-value count.
-        if self.strategy != BinStrategy::KMeans && self.n_bins > Self::MAX_N_BINS {
-            return Err(Error::InvalidInput(format!(
-                "KBinsDiscretizer.fit: n_bins must be at most {} for the {:?} strategy, got {}.",
-                Self::MAX_N_BINS,
-                self.strategy,
-                self.n_bins
-            )));
-        }
+        self.check_n_bins("KBinsDiscretizer.fit")?;
 
         let cols = require_f64_columns(&x, "KBinsDiscretizer")?;
         let mut bins = Vec::with_capacity(cols.len());
@@ -394,72 +613,138 @@ impl Fit<DataFrame> for KBinsDiscretizer {
                     BinStrategy::KMeans => kmeans_edges(&vals, self.n_bins, 100),
                 }
             };
-
-            // Collapse repeated boundaries (e.g. duplicate quantile
-            // percentiles on skewed data). Kept as adjacent duplicates they
-            // would create unreachable bins that leave gaps in the ordinal
-            // indices and always-zero one-hot columns.
-            let mut edges: Vec<f64> = Vec::with_capacity(raw.len());
-            for &e in &raw {
-                if edges.last().is_none_or(|&l| l != e) {
-                    edges.push(e);
-                }
-            }
-            // Guarantee at least two edges (one interval) so a fully
-            // collapsed column still discretizes into a single bin.
-            if edges.len() < 2 {
-                let first = edges[0];
-                edges.push(first);
-            }
-
-            // `OneHotDropFirst` would drop the only bin of a single-bin column,
-            // silently removing the feature entirely. Reject that configuration
-            // here instead of returning a frame with fewer columns.
-            if self.encode == EncodeMode::OneHotDropFirst && edges.len() - 1 < 2 {
-                return Err(Error::InvalidInput(format!(
-                    "KBinsDiscretizer.fit: column '{name}' collapses to a single bin; \
-                     EncodeMode::OneHotDropFirst would drop its only bin and remove the \
-                     feature entirely. Use EncodeMode::OneHot, EncodeMode::Ordinal, or \
-                     remove the column."
-                )));
-            }
-            bins.push(BinEdges {
-                column: name.clone(),
-                edges,
-            });
+            bins.push(self.finish_edges(name, &raw, "KBinsDiscretizer.fit")?);
         }
 
-        // Reject name collisions up front: in one-hot mode `transform` replaces
-        // each discretized column with `{column}_bin_{j}` columns and passes
-        // every other column through, so a generated name equal to a
-        // pass-through column would only fail later, inside a fitted
-        // pipeline, as an opaque duplicate-column error. (Two generated names
-        // cannot collide: each ends in `_bin_<digits>`.)
-        if self.encode != EncodeMode::Ordinal {
-            let start = usize::from(self.encode == EncodeMode::OneHotDropFirst);
-            let mut seen: HashSet<String> = x
-                .get_column_names()
-                .iter()
-                .map(|n| n.as_str().to_string())
-                .filter(|n| !cols.contains(n))
-                .collect();
-            for be in &bins {
-                for j in start..be.edges.len() - 1 {
-                    let out_name = format!("{}_bin_{j}", be.column);
-                    if !seen.insert(out_name.clone()) {
-                        return Err(Error::InvalidInput(format!(
-                            "KBinsDiscretizer.fit: generated column '{out_name}' collides with \
-                             an input column that is passed through unchanged. Rename the \
-                             conflicting input column."
-                        )));
-                    }
-                }
+        self.check_name_collisions(
+            &bins,
+            x.get_column_names().iter().map(|n| n.as_str()),
+            &cols,
+            "KBinsDiscretizer.fit",
+        )?;
+
+        self.bin_edges = Some(bins);
+        self.fitted = true;
+        Ok(())
+    }
+}
+
+/// Batched fit. With [`BinStrategy::Uniform`] the edges come from the exact
+/// minimum and maximum over every batch, so they are bit for bit those of
+/// `fit` on the concatenated batches. With [`BinStrategy::Quantile`] the edges
+/// come from a
+/// [t-digest](https://github.com/tdunning/t-digest)
+/// per column and need the `quantiles` cargo feature. Quantile estimates are
+/// approximate: the error is smallest near the tails, and typically within
+/// about one percent of the rank in the middle of the distribution, so each
+/// interior edge is the value at a rank within about 1% of the exact one and
+/// each bin holds about `1 / n_bins` of the rows, plus or minus that rank
+/// error at both of its edges. The outer edges are the exact minimum and
+/// maximum. Every other rule of `fit` applies: `n_bins` is validated before
+/// any batch is read, a constant column gets a single bin, repeated edges are
+/// collapsed, `OneHotDropFirst` rejects a column that collapses to one bin,
+/// and a column with no finite value is an error. Differences from `fit`:
+///
+/// * [`BinStrategy::KMeans`] is rejected with [`Error::InvalidInput`]:
+///   k-means iterates over every value, which a stream does not keep.
+/// * Without the `quantiles` feature [`BinStrategy::Quantile`] is rejected
+///   with [`Error::InvalidInput`] as well.
+/// * The quantile edges depend on the order of the batches.
+/// * They differ from `fit` even for one batch: the digest places each value at the middle of
+///   its rank interval where `fit` interpolates between order statistics, so on a column of up
+///   to about fifty values an edge can be off by up to `0.5 / n` in rank for `n` values (the
+///   quartiles of `1..=5` are `1.75` and `4.25`, where `fit` gives `2` and `4`). From about a
+///   hundred values the digest compresses and the error is the one stated above.
+/// * The digest keeps about 100 centroids, so with `n_bins` near or above that
+///   the edges between centroids are interpolated and lose resolution. On
+///   heavily tied data an estimated edge can fall just off a tied value where
+///   `fit`'s lands on it, so [`effective_bins`](KBinsDiscretizer::effective_bins)
+///   can differ from `fit`'s.
+/// * In the one-hot encodings the name-collision check reads the column names
+///   of the first batch; a pass-through column that only a later batch holds
+///   is not checked.
+/// * Memory is bounded: O(1) per column for `Uniform`, and about 100 centroids
+///   and a buffer of 500 values per column for `Quantile`.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut kb = KBinsDiscretizer::new().n_bins(2);
+/// kb.partial_fit(df!("x" => [1.0, 2.0])?)?;
+/// kb.partial_fit(df!("x" => [3.0, 4.0])?)?;
+/// kb.finalize_fit()?;
+/// // Two equal-width bins over [1, 4]: [1, 2.5) -> 0, [2.5, 4] -> 1.
+/// let out = kb.transform(df!("x" => [2.0, 3.0])?)?;
+/// assert_eq!(out.column("x")?.f64()?.get(0), Some(0.0));
+/// assert_eq!(out.column("x")?.f64()?.get(1), Some(1.0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl FitPartial<DataFrame> for KBinsDiscretizer {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        const WHO: &str = "KBinsDiscretizer.partial_fit";
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.check_n_bins(WHO)?;
+        self.check_streamable(WHO)?;
+        match &mut self.partial {
+            Some(partial) => partial.stats.add_batch(&x, WHO)?,
+            None => {
+                let mut stats = self.new_stats();
+                stats.add_batch(&x, WHO)?;
+                let input_names = x
+                    .get_column_names()
+                    .iter()
+                    .map(|n| n.as_str().to_owned())
+                    .collect();
+                self.partial = Some(KBinsPartial { stats, input_names });
             }
+        }
+        self.fitted = false;
+        self.bin_edges = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        const WHO: &str = "KBinsDiscretizer.finalize_fit";
+        self.fitted = false;
+        self.bin_edges = None;
+        let stats = require_started(self.partial.as_ref().map(|p| &p.stats), "KBinsDiscretizer")?;
+        self.check_n_bins(WHO)?;
+        self.check_streamable(WHO)?;
+
+        let mut cols = Vec::with_capacity(stats.iter().count());
+        let mut bins = Vec::with_capacity(cols.capacity());
+        for (name, col) in stats.iter() {
+            if col.count() == 0 {
+                return Err(Error::Computation(format!(
+                    "{WHO}: column '{name}' has no non-null, finite values. \
+                     Cannot discretize an all-null or all-NaN column. Impute first or drop the column."
+                )));
+            }
+            let raw = self.raw_edges_from_stats(col)?;
+            bins.push(self.finish_edges(name, &raw, WHO)?);
+            cols.push(name.to_owned());
+        }
+        if let Some(partial) = &self.partial {
+            self.check_name_collisions(
+                &bins,
+                partial.input_names.iter().map(String::as_str),
+                &cols,
+                WHO,
+            )?;
         }
 
         self.bin_edges = Some(bins);
         self.fitted = true;
         Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.fitted = false;
+        self.bin_edges = None;
+        self.partial = None;
     }
 }
 
@@ -481,6 +766,15 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                     .into(),
             )
         })?;
+        // The one-hot modes walk the input columns, so a fitted column that is
+        // absent would never be visited and would vanish from the output.
+        // Reject it up front in every mode, as Ordinal already did.
+        if let Some(missing) = bins.iter().find(|b| x.column(&b.column).is_err()) {
+            return Err(Error::InvalidInput(format!(
+                "KBinsDiscretizer.transform: column '{}' not found",
+                missing.column
+            )));
+        }
 
         match self.encode {
             EncodeMode::Ordinal => {
@@ -558,14 +852,11 @@ impl FeatureNamesOut for KBinsDiscretizer {
                     .into(),
             )
         })?;
+        // `transform` errors in every mode when a fitted column is missing.
+        let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
+        ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;
         match self.encode {
-            EncodeMode::Ordinal => {
-                // Ordinal `transform` rewrites each fitted column in place and
-                // errors when one is missing.
-                let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
-                ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;
-                Ok(input_columns.to_vec())
-            }
+            EncodeMode::Ordinal => Ok(input_columns.to_vec()),
             EncodeMode::OneHot | EncodeMode::OneHotDropFirst => {
                 let by_name: HashMap<&str, &BinEdges> =
                     bins.iter().map(|b| (b.column.as_str(), b)).collect();
@@ -592,6 +883,15 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
 
+    #[test]
+    fn test_uniform_edges_stay_ascending_when_the_scaled_span_overflows() {
+        let edges = uniform_edges_between(0.0, 1e308, 5);
+        assert!(edges.iter().all(|e| e.is_finite()), "{edges:?}");
+        assert!(edges.windows(2).all(|w| w[0] < w[1]), "{edges:?}");
+        assert_eq!(edges[0], 0.0);
+        assert_eq!(edges[5], 1e308);
+    }
+
     fn make_df(values: &[f64]) -> DataFrame {
         let col = Column::from(Series::new("x".into(), values));
         DataFrame::new(values.len(), vec![col]).unwrap()
@@ -599,6 +899,35 @@ mod tests {
 
     fn col_vals(df: &DataFrame, name: &str) -> Vec<Option<f64>> {
         df.column(name).unwrap().f64().unwrap().iter().collect()
+    }
+
+    /// #222: every encode mode rejects a frame missing a fitted column.
+    #[test]
+    fn test_transform_rejects_missing_fitted_column_in_every_mode() {
+        let df = DataFrame::new(
+            4,
+            vec![
+                Column::from(Series::new("x".into(), &[0.0f64, 1.0, 2.0, 3.0])),
+                Column::from(Series::new("y".into(), &[5.0f64, 6.0, 7.0, 8.0])),
+            ],
+        )
+        .unwrap();
+        for mode in [
+            EncodeMode::Ordinal,
+            EncodeMode::OneHot,
+            EncodeMode::OneHotDropFirst,
+        ] {
+            let mut kb = KBinsDiscretizer::new().n_bins(2).encode(mode);
+            kb.fit(df.clone()).unwrap();
+            match kb.transform(df.select(["y"]).unwrap()).unwrap_err() {
+                Error::InvalidInput(msg) => assert!(msg.contains("'x' not found"), "{msg}"),
+                other => panic!("expected InvalidInput for {mode:?}, got {other:?}"),
+            }
+            assert!(matches!(
+                kb.feature_names_out(&["y".to_string()]),
+                Err(Error::InvalidInput(_))
+            ));
+        }
     }
 
     fn onehot_kb() -> KBinsDiscretizer {
@@ -1010,6 +1339,60 @@ mod tests {
     }
 
     #[test]
+    fn test_quantile_exact_boundaries_land_on_their_observation() {
+        // With `k + 1` consecutive integers and `k` quantile bins every
+        // interior boundary falls exactly on an observation, so value `i`
+        // must map to bin `i` and the maximum must map to the last bin
+        // (#494: the 7th boundary over 0..=25 used to round just above 7).
+        for k in [3usize, 10, 11, 25] {
+            let values: Vec<f64> = (0..=k).map(|i| i as f64).collect();
+            let df = make_df(&values);
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(k)
+                .strategy(BinStrategy::Quantile)
+                .encode(EncodeMode::Ordinal);
+            kb.fit(df.clone()).unwrap();
+            let out = kb.transform(df).unwrap();
+            let got = col_vals(&out, "x");
+            for (i, v) in got.iter().enumerate().take(k) {
+                assert_eq!(*v, Some(i as f64), "k={k}, value={i}");
+            }
+            assert_eq!(got[k], Some((k - 1) as f64), "k={k}, value={k}");
+        }
+    }
+
+    #[test]
+    fn test_quantile_interpolates_between_observations() {
+        // 6 points into 3 bins: the interior boundaries (8/3 and 13/3) fall
+        // between observations and must be linearly interpolated.
+        let df = make_df(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let mut kb = KBinsDiscretizer::new()
+            .n_bins(3)
+            .strategy(BinStrategy::Quantile)
+            .encode(EncodeMode::Ordinal);
+        kb.fit(df.clone()).unwrap();
+
+        let edges: Vec<f64> = kb.bin_edges.as_ref().unwrap()[0].edges.clone();
+        assert_relative_eq!(edges[0], 1.0);
+        assert_relative_eq!(edges[1], 8.0 / 3.0);
+        assert_relative_eq!(edges[2], 13.0 / 3.0);
+        assert_relative_eq!(edges[3], 6.0);
+
+        let out = kb.transform(df).unwrap();
+        assert_eq!(
+            col_vals(&out, "x"),
+            vec![
+                Some(0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(1.0),
+                Some(2.0),
+                Some(2.0)
+            ]
+        );
+    }
+
+    #[test]
     fn test_quantile_effective_bins_exposed() {
         // Heavily-tied quantile data: duplicate boundaries collapse, so the
         // effective bin count (2) is LESS than the configured n_bins (3), and
@@ -1033,5 +1416,51 @@ mod tests {
     fn test_effective_bins_none_before_fit() {
         let kb = KBinsDiscretizer::new().n_bins(3);
         assert_eq!(kb.effective_bins("x"), None);
+    }
+
+    #[test]
+    fn test_uniform_edges_for_a_span_beyond_f64_max() {
+        // Issue #285: max - min overflowed, every interior edge was NaN and every value fell
+        // in bin 0. Edges are now -1.5e308, -0.9e308, -0.3e308, 0.3e308, 0.9e308, 1.5e308.
+        let x = make_df(&[-1.5e308, -0.5e308, 0.0, 1e308, 1.5e308]);
+        let mut bins = KBinsDiscretizer::new().encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let out = bins.transform(x).unwrap();
+        assert_eq!(
+            col_vals(&out, "x"),
+            [Some(0.0), Some(1.0), Some(2.0), Some(4.0), Some(4.0)]
+        );
+        assert_eq!(bins.effective_bins("x"), Some(5));
+    }
+
+    #[test]
+    fn test_kmeans_compares_subnormal_distances_without_halving() {
+        // Halving 2^-1074-scale values rounds them; the edge between centers 0 and
+        // (bits 2 + bits 3) / 2 must stay at bits 1, so a value with bits 1 is in bin 1.
+        let bits = |b: &[u64]| make_df(&b.iter().map(|&b| f64::from_bits(b)).collect::<Vec<_>>());
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(2)
+            .strategy(BinStrategy::KMeans)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(bits(&[0, 2, 3])).unwrap();
+        let out = bins.transform(bits(&[0, 1, 3])).unwrap();
+        assert_eq!(col_vals(&out, "x"), [Some(0.0), Some(1.0), Some(1.0)]);
+    }
+
+    #[test]
+    fn test_kmeans_separates_clusters_beyond_f64_max() {
+        // Issue #285: centroid sums and distances overflowed and every value fell in bin 0.
+        let x = make_df(&[-1.5e308, -1.4e308, -1.3e308, 1.3e308, 1.4e308, 1.5e308]);
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(2)
+            .strategy(BinStrategy::KMeans)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let out = bins.transform(x).unwrap();
+        let zero_one = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0].map(Some);
+        assert_eq!(col_vals(&out, "x"), zero_one);
+        // Centers -1.4e308 and 1.4e308 meet at a finite midpoint, so 0 is in the upper bin.
+        let probe = bins.transform(make_df(&[-1.0, 0.0])).unwrap();
+        assert_eq!(col_vals(&probe, "x"), [Some(0.0), Some(1.0)]);
     }
 }

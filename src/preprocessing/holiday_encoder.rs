@@ -52,7 +52,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
@@ -784,8 +784,7 @@ impl FeatureNamesOut for HolidayEncoder {
             .iter()
             .map(|col| format!("{col}_is_holiday"))
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "HolidayEncoder")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "HolidayEncoder")
     }
 }
 

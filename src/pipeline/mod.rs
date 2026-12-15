@@ -7,6 +7,9 @@
 //! - [`ConditionalPipeline`] routes columns to transformers through predicates.
 //! - [`CachedPipeline`] wraps a [`Pipeline`] and replays cached step outputs for
 //!   repeated inputs.
+//! - [`StreamingPipeline`] is a `Pipeline` of [`FitPartial`](crate::traits::FitPartial)
+//!   steps that is fitted on batches, one pass over the data per step, for data
+//!   larger than memory.
 //! - [`DataFrameTransformer`] is a trait alias for type erasure.
 //!
 //! # Inversion
@@ -101,6 +104,7 @@ pub mod conditional_pipeline;
 pub mod feature_union;
 #[cfg(feature = "lazy")]
 pub mod lazy_pipeline;
+pub mod streaming_pipeline;
 
 pub use cached_pipeline::CachedPipeline;
 pub use column_transformer::ColumnTransformer;
@@ -108,6 +112,7 @@ pub use conditional_pipeline::ConditionalPipeline;
 pub use feature_union::FeatureUnion;
 #[cfg(feature = "lazy")]
 pub use lazy_pipeline::{LazyPipeline, LazyTransformer};
+pub use streaming_pipeline::{StreamingPipeline, StreamingTransformer};
 
 use crate::traits::{Error, FeatureNamesOut, Fit, Result, Transform};
 use polars::prelude::*;
@@ -308,9 +313,8 @@ impl Pipeline {
 }
 
 /// Shared empty-frame policy for the composition layer: `Pipeline`,
-/// `ColumnTransformer`, `ConditionalPipeline`, and `CachedPipeline` reject a
-/// frame with 0 rows in both `fit` and `transform`; [`FeatureUnion`] rejects
-/// one at `fit` only. `fit` checks the row count before the column count,
+/// `ColumnTransformer`, `ConditionalPipeline`, `CachedPipeline`, and
+/// [`FeatureUnion`] reject a frame with 0 rows in both `fit` and `transform`. `fit` checks the row count before the column count,
 /// because `DataFrame::empty()` is 0x0. `fit` additionally rejects a 0-column
 /// frame where it can produce no output.
 pub(crate) fn ensure_non_empty_rows(x: &DataFrame, who: &str) -> Result<()> {
@@ -436,6 +440,11 @@ impl FeatureNamesOut for Pipeline {
             names = transformer
                 .feature_names_out(&names)
                 .map_err(|e| wrap_step_error(e, i, name, "feature_names_out"))?;
+            if names.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "Pipeline: step {i} ('{name}') failed during feature_names_out: returned 0 columns."
+                )));
+            }
         }
         Ok(names)
     }

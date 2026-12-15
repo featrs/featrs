@@ -96,17 +96,33 @@ impl PolynomialFeatures {
         PolynomialFeaturesBuilder::default()
     }
 
+    /// Discard the column plan from the previous fit.
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.input_columns = None;
+    }
+
     /// Whether to include only interaction features (`a·b`, `a·b·c`, ...)
     /// and exclude pure powers (`a²`, `a³`, ...). The original degree-1
     /// features are retained. Default: `false`.
+    ///
+    /// Changing this value clears any fitted state.
     pub fn interaction_only(mut self, value: bool) -> Self {
-        self.interaction_only = value;
+        if self.interaction_only != value {
+            self.interaction_only = value;
+            self.reset_fit();
+        }
         self
     }
 
     /// Whether to include a bias column (all ones). Default: `true`.
+    ///
+    /// Changing this value clears any fitted state.
     pub fn include_bias(mut self, value: bool) -> Self {
-        self.include_bias = value;
+        if self.include_bias != value {
+            self.include_bias = value;
+            self.reset_fit();
+        }
         self
     }
 
@@ -310,12 +326,24 @@ impl PolynomialFeatures {
 /// Builder for [`PolynomialFeatures`].
 ///
 /// Provides a more ergonomic way to configure polynomial feature generation.
-#[derive(Default)]
+/// Every setting except `degree` defaults to the value
+/// [`PolynomialFeatures::new`] uses.
 pub struct PolynomialFeaturesBuilder {
     degree: Option<usize>,
     interaction_only: bool,
     include_bias: bool,
     max_terms: Option<usize>,
+}
+
+impl Default for PolynomialFeaturesBuilder {
+    fn default() -> Self {
+        Self {
+            degree: None,
+            interaction_only: false,
+            include_bias: true,
+            max_terms: None,
+        }
+    }
 }
 
 impl PolynomialFeaturesBuilder {
@@ -393,8 +421,7 @@ impl Fit<DataFrame> for PolynomialFeatures {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         // Reset state up front so a failed (re)fit cannot leave a stale
         // column plan or fitted flag behind.
-        self.fitted = false;
-        self.input_columns = None;
+        self.reset_fit();
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -445,8 +472,9 @@ impl Fit<DataFrame> for PolynomialFeatures {
 
         // A column passed through unchanged must not share a name with a
         // generated one, or every `transform` fails on a duplicate column.
+        let expanded: HashSet<_> = col_names.iter().map(String::as_str).collect();
         for name in x.get_column_names() {
-            if !col_names.iter().any(|c| c == name.as_str()) && seen.contains(name.as_str()) {
+            if !expanded.contains(name.as_str()) && seen.contains(name.as_str()) {
                 return Err(Error::InvalidInput(format!(
                     "PolynomialFeatures.fit: column '{name}', passed through unchanged, \
                      collides with a generated column. Rename the input column."
@@ -550,9 +578,10 @@ impl Transform<DataFrame> for PolynomialFeatures {
         // Columns that were not expanded (other dtypes) are carried through
         // unchanged, in input order, after the generated features.
         let generated: HashSet<String> = columns.iter().map(|c| c.name().to_string()).collect();
+        let expanded: HashSet<_> = input_columns.iter().map(String::as_str).collect();
         for col in x.columns() {
             let name = col.name().as_str();
-            if input_columns.iter().any(|c| c == name) {
+            if expanded.contains(name) {
                 continue;
             }
             if generated.contains(name) {
@@ -612,17 +641,22 @@ impl FeatureNamesOut for PolynomialFeatures {
                 Ok(())
             },
         )?;
+        let expanded: HashSet<_> = fitted_columns.iter().map(String::as_str).collect();
+        let mut seen: HashSet<_> = names.iter().map(String::as_str).collect();
+        let mut passthrough = Vec::new();
         for name in input_columns {
-            if !fitted_columns.contains(name) {
-                if names.contains(name) {
+            if !expanded.contains(name.as_str()) {
+                if !seen.insert(name.as_str()) {
                     return Err(Error::InvalidInput(format!(
                         "PolynomialFeatures.feature_names_out: column '{name}', passed through \
                          unchanged, collides with a generated column. Rename the input column."
                     )));
                 }
-                names.push(name.clone());
+                passthrough.push(name);
             }
         }
+        drop(seen);
+        names.extend(passthrough.into_iter().cloned());
         Ok(names)
     }
 }
@@ -1107,6 +1141,7 @@ mod tests {
         let mut pf = PolynomialFeatures::builder()
             .degree(2)
             .interaction_only(true)
+            .include_bias(false)
             .max_terms(5)
             .build()
             .unwrap();
@@ -1115,6 +1150,7 @@ mod tests {
         let mut pf = PolynomialFeatures::builder()
             .degree(2)
             .interaction_only(true)
+            .include_bias(false)
             .max_terms(6)
             .build()
             .unwrap();
@@ -1122,19 +1158,31 @@ mod tests {
         assert_eq!(pf.transform(three).unwrap().width(), 6);
     }
 
-    /// #391: `interaction_only` can change after `fit`, so `transform` and
+    /// #543: the builder keeps the documented `include_bias(true)` default, so
+    /// it produces the same columns as `new`.
+    #[test]
+    fn test_builder_default_matches_new() {
+        let df = make_test_df();
+        let mut direct = PolynomialFeatures::new(2).unwrap();
+        let mut built = PolynomialFeatures::builder().degree(2).build().unwrap();
+        direct.fit(df.clone()).unwrap();
+        built.fit(df.clone()).unwrap();
+        let direct_out = direct.transform(df.clone()).unwrap();
+        let built_out = built.transform(df).unwrap();
+        assert!(built_out.column("bias").is_ok());
+        assert_eq!(direct_out.get_column_names(), built_out.get_column_names());
+    }
+
+    /// #391: `max_terms` can change after `fit`, so `transform` and
     /// `feature_names_out` check the budget again instead of generating the
     /// larger set.
     #[test]
     fn test_transform_rejects_terms_over_max_terms_after_fit() {
         let df = make_test_df();
-        // Fits at a, b, a_b_inter: 3 terms.
-        let mut pf = PolynomialFeatures::new(2)
-            .unwrap()
-            .interaction_only(true)
-            .max_terms(3);
+        // Fits at a, b, a^2, a*b, b^2: 5 terms.
+        let mut pf = PolynomialFeatures::new(2).unwrap().max_terms(5);
         pf.fit(df.clone()).unwrap();
-        let pf = pf.interaction_only(false);
+        let pf = pf.max_terms(3);
         let err = pf.transform(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err}");
         assert!(err.to_string().contains("5 terms"), "{err}");
@@ -1142,6 +1190,78 @@ mod tests {
             .feature_names_out(&["a".to_string(), "b".to_string()])
             .unwrap_err();
         assert!(err.to_string().contains("5 terms"), "{err}");
+    }
+
+    #[test]
+    fn test_reconfiguration_clears_fitted_state_and_allows_refit() {
+        let df = make_test_df();
+        let input_names = ["a".to_string(), "b".to_string()];
+
+        type Reconfig = fn(PolynomialFeatures) -> PolynomialFeatures;
+        let reconfigs: [Reconfig; 2] =
+            [|pf| pf.interaction_only(true), |pf| pf.include_bias(false)];
+
+        for reconfig in reconfigs {
+            let mut pf = PolynomialFeatures::new(2).unwrap();
+            pf.fit(df.clone()).unwrap();
+
+            let mut pf = reconfig(pf);
+            let err = pf.transform(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+            let err = pf.feature_names_out(&input_names).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+
+            pf.fit(df.clone()).unwrap();
+            let mut fresh = reconfig(PolynomialFeatures::new(2).unwrap());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                pf.transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap())
+            );
+            assert_eq!(
+                pf.feature_names_out(&input_names).unwrap(),
+                fresh.feature_names_out(&input_names).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_reconfiguration_noop_preserves_fitted_state() {
+        let df = make_test_df();
+        let input_names = ["a".to_string(), "b".to_string()];
+
+        let mut pf = PolynomialFeatures::new(2).unwrap();
+        pf.fit(df.clone()).unwrap();
+        let expected_df = pf.transform(df.clone()).unwrap();
+        let expected_names = pf.feature_names_out(&input_names).unwrap();
+
+        let pf = pf.interaction_only(false).include_bias(true);
+        assert!(pf.transform(df).unwrap().equals(&expected_df));
+        assert_eq!(pf.feature_names_out(&input_names).unwrap(), expected_names);
+    }
+
+    #[test]
+    fn test_reconfiguration_checks_bias_collision_at_refit() {
+        let df = DataFrame::new(
+            2,
+            vec![
+                Series::new("bias".into(), &[1.0, 2.0]).into(),
+                Series::new("a".into(), &[3.0, 4.0]).into(),
+            ],
+        )
+        .unwrap();
+        let mut pf = PolynomialFeatures::new(2).unwrap().include_bias(false);
+        pf.fit(df.clone()).unwrap();
+
+        let mut pf = pf.include_bias(true);
+        let err = pf.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = pf.fit(df).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(msg) if msg.contains("bias")),
+            "{err}"
+        );
     }
 
     /// #391: a wide one-row frame whose term count overflows `usize` is a

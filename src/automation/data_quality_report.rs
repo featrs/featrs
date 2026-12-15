@@ -482,10 +482,14 @@ impl DataQualityReport {
 /// Escape a value for a GitHub-flavoured markdown table cell.
 ///
 /// A `|` in a column name or a modal string value would otherwise split the
-/// cell in two and break the table; a newline would end the row. Newlines are
-/// the only character that cannot be escaped, so they become spaces.
+/// cell in two and break the table; a line break would end the row.
 fn md_cell(value: &str) -> String {
-    value.replace('|', "\\|").replace(['\n', '\r'], " ")
+    single_line(&value.replace('|', "\\|"))
+}
+
+/// Replace carriage returns and newlines with spaces for display.
+fn single_line(value: &str) -> String {
+    value.replace(['\n', '\r'], " ")
 }
 
 /// Build the per-column report and identify any usable imputation strategy.
@@ -961,12 +965,16 @@ fn describe_statistics(c: &ColumnQualityReport) -> String {
     parts.join("; ")
 }
 
-/// Comma-separated list, or `none` when empty.
+/// Comma-separated list on one report line, or `none` when empty.
 fn list_or_none(items: &[String]) -> String {
     if items.is_empty() {
         "none".into()
     } else {
-        items.join(", ")
+        items
+            .iter()
+            .map(|item| single_line(item))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1881,6 +1889,24 @@ mod tests {
         assert!(md.contains("Recommendations"));
         assert!(md.contains("ImputeColumn"));
         assert!(md.contains("null"));
+    }
+
+    #[test]
+    fn test_markdown_overall_column_names_stay_on_one_line() {
+        let r = report(&df(vec![
+            col("original", &[1.0, 2.0]),
+            col("duplicate\nname", &[1.0, 2.0]),
+            col("constant\rname", &[3.0, 3.0]),
+            col("plain", &[4.0, 4.0]),
+        ]));
+
+        assert_eq!(r.overall.duplicate_columns, ["duplicate\nname"]);
+        assert_eq!(r.overall.constant_columns, ["constant\rname", "plain"]);
+
+        let md = r.to_markdown();
+        assert!(md.contains("\n- Duplicate columns: duplicate name\n"));
+        assert!(md.contains("\n- Constant columns: constant name, plain\n"));
+        assert!(!md.contains('\r'));
     }
 
     #[test]
