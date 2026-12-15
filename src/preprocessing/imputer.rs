@@ -43,35 +43,67 @@ impl Strategy {
     }
 }
 
-/// Mean of a nonempty slice using Neumaier-compensated summation.
+/// A Neumaier-compensated running sum.
 ///
 /// A plain row-order sum loses small values when they are added next to
 /// large ones: `1e16 + 1.0 - 1e16` rounds to `0.0` (issue #498). The
-/// compensation keeps the rounding error, so the small value survives.
-///
-/// `sum + correction` can overflow to infinity even when its mean is
-/// finite (e.g. sum `M`, correction `3t` for `[M, -M, M, t, t, t]` with
-/// `M = f64::MAX`). When the total overflows but both components are
-/// finite, divide each component by the count before combining them.
-fn compensated_mean(values: &[f64]) -> f64 {
-    let mut sum = 0.0_f64;
-    let mut correction = 0.0_f64;
-    for &value in values {
-        let next = sum + value;
-        correction += if sum.abs() >= value.abs() {
-            (sum - next) + value
+/// correction keeps the rounding error, so the small value survives. `fit`
+/// and the batched fit both add their values through this type in row
+/// order, so they give the same mean bit for bit.
+#[derive(Debug, Clone, Copy)]
+struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    /// An empty sum. It starts at `-0.0`, as the sum of an iterator of `f64`
+    /// does, so that a column of `-0.0` keeps its sign.
+    const fn new() -> Self {
+        Self {
+            sum: -0.0,
+            correction: 0.0,
+        }
+    }
+
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
         } else {
-            (value - next) + sum
+            (value - next) + self.sum
         };
-        sum = next;
+        self.sum = next;
     }
-    let count = values.len() as f64;
-    let total = sum + correction;
-    if total.is_infinite() && sum.is_finite() && correction.is_finite() {
-        sum / count + correction / count
-    } else {
-        total / count
+
+    /// The mean of the `count` values added so far.
+    ///
+    /// An infinite or `NaN` sum is returned as is, as a plain sum would give
+    /// it, and a zero correction leaves the sign of a `-0.0` sum alone.
+    /// `sum + correction` can overflow even when the mean is finite (sum `M`
+    /// and correction `3t` for `[M, -M, M, t, t, t]` with `M = f64::MAX`), so
+    /// an overflowing total divides each part by the count before adding.
+    fn mean(&self, count: f64) -> f64 {
+        let Self { sum, correction } = *self;
+        if !sum.is_finite() || correction == 0.0 {
+            return sum / count;
+        }
+        let total = sum + correction;
+        if total.is_infinite() {
+            sum / count + correction / count
+        } else {
+            total / count
+        }
     }
+}
+
+/// Mean of a nonempty slice using Neumaier-compensated summation.
+fn compensated_mean(values: &[f64]) -> f64 {
+    let mut sum = CompensatedSum::new();
+    for &value in values {
+        sum.add(value);
+    }
+    sum.mean(values.len() as f64)
 }
 
 /// Compute the median of a nonempty, sorted slice.
@@ -136,9 +168,9 @@ struct ColumnStats {
 enum ValueStats {
     /// `Constant` needs no statistic.
     None,
-    /// The running sum and count of the non-`NaN` values, added in row order
-    /// as `fit` adds them.
-    Mean { sum: f64, count: u64 },
+    /// The compensated running sum and count of the non-`NaN` values, added
+    /// in row order as `fit` adds them.
+    Mean { sum: CompensatedSum, count: u64 },
     /// The count of each value, keyed on the bits of the value with both
     /// zeros mapped to `+0.0`, and whether a `+0.0` was seen.
     MostFrequent {
@@ -159,10 +191,8 @@ impl ValueStats {
     fn new(strategy: Strategy) -> Self {
         match strategy {
             Strategy::Constant(_) => Self::None,
-            // The sum of an iterator of `f64` starts at `-0.0`, so that a
-            // column of `-0.0` keeps its sign as `fit`'s sum does.
             Strategy::Mean => Self::Mean {
-                sum: -0.0,
+                sum: CompensatedSum::new(),
                 count: 0,
             },
             Strategy::MostFrequent => Self::MostFrequent {
@@ -187,7 +217,7 @@ impl ValueStats {
         match self {
             Self::None => {}
             Self::Mean { sum, count } => {
-                *sum += v;
+                sum.add(v);
                 *count += 1;
             }
             Self::MostFrequent {
@@ -408,7 +438,7 @@ impl SimpleImputer {
                 if *count == 0 {
                     return Err(self.all_missing_error(name, "mean"));
                 }
-                self.finite_fill(name, "mean", sum / *count as f64)?
+                self.finite_fill(name, "mean", sum.mean(*count as f64))?
             }
             ValueStats::MostFrequent {
                 counts,
@@ -459,8 +489,9 @@ impl SimpleImputer {
 /// on the concatenated batches, with the same checks.
 ///
 /// * `Constant` needs no statistic.
-/// * `Mean` keeps a running sum and count per column, in O(columns) memory.
-///   The sum adds the values in the order of the rows, as `fit` does, so
+/// * `Mean` keeps a compensated running sum and count per column, in
+///   O(columns) memory. The sum adds the values in the order of the rows, as
+///   `fit` does, so
 ///   batches fed in that order give the same fill bit for bit, and other
 ///   orders give it up to rounding.
 /// * `MostFrequent` keeps one count per distinct value of every column, keyed
@@ -1044,6 +1075,17 @@ mod tests {
             &got[..6],
             &[Some(m), Some(-m), Some(m), Some(t), Some(t), Some(t)]
         );
+    }
+
+    #[test]
+    fn test_imputer_mean_of_negative_zero_keeps_its_sign() {
+        let x = Column::from(Series::new("x".into(), &[Some(-0.0_f64), Some(-0.0), None]));
+        let df = DataFrame::new(3, vec![x]).unwrap();
+        let mut imp = SimpleImputer::mean();
+        imp.fit(df.clone()).unwrap();
+        let result = imp.transform(df).unwrap();
+        let fill = result.column("x").unwrap().f64().unwrap().get(2).unwrap();
+        assert_eq!(fill.to_bits(), (-0.0_f64).to_bits(), "got {fill:?}");
     }
 
     #[test]
