@@ -461,6 +461,11 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
+        // Reset first so a failed re-fit cannot leave the previous selection
+        // usable by transform.
+        self.fitted = false;
+        self.selected_columns = None;
+        self.scores = None;
         if x.width() == 0 {
             return Err(Error::InvalidInput(
                 "SelectKBest.fit received a DataFrame with 0 columns.".into(),
@@ -1102,6 +1107,29 @@ mod tests {
             .map(|(name, _)| name.as_str())
             .collect();
         assert_eq!(names, ["first", "second"]);
+    }
+
+    /// #227: a failed re-fit leaves the selector unfitted, without scores.
+    #[test]
+    fn test_select_kbest_failed_refit_clears_state() {
+        let mut sel = SelectKBest::new(1, Box::new(FClassif::new()));
+        let target = DataFrame::new(6, vec![make_target_col()]).unwrap();
+        sel.fit(make_features(), target.clone()).unwrap();
+
+        let two_targets = DataFrame::new(
+            6,
+            vec![
+                make_target_col(),
+                make_target_col().with_name("other".into()),
+            ],
+        )
+        .unwrap();
+        assert!(sel.fit(make_features(), two_targets).is_err());
+        assert!(sel.scores().is_none());
+        assert!(matches!(
+            sel.transform(make_features()).unwrap_err(),
+            Error::NotFitted(_)
+        ));
     }
 
     #[test]
