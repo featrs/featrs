@@ -28,7 +28,7 @@ use polars::prelude::*;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, require_lazy_f64_columns};
+use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
@@ -50,6 +50,20 @@ pub enum LogMethod {
     /// Logarithm with arbitrary base `b`: `log_b(x) = ln(x) / ln(b)`.
     /// Requires `x > 0` and `b > 0`, `b ≠ 1`, `b` finite.
     LogBase(f64),
+}
+
+impl LogMethod {
+    /// The logarithm of one value. `transform` and `transform_lazy` both use
+    /// this, so they agree bit for bit.
+    fn apply(self, v: f64) -> f64 {
+        match self {
+            LogMethod::Ln => v.ln(),
+            LogMethod::Log1p => v.ln_1p(),
+            LogMethod::Log2 => v.log2(),
+            LogMethod::Log10 => v.log10(),
+            LogMethod::LogBase(b) => v.log(b),
+        }
+    }
 }
 
 /// Apply logarithmic transformations to numeric columns.
@@ -341,19 +355,9 @@ impl Transform<DataFrame> for LogTransformer {
         let mut out = x.clone();
 
         for name in &self.fitted_columns {
-            replace_f64_column(
-                &mut out,
-                name,
-                "LogTransformer",
-                "transform",
-                |v| match self.method {
-                    LogMethod::Ln => v.ln(),
-                    LogMethod::Log1p => v.ln_1p(),
-                    LogMethod::Log2 => v.log2(),
-                    LogMethod::Log10 => v.log10(),
-                    LogMethod::LogBase(b) => v.log(b),
-                },
-            )?;
+            replace_f64_column(&mut out, name, "LogTransformer", "transform", |v| {
+                self.method.apply(v)
+            })?;
         }
 
         Ok(out)
@@ -397,15 +401,18 @@ impl TransformLazy for LogTransformer {
             self.fitted_columns.iter().map(|s| s.as_str()),
             "LogTransformer",
         )?;
+        // Apply the eager per-value function, so the lazy result matches
+        // `transform` bit for bit: polars' `log(base)` computes `ln(x) / ln(b)`,
+        // which differs from `log2` and `log10` in the last place.
+        let method = self.method;
         for name in &self.fitted_columns {
-            let value = col(name.as_str());
-            let logged = match self.method {
-                LogMethod::Ln => value.log(lit(std::f64::consts::E)),
-                LogMethod::Log1p => value.log1p(),
-                LogMethod::Log2 => value.log(lit(2.0)),
-                LogMethod::Log10 => value.log(lit(10.0)),
-                LogMethod::LogBase(b) => value.log(lit(b)),
-            };
+            let logged = literal_column(name).map(
+                move |c: Column| {
+                    let ca = c.f64()?;
+                    Ok(ca.apply_values(|v| method.apply(v)).into_column())
+                },
+                |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
+            );
             out = out.with_column(logged.alias(name.as_str()));
         }
         Ok(out)
