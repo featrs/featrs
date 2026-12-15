@@ -254,7 +254,8 @@ impl Fit<DataFrame> for AutoImputer {
     /// so it selects [`ImputationStrategy::Mean`] under the default
     /// `skew_threshold`, and the fit fails because `Mean` cannot produce a
     /// finite fill. The [`ColumnTransformer`] surfaces that delegated failure
-    /// as [`Error::Computation`], with the [`SimpleImputer`] message included.
+    /// with the [`SimpleImputer`]'s variant ([`Error::InvalidInput`]) and
+    /// message, prefixed with the transformer name.
     /// Columns skipped by
     /// [`high_null_threshold`](AutoImputer::high_null_threshold) and columns
     /// covered by a forced strategy do not take this path.
