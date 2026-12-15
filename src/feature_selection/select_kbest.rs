@@ -42,7 +42,11 @@ pub trait ScoreFunction: Send + Sync {
 /// feature scores zero. Deviations outside the finite `f64` range are rejected
 /// with [`Error::InvalidInput`]; center or scale the feature before scoring.
 ///
-/// Requires the target column to be [`Float64`](DataType::Float64).
+/// Requires the target column to be [`Float64`](DataType::Float64). Each
+/// distinct label value is its own class, compared exactly (`-0.0` and `0.0`
+/// are one class), so labels that differ only by rounding are separate
+/// classes. A `NaN` or infinite label is rejected with
+/// [`Error::InvalidInput`].
 pub struct FClassif;
 
 impl FClassif {
