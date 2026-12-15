@@ -9,10 +9,14 @@ use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashSet;
 
+use super::{column_names, ensure_new_column, push_generated};
+
 /// Create lag features by shifting columns.
 ///
 /// Each specified column gets `periods` additional columns, one for each
-/// lag value: `col_name_lag_1`, `col_name_lag_2`, etc.
+/// lag value: `col_name_lag_1`, `col_name_lag_2`, etc. `fit`, `transform`
+/// and `feature_names_out` return [`Error::InvalidInput`] when a generated
+/// name already exists, instead of overwriting that column.
 ///
 /// # Example
 ///
@@ -47,6 +51,22 @@ impl Lagger {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             periods: periods.to_vec(),
         }
+    }
+
+    /// The input columns plus each generated column, in `transform` order.
+    /// A generated name that already exists is an error.
+    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
+        // `transform` reads each source from the growing output frame, so a
+        // source may be satisfied by an earlier generated column. Mirror that
+        // order: validate against the evolving name set.
+        let mut names = input_columns.to_vec();
+        for col in &self.columns {
+            ensure_required_present(&names, std::slice::from_ref(col), "Lagger")?;
+            for period in &self.periods {
+                push_generated(&mut names, format!("{col}_lag_{period}"), "Lagger", phase)?;
+            }
+        }
+        Ok(names)
     }
 }
 
@@ -93,6 +113,7 @@ impl Fit<DataFrame> for Lagger {
                 )));
             }
         }
+        self.output_names(&column_names(&x), "fit")?;
         self.fitted = true;
         Ok(())
     }
@@ -118,6 +139,7 @@ impl Transform<DataFrame> for Lagger {
             for &period in &self.periods {
                 let shifted = s.shift(period);
                 let lag_name = format!("{}_lag_{}", col, period);
+                ensure_new_column(&out, &lag_name, "Lagger")?;
                 out.with_column(shifted.with_name(lag_name.as_str().into()))
                     .map_err(|e| Error::Computation(e.to_string()))?;
             }
@@ -131,20 +153,7 @@ impl FeatureNamesOut for Lagger {
     /// The input columns plus `{column}_lag_{period}`, in configuration order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "Lagger")?;
-        // `transform` reads each source from the growing output frame, so a
-        // source may be satisfied by an earlier generated column. Mirror that
-        // order: validate against the evolving name set.
-        let mut names = input_columns.to_vec();
-        for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "Lagger")?;
-            for period in &self.periods {
-                let generated = format!("{col}_lag_{period}");
-                if !names.contains(&generated) {
-                    names.push(generated);
-                }
-            }
-        }
-        Ok(names)
+        self.output_names(input_columns, "feature_names_out")
     }
 }
 
