@@ -616,9 +616,8 @@ impl Transform<DataFrame> for PolynomialFeatures {
             columns.push(col.clone());
         }
 
-        // Checked after passthrough: a configuration that generates no terms
-        // (e.g. interaction_only(true) with a single f64 column and no bias)
-        // still has the pass-through columns to return.
+        // Defensive: `fit` requires a Float64 column and every configuration
+        // emits the degree-1 terms, so a fitted plan always generates a term.
         if columns.is_empty() {
             return Err(Error::Computation(
                 "PolynomialFeatures: no features were generated and no columns were passed \
