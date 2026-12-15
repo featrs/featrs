@@ -571,6 +571,17 @@ mod tests {
         assert!(err.to_string().contains("-inf"), "{err}");
     }
 
+    /// #239: `+inf` is positive, so Box-Cox fit and transform both accept it.
+    /// The lambda is fitted on the finite values.
+    #[test]
+    fn test_box_cox_accepts_positive_infinity_in_fit_and_transform() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, f64::INFINITY, 3.0, 4.0]));
+        let df = DataFrame::new(4, vec![col]).unwrap();
+        let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
+        t.fit(df.clone()).unwrap();
+        assert_eq!(t.transform(df).unwrap().height(), 4);
+    }
+
     #[test]
     fn test_yeo_johnson_handles_negative_values() {
         let vals: Vec<f64> = (-15..15).map(|i| i as f64).collect();
