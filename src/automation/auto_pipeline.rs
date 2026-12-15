@@ -89,6 +89,7 @@ use crate::preprocessing::string_cleaner::StringCleaner;
 use crate::traits::output_names::{ensure_fitted, identity_names};
 use crate::traits::schema::{SchemaSpec, validate_schema};
 use crate::traits::{Error, FeatureNamesOut, Fit, FitSupervised, Result, Transform};
+use crate::util::DEFAULT_MAX_OUTPUT_CELLS;
 
 /// Configuration for the [`AutoScaler`] step.
 ///
@@ -395,10 +396,14 @@ impl AutoPipelineConfig {
 /// available through [`prepared_pipeline`](AutoPipeline::prepared_pipeline).
 ///
 /// `AutoPipeline` owns the assembled [`Pipeline`], so the pipeline is refitted
-/// as a unit and its steps keep their configuration across re-fits.
+/// as a unit and its steps keep their configuration across re-fits. The one-hot
+/// output budget set by [`max_output_cells`](AutoPipeline::max_output_cells) is
+/// kept across re-fits too; changing it after `fit` clears the fitted plan and
+/// requires a re-fit, because the budget is baked into the assembled encoder.
 pub struct AutoPipeline {
     fitted: bool,
     config: AutoPipelineConfig,
+    max_output_cells: usize,
     inner: Option<Pipeline>,
     /// Feature columns and dtypes seen at fit, in input order (target removed).
     feature_schema: Vec<(String, DataType)>,
@@ -414,9 +419,30 @@ impl AutoPipeline {
         Self {
             fitted: false,
             config,
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             inner: None,
             feature_schema: Vec::new(),
         }
+    }
+
+    /// Set the one-hot output-cell budget (default
+    /// [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// The internal [`OneHotEncoder`] rejects an output of more than `n` cells
+    /// (rows times one-hot columns) before allocating it. The pipeline reports
+    /// this encoder error as [`Error::InvalidInput`] with the original message.
+    ///
+    /// The budget is baked into the assembled encoder when [`fit`](Fit::fit)
+    /// runs. Changing it after a successful fit clears the fitted plan, so
+    /// `transform` returns [`Error::NotFitted`] until the pipeline is refitted.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        if self.max_output_cells != n {
+            self.max_output_cells = n;
+            self.fitted = false;
+            self.inner = None;
+            self.feature_schema.clear();
+        }
+        self
     }
 
     /// Build a pipeline whose policy is inferred from `df`.
@@ -685,7 +711,8 @@ impl AutoPipeline {
         };
         let mut detector = AutoTypeDetector::new()
             .cat_threshold(config.cat_threshold)
-            .hash_buckets(config.hash_buckets);
+            .hash_buckets(config.hash_buckets)
+            .max_output_cells(self.max_output_cells);
         detector.fit(detection_frame)?;
         let detected: HashMap<String, ColumnType> = detector
             .column_types()
@@ -798,7 +825,11 @@ impl AutoPipeline {
         if !low_cardinality.is_empty() {
             entries.push((
                 "categorical".to_string(),
-                Box::new(OneHotEncoder::new().handle_unknown(config.handle_unknown)),
+                Box::new(
+                    OneHotEncoder::new()
+                        .handle_unknown(config.handle_unknown)
+                        .max_output_cells(self.max_output_cells),
+                ),
                 low_cardinality,
             ));
         }
@@ -1333,6 +1364,68 @@ mod tests {
             .map(|name| name.as_str())
             .collect();
         assert_eq!(names, vec!["city_a", "city_b"]);
+    }
+
+    /// #404: the pipeline forwards its one-hot budget to the automatic encoder,
+    /// and the default budget leaves a small output unchanged.
+    #[test]
+    fn max_output_cells_budget_is_forwarded_to_the_one_hot_encoder() {
+        let x = frame(vec![str_column("city", &["a", "b", "c", "a"])]);
+        // 4 rows x 3 categories = 12 cells.
+        let mut over =
+            AutoPipeline::new(AutoPipelineConfig::default().cat_threshold(5)).max_output_cells(11);
+        over.fit(x.clone()).unwrap();
+        let err = over.transform(x.clone()).unwrap_err();
+        // The encoder returns InvalidInput, and the assembled pipeline keeps
+        // that variant while adding the step and transformer names.
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("max_output_cells budget of 11"), "{msg}");
+        assert!(msg.contains("12 cells"), "{msg}");
+
+        let mut exact =
+            AutoPipeline::new(AutoPipelineConfig::default().cat_threshold(5)).max_output_cells(12);
+        exact.fit(x.clone()).unwrap();
+        assert_eq!(exact.transform(x.clone()).unwrap().width(), 3);
+
+        let mut default = AutoPipeline::new(AutoPipelineConfig::default().cat_threshold(5));
+        assert_eq!(
+            default.max_output_cells, DEFAULT_MAX_OUTPUT_CELLS,
+            "the default budget must not change"
+        );
+        default.fit(x.clone()).unwrap();
+        assert!(
+            default
+                .transform(x.clone())
+                .unwrap()
+                .equals_missing(&exact.transform(x).unwrap())
+        );
+    }
+
+    /// #404: the budget is captured by the assembled encoder, so changing it
+    /// after fit must invalidate the fitted plan and require a re-fit.
+    #[test]
+    fn changing_max_output_cells_after_fit_requires_refit() {
+        let x = frame(vec![str_column("city", &["a", "b", "c", "a"])]);
+        let mut auto = AutoPipeline::new(AutoPipelineConfig::default().cat_threshold(5));
+        auto.fit(x.clone()).unwrap();
+        assert_eq!(auto.transform(x.clone()).unwrap().width(), 3);
+
+        let auto = auto.max_output_cells(DEFAULT_MAX_OUTPUT_CELLS);
+        assert!(auto.is_fitted());
+        let mut auto = auto.max_output_cells(11);
+        assert!(matches!(
+            auto.transform(x.clone()),
+            Err(Error::NotFitted(_))
+        ));
+
+        auto.fit(x.clone()).unwrap();
+        let err = auto.transform(x).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("max_output_cells budget of 11"),
+            "{err}"
+        );
     }
 
     #[test]

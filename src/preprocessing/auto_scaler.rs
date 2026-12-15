@@ -238,13 +238,9 @@ impl Fit<DataFrame> for AutoScaler {
         // columns therefore come out grouped by scaler, with the remainder
         // last.
         //
-        // `PowerTransformer` is the only delegate that can reject the column the
-        // heuristic handed it: a right-skewed column whose power transform
-        // collapses to a constant fails its fit. Resolve each such column to the
-        // IQR-based scaler (still outlier-robust, which is why `Power` was
-        // chosen) and then to the z-score scaler. Resolving per column means one
-        // collapsing column neither fails the whole `fit` nor drags its healthy
-        // siblings off `PowerTransformer`.
+        // A heuristic Power choice can fail when its transform cannot be
+        // standardized. Try Robust and then Standard for that column so
+        // healthy siblings can keep using Power.
         //
         // A forced `ScalingStrategy` is left alone: the caller asked for that
         // scaler on every column, so the delegate's own rejection is reported
@@ -361,14 +357,23 @@ fn choose_strategy(vals: &[f64], has_infinite: bool) -> ScalingStrategy {
         }
     }
 
-    let m3 = vals.iter().map(|v| (v - mean).powi(3)).sum::<f64>() / n;
-    let m4 = vals.iter().map(|v| (v - mean).powi(4)).sum::<f64>() / n;
-    let skew = m3 / variance.sqrt().powi(3);
+    // Standardize before raising to powers so the moments stay finite when
+    // raw third and fourth powers would overflow.
+    let std_dev = variance.sqrt();
+    let skew = vals
+        .iter()
+        .map(|v| ((v - mean) / std_dev).powi(3))
+        .sum::<f64>()
+        / n;
     if skew.is_finite() && skew.abs() > SKEW_THRESHOLD {
         return ScalingStrategy::Power;
     }
 
-    let kurtosis = m4 / (variance * variance);
+    let kurtosis = vals
+        .iter()
+        .map(|v| ((v - mean) / std_dev).powi(4))
+        .sum::<f64>()
+        / n;
     if kurtosis.is_finite() && kurtosis < FLAT_KURTOSIS && !has_infinite {
         return ScalingStrategy::MinMax;
     }
@@ -560,6 +565,22 @@ mod tests {
         let vals = f64_vals(&out, "x");
         assert_relative_eq!(vals[0], 0.0);
         assert_relative_eq!(vals[9], 1.0);
+    }
+
+    #[test]
+    fn test_flat_distribution_keeps_minmax_after_rescaling() {
+        for magnitude in [1.0, 1e100] {
+            let df = one_col("x", &[-magnitude, magnitude, -magnitude, magnitude]);
+            let mut scaler = AutoScaler::new();
+            scaler.fit(df.clone()).unwrap();
+            assert_eq!(
+                scaler.column_types().unwrap()[0].1,
+                ScalingStrategy::MinMax,
+                "strategy changed for magnitude {magnitude:e}"
+            );
+            let out = scaler.transform(df).unwrap();
+            assert_eq!(f64_vals(&out, "x"), vec![0.0, 1.0, 0.0, 1.0]);
+        }
     }
 
     #[test]
@@ -777,6 +798,36 @@ mod tests {
         let out = s.transform(df).unwrap();
         assert_eq!(out.height(), 5);
         assert!(f64_vals(&out, "x").iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_skewed_column_falls_back_when_power_statistics_overflow() {
+        let mut scaler = AutoScaler::new();
+        for magnitude in [1.0, 1e100] {
+            let df = one_col(
+                "x",
+                &[-magnitude, -magnitude, -magnitude, -magnitude, magnitude],
+            );
+            scaler.fit(df.clone()).unwrap();
+            assert_eq!(
+                scaler.chosen_name(),
+                Some("PowerTransformer"),
+                "magnitude {magnitude:e}"
+            );
+            let out = scaler.transform(df).unwrap();
+            assert!(f64_vals(&out, "x").iter().all(|v| v.is_finite()));
+        }
+
+        let large = one_col("x", &[-1e150, -1e150, -1e150, -1e150, 1e150]);
+        scaler.fit(large.clone()).unwrap();
+        let out = scaler.transform(large).unwrap();
+        assert_eq!(scaler.chosen_name(), Some("StandardScaler"));
+        let values = f64_vals(&out, "x");
+        let expected = [-0.5, -0.5, -0.5, -0.5, 2.0];
+        assert_eq!(values.len(), expected.len());
+        for (value, expected) in values.into_iter().zip(expected) {
+            assert_relative_eq!(value, expected, epsilon = 1e-12);
+        }
     }
 
     #[test]

@@ -275,7 +275,9 @@ impl Fit<DataFrame> for PowerTransformer {
             }
 
             if self.method == PowerMethod::BoxCox {
-                let bad_vals: Vec<f64> = vals.iter().copied().filter(|v| *v <= 0.0).collect();
+                // Check every non-null value, not only the finite ones fitted
+                // below: transform rejects -inf as well, so fit must too.
+                let bad_vals: Vec<f64> = ca.iter().flatten().filter(|v| *v <= 0.0).collect();
                 if !bad_vals.is_empty() {
                     let show: Vec<String> =
                         bad_vals.iter().take(5).map(|v| format!("{v}")).collect();
@@ -310,6 +312,12 @@ impl Fit<DataFrame> for PowerTransformer {
                 let mean = transformed.iter().sum::<f64>() / n;
                 let var = transformed.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
                 let std = var.sqrt();
+                if !mean.is_finite() || !std.is_finite() {
+                    return Err(Error::Computation(format!(
+                        "PowerTransformer: column '{name}' has non-finite mean or standard \
+                         deviation after the power transform (lambda={lambda})."
+                    )));
+                }
                 if std < f64::EPSILON {
                     return Err(Error::Computation(format!(
                         "PowerTransformer: column '{name}' has zero variance after the power \
@@ -319,6 +327,12 @@ impl Fit<DataFrame> for PowerTransformer {
                 }
                 (mean, std)
             } else {
+                if transformed.iter().any(|value| !value.is_finite()) {
+                    return Err(Error::Computation(format!(
+                        "PowerTransformer: column '{name}' has non-finite values after the power \
+                         transform (lambda={lambda})."
+                    )));
+                }
                 (0.0, 1.0)
             };
 
@@ -545,6 +559,29 @@ mod tests {
         assert!(err.contains("x"));
     }
 
+    /// #239: `-inf` is non-positive, so Box-Cox fit rejects it as transform
+    /// does, instead of skipping it with the other non-finite values.
+    #[test]
+    fn test_box_cox_fit_rejects_negative_infinity() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, f64::NEG_INFINITY, 3.0]));
+        let df = DataFrame::new(3, vec![col]).unwrap();
+        let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
+        let err = t.fit(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("-inf"), "{err}");
+    }
+
+    /// #239: `+inf` is positive, so Box-Cox fit and transform both accept it.
+    /// The lambda is fitted on the finite values.
+    #[test]
+    fn test_box_cox_accepts_positive_infinity_in_fit_and_transform() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, f64::INFINITY, 3.0, 4.0]));
+        let df = DataFrame::new(4, vec![col]).unwrap();
+        let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
+        t.fit(df.clone()).unwrap();
+        assert_eq!(t.transform(df).unwrap().height(), 4);
+    }
+
     #[test]
     fn test_yeo_johnson_handles_negative_values() {
         let vals: Vec<f64> = (-15..15).map(|i| i as f64).collect();
@@ -695,6 +732,36 @@ mod tests {
             result.is_err(),
             "constant column must error when standardize=true (zero variance)"
         );
+    }
+
+    #[test]
+    fn test_fit_rejects_non_finite_standardization_statistics() {
+        let df = df!("x" => [-1e150, -1e150, -1e150, -1e150, 1e150]).unwrap();
+        let mut transformer = PowerTransformer::new();
+
+        let err = transformer.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::Computation(ref message)
+            if message.contains("column 'x'") && message.contains("non-finite")));
+        assert!(matches!(
+            transformer.transform(df),
+            Err(Error::NotFitted(_))
+        ));
+    }
+
+    #[test]
+    fn test_fit_rejects_non_finite_power_values_with_or_without_standardization() {
+        let df = df!("x" => [1e300, 2e300, 3e300, 4e300, 5e300]).unwrap();
+
+        for standardize in [false, true] {
+            let mut transformer = PowerTransformer::new().standardize(standardize);
+            let err = transformer.fit(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::Computation(ref message)
+                if message.contains("column 'x'") && message.contains("non-finite")));
+            assert!(matches!(
+                transformer.transform(df.clone()),
+                Err(Error::NotFitted(_))
+            ));
+        }
     }
 
     #[test]

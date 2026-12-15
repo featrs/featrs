@@ -6,9 +6,14 @@
 //! statistic is computed only from non-`NaN` values, and an all-`NaN` column
 //! is rejected like an all-null one.
 
+use crate::streaming::batch_columns::BatchColumns;
+#[cfg(feature = "quantiles")]
+use crate::streaming::online_stats::OnlineStatistics;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::require_f64_columns;
 use polars::prelude::*;
 use std::collections::HashMap;
 
@@ -81,7 +86,9 @@ pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
 
 /// Impute missing values using basic statistics.
 ///
-/// Only operates on [`Float64`](DataType::Float64) columns. A `NaN` cell
+/// Only operates on [`Float64`](DataType::Float64) columns; other columns
+/// pass through unchanged, and [`fit`](Fit::fit) rejects a frame with no
+/// `Float64` column with [`Error::InvalidInput`]. A `NaN` cell
 /// counts as missing: it is excluded from the fill statistic, and a column
 /// that had missing values at fit fills its `NaN` cells through [`Transform`]
 /// like `null` cells.
@@ -106,6 +113,136 @@ pub struct SimpleImputer {
     fitted: bool,
     strategy: Strategy,
     fill_values: Option<HashMap<String, f64>>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    partial: Option<PartialFit>,
+}
+
+/// The running statistics of a batched fit.
+struct PartialFit {
+    columns: BatchColumns,
+    /// One accumulator per tracked column, in the same order.
+    stats: Vec<ColumnStats>,
+}
+
+/// What a batched fit keeps of one column.
+struct ColumnStats {
+    /// Whether any cell so far was null or `NaN`. `fit` skips a column
+    /// without missing cells, so only a column that has one gets a fill value.
+    has_missing: bool,
+    values: ValueStats,
+}
+
+/// The statistic of the non-missing values a strategy needs.
+enum ValueStats {
+    /// `Constant` needs no statistic.
+    None,
+    /// The running sum and count of the non-`NaN` values, added in row order
+    /// as `fit` adds them.
+    Mean { sum: f64, count: u64 },
+    /// The count of each value, keyed on the bits of the value with both
+    /// zeros mapped to `+0.0`, and whether a `+0.0` was seen.
+    MostFrequent {
+        counts: HashMap<u64, u64>,
+        has_pos_zero: bool,
+    },
+    /// A t-digest of the finite values, and the number of infinite ones,
+    /// which a digest does not take.
+    #[cfg(feature = "quantiles")]
+    Median {
+        digest: OnlineStatistics,
+        neg_inf: u64,
+        pos_inf: u64,
+    },
+}
+
+impl ValueStats {
+    fn new(strategy: Strategy) -> Self {
+        match strategy {
+            Strategy::Constant(_) => Self::None,
+            // The sum of an iterator of `f64` starts at `-0.0`, so that a
+            // column of `-0.0` keeps its sign as `fit`'s sum does.
+            Strategy::Mean => Self::Mean {
+                sum: -0.0,
+                count: 0,
+            },
+            Strategy::MostFrequent => Self::MostFrequent {
+                counts: HashMap::new(),
+                has_pos_zero: false,
+            },
+            #[cfg(feature = "quantiles")]
+            Strategy::Median => Self::Median {
+                digest: OnlineStatistics::new_with_quantiles(),
+                neg_inf: 0,
+                pos_inf: 0,
+            },
+            // `partial_fit` rejects `Median` without the feature before it
+            // builds any statistics.
+            #[cfg(not(feature = "quantiles"))]
+            Strategy::Median => Self::None,
+        }
+    }
+
+    /// Add a non-missing (non-null, non-`NaN`) value.
+    fn add(&mut self, v: f64) {
+        match self {
+            Self::None => {}
+            Self::Mean { sum, count } => {
+                *sum += v;
+                *count += 1;
+            }
+            Self::MostFrequent {
+                counts,
+                has_pos_zero,
+            } => {
+                let (key, pos_zero) = mode_key(v);
+                *has_pos_zero |= pos_zero;
+                *counts.entry(key).or_default() += 1;
+            }
+            #[cfg(feature = "quantiles")]
+            Self::Median {
+                digest,
+                neg_inf,
+                pos_inf,
+            } => {
+                if v == f64::INFINITY {
+                    *pos_inf += 1;
+                } else if v == f64::NEG_INFINITY {
+                    *neg_inf += 1;
+                } else {
+                    digest.add(v);
+                }
+            }
+        }
+    }
+}
+
+/// The frequency key of a value, with `-0.0` and `+0.0` sharing one count
+/// (issue #438), and whether the value is `+0.0`.
+fn mode_key(v: f64) -> (u64, bool) {
+    let pos_zero = v == 0.0 && v.is_sign_positive();
+    let key = if v == 0.0 { 0.0f64 } else { v };
+    (key.to_bits(), pos_zero)
+}
+
+/// The most frequent value of a nonempty count map, the smallest by
+/// [`f64::total_cmp`] on a tie. A zero keeps the sign it was observed with:
+/// `-0.0` only if no `+0.0` was.
+fn mode_of(counts: &HashMap<u64, u64>, has_pos_zero: bool) -> Option<f64> {
+    let (&max_key, _) = counts
+        .iter()
+        .min_by(|(a_bits, a_count), (b_bits, b_count)| {
+            b_count
+                .cmp(a_count)
+                .then_with(|| f64::from_bits(**a_bits).total_cmp(&f64::from_bits(**b_bits)))
+        })?;
+    // The count merges both signs, but the fill keeps the observed
+    // sign: when every observed zero is -0.0, the fill stays -0.0 so
+    // sign-sensitive consumers see the same result as before the merge.
+    Some(if max_key == 0.0f64.to_bits() && !has_pos_zero {
+        -0.0f64
+    } else {
+        f64::from_bits(max_key)
+    })
 }
 
 impl SimpleImputer {
@@ -115,6 +252,7 @@ impl SimpleImputer {
             fitted: false,
             strategy,
             fill_values: None,
+            partial: None,
         }
     }
 
@@ -136,6 +274,18 @@ impl SimpleImputer {
     /// Impute with a constant value.
     pub fn constant(value: f64) -> Self {
         Self::new(Strategy::Constant(value))
+    }
+
+    /// The error for a column with no non-missing value, for the statistic
+    /// `what` (`"mean"`, `"median"` or `"mode"`).
+    fn all_missing_error(&self, column: &str, what: &str) -> Error {
+        Error::Computation(format!(
+            "SimpleImputer({}): column '{}' has no non-missing values. \
+             Cannot compute the {what} of an all-null or all-NaN column. \
+             Use Strategy::Constant instead.",
+            self.strategy.label(),
+            column
+        ))
     }
 
     /// Reject a non-finite fill statistic from `Mean` or `Median` at fit time
@@ -164,6 +314,7 @@ impl Fit<DataFrame> for SimpleImputer {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.fitted = false;
         self.fill_values = None;
+        self.partial = None;
 
         if x.height() == 0 {
             return Err(Error::InvalidInput(
@@ -172,6 +323,10 @@ impl Fit<DataFrame> for SimpleImputer {
                     .into(),
             ));
         }
+        // A frame with no Float64 column has nothing this imputer can fill, so
+        // reject it like `AutoImputer` instead of fitting an empty plan that
+        // leaves every null in place (issue #302).
+        require_f64_columns(&x, "SimpleImputer")?;
         let mut fill_values = HashMap::new();
 
         for col in x.columns() {
@@ -201,13 +356,7 @@ impl Fit<DataFrame> for SimpleImputer {
             let fill = match self.strategy {
                 Strategy::Mean => {
                     if all_vals.is_empty() {
-                        return Err(Error::Computation(format!(
-                            "SimpleImputer({}): column '{}' has no non-missing values. \
-                             Cannot compute the mean of an all-null or all-NaN column. \
-                             Use Strategy::Constant instead.",
-                            self.strategy.label(),
-                            name
-                        )));
+                        return Err(self.all_missing_error(&name, "mean"));
                     }
                     let mean = compensated_mean(&all_vals);
                     self.finite_fill(&name, "mean", mean)?
@@ -216,60 +365,20 @@ impl Fit<DataFrame> for SimpleImputer {
                     let mut sorted = all_vals.clone();
                     sorted.sort_by(|a, b| a.total_cmp(b));
                     if sorted.is_empty() {
-                        return Err(Error::Computation(format!(
-                            "SimpleImputer({}): column '{}' has no non-missing values. \
-                             Cannot compute the median of an all-null or all-NaN column. \
-                             Use Strategy::Constant instead.",
-                            self.strategy.label(),
-                            name
-                        )));
+                        return Err(self.all_missing_error(&name, "median"));
                     }
                     self.finite_fill(&name, "median", median_of_sorted(&sorted))?
                 }
                 Strategy::MostFrequent => {
-                    if all_vals.is_empty() {
-                        return Err(Error::Computation(format!(
-                            "SimpleImputer({}): column '{}' has no non-missing values. \
-                             Cannot compute the mode of an all-null or all-NaN column. \
-                             Use Strategy::Constant instead.",
-                            self.strategy.label(),
-                            name
-                        )));
-                    }
-                    let mut freq: HashMap<u64, usize> = HashMap::new();
+                    let mut counts: HashMap<u64, u64> = HashMap::new();
                     let mut has_pos_zero = false;
                     for &v in &all_vals {
-                        // -0.0 and +0.0 are numerically equal, so they share
-                        // one frequency count (issue #438).
-                        if v == 0.0 && v.is_sign_positive() {
-                            has_pos_zero = true;
-                        }
-                        let key = if v == 0.0 { 0.0f64 } else { v };
-                        *freq.entry(key.to_bits()).or_default() += 1;
+                        let (key, pos_zero) = mode_key(v);
+                        has_pos_zero |= pos_zero;
+                        *counts.entry(key).or_default() += 1;
                     }
-                    let (max_key, _) = freq
-                        .into_iter()
-                        .min_by(|(a_bits, a_count), (b_bits, b_count)| {
-                            b_count.cmp(a_count).then_with(|| {
-                                f64::from_bits(*a_bits).total_cmp(&f64::from_bits(*b_bits))
-                            })
-                        })
-                        .ok_or_else(|| {
-                            Error::Computation(format!(
-                                "SimpleImputer({}): column '{}' has no non-missing values",
-                                self.strategy.label(),
-                                name
-                            ))
-                        })?;
-                    // The count merges both signs, but the fill keeps the
-                    // observed sign: when every observed zero is -0.0, the
-                    // fill stays -0.0 so sign-sensitive consumers see the
-                    // same result as before the merge.
-                    if max_key == 0.0f64.to_bits() && !has_pos_zero {
-                        -0.0f64
-                    } else {
-                        f64::from_bits(max_key)
-                    }
+                    mode_of(&counts, has_pos_zero)
+                        .ok_or_else(|| self.all_missing_error(&name, "mode"))?
                 }
                 Strategy::Constant(v) => v,
             };
@@ -280,6 +389,205 @@ impl Fit<DataFrame> for SimpleImputer {
         self.fill_values = Some(fill_values);
         self.fitted = true;
         Ok(())
+    }
+}
+
+impl SimpleImputer {
+    /// The fill value of a column from its running statistics, or `None` for a
+    /// column without a missing cell, which `fit` leaves out.
+    fn partial_fill(&self, name: &str, stats: &ColumnStats) -> Result<Option<f64>> {
+        if !stats.has_missing {
+            return Ok(None);
+        }
+        let fill = match &stats.values {
+            ValueStats::None => match self.strategy {
+                Strategy::Constant(v) => v,
+                _ => return Err(Self::median_needs_quantiles("finalize_fit")),
+            },
+            ValueStats::Mean { sum, count } => {
+                if *count == 0 {
+                    return Err(self.all_missing_error(name, "mean"));
+                }
+                self.finite_fill(name, "mean", sum / *count as f64)?
+            }
+            ValueStats::MostFrequent {
+                counts,
+                has_pos_zero,
+            } => mode_of(counts, *has_pos_zero)
+                .ok_or_else(|| self.all_missing_error(name, "mode"))?,
+            #[cfg(feature = "quantiles")]
+            ValueStats::Median {
+                digest,
+                neg_inf,
+                pos_inf,
+            } => {
+                let finite = digest.count();
+                let total = neg_inf + finite + pos_inf;
+                if total == 0 {
+                    return Err(self.all_missing_error(name, "median"));
+                }
+                // The 0-based ranks of the middle values of the sorted
+                // non-missing values. A middle value that is infinite makes
+                // the median non-finite, which `fit` rejects.
+                let (lower, upper) = ((total - 1) / 2, total / 2);
+                if lower < *neg_inf || upper >= neg_inf + finite {
+                    return self.finite_fill(name, "median", f64::INFINITY).map(Some);
+                }
+                // The rank of the median among the finite values, as a
+                // fraction of their count.
+                let rank = (total - 1) as f64 / 2.0 - *neg_inf as f64;
+                let q = ((rank + 0.5) / finite as f64).clamp(0.0, 1.0);
+                let median = digest
+                    .quantile(q)?
+                    .ok_or_else(|| self.all_missing_error(name, "median"))?;
+                self.finite_fill(name, "median", median)?
+            }
+        };
+        Ok(Some(fill))
+    }
+
+    fn median_needs_quantiles(who: &str) -> Error {
+        Error::InvalidInput(format!(
+            "SimpleImputer.{who}: Strategy::Median needs the `quantiles` cargo feature to \
+             fit in batches, which estimates the median with a t-digest. Enable the feature, \
+             or use `fit` on the whole frame."
+        ))
+    }
+}
+
+/// Batched fit: running statistics per column give the fill values of `fit`
+/// on the concatenated batches, with the same checks.
+///
+/// * `Constant` needs no statistic.
+/// * `Mean` keeps a running sum and count per column, in O(columns) memory.
+///   The sum adds the values in the order of the rows, as `fit` does, so
+///   batches fed in that order give the same fill bit for bit, and other
+///   orders give it up to rounding.
+/// * `MostFrequent` keeps one count per distinct value of every column, keyed
+///   on the bits of the value, so its memory grows with the number of
+///   distinct values, not with the number of rows. The fill is exact: ties,
+///   `-0.0` and `+0.0` sharing a count, and a mode of only `-0.0` keeping its
+///   sign all follow `fit`.
+/// * `Median` needs the `quantiles` cargo feature, and without it
+///   `partial_fit` returns [`Error::InvalidInput`]. It estimates the median
+///   with a t-digest in bounded memory per column, so the fill is
+///   **approximate**, where `fit` computes the exact median. It is exact
+///   on small inputs, and otherwise typically within about one percent of
+///   the rank. A `+Inf` or `-Inf` value is counted by rank, as
+///   `fit` counts it, and the median is rejected when it falls on an
+///   infinite value.
+///
+/// Missing cells (null or `NaN`) are excluded from every statistic, an
+/// all-missing column is rejected, a column with no missing cell gets no fill
+/// value, and `Mean` and `Median` fills that are not finite are rejected, all
+/// as `fit` does. The first batch with rows fixes the `Float64` columns. The
+/// result can differ from `fit` in these ways:
+///
+/// * `Median` is approximate, as above. Even-length medians whose two middle
+///   values sum past `f64::MAX` are rejected by `fit` for overflow, and the
+///   estimate does not overflow.
+/// * `partial_fit` rejects a batch whose `Float64` columns differ from the
+///   first batch's, where `fit` has only one frame to look at.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut imp = SimpleImputer::mean();
+/// imp.partial_fit(df!("x" => [Some(1.0), None])?)?;
+/// imp.partial_fit(df!("x" => [Some(3.0), Some(5.0)])?)?;
+/// imp.finalize_fit()?;
+///
+/// let out = imp.transform(df!("x" => [None::<f64>])?)?;
+/// assert_eq!(out.column("x")?.f64()?.get(0), Some(3.0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl FitPartial<DataFrame> for SimpleImputer {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        const WHO: &str = "SimpleImputer.partial_fit";
+        #[cfg(not(feature = "quantiles"))]
+        if self.strategy == Strategy::Median {
+            return Err(Self::median_needs_quantiles("partial_fit"));
+        }
+        if x.height() == 0 {
+            return Ok(());
+        }
+        let strategy = self.strategy;
+        let state = match self.partial.as_mut() {
+            Some(state) => {
+                state.columns.check(&x, WHO)?;
+                state
+            }
+            None => {
+                let columns = BatchColumns::from_first_batch(&x, WHO)?;
+                let stats = columns
+                    .names()
+                    .iter()
+                    .map(|_| ColumnStats {
+                        has_missing: false,
+                        values: ValueStats::new(strategy),
+                    })
+                    .collect();
+                self.partial.insert(PartialFit { columns, stats })
+            }
+        };
+        // Select before updating: a rejected batch must leave the statistics
+        // untouched.
+        let selected = state
+            .columns
+            .names()
+            .iter()
+            .map(|name| {
+                x.column(name)
+                    .and_then(|column| column.as_materialized_series().f64())
+                    .map_err(|e| {
+                        Error::InvalidInput(format!("{WHO}: column '{name}' not found. {e}"))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for (ca, stats) in selected.iter().zip(&mut state.stats) {
+            for value in ca.iter() {
+                match value {
+                    // `NaN` counts as missing, like null.
+                    None => stats.has_missing = true,
+                    Some(v) if v.is_nan() => stats.has_missing = true,
+                    Some(v) => stats.values.add(v),
+                }
+            }
+        }
+        self.fitted = false;
+        self.fill_values = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.fitted = false;
+        self.fill_values = None;
+        #[cfg(not(feature = "quantiles"))]
+        if self.strategy == Strategy::Median {
+            return Err(Self::median_needs_quantiles("finalize_fit"));
+        }
+        let state = self.partial.as_ref().ok_or_else(|| {
+            Error::InvalidInput(
+                "SimpleImputer.finalize_fit: no batch with rows was passed to partial_fit.".into(),
+            )
+        })?;
+        let mut fill_values = HashMap::new();
+        for (name, stats) in state.columns.names().iter().zip(&state.stats) {
+            if let Some(fill) = self.partial_fill(name, stats)? {
+                fill_values.insert(name.clone(), fill);
+            }
+        }
+        self.fill_values = Some(fill_values);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.fitted = false;
+        self.fill_values = None;
+        self.partial = None;
     }
 }
 
@@ -630,6 +938,29 @@ mod tests {
         assert!(
             fit_result.is_err(),
             "fitting an all-null or all-NaN column with Mean must error"
+        );
+    }
+
+    #[test]
+    fn test_imputer_no_float64_columns_error() {
+        // Issue #302: a frame with no Float64 column used to fit as a no-op
+        // and leave its nulls in place. It is rejected like in AutoImputer.
+        let n = Column::from(Series::new("n".into(), &[Some(1_i64), None]));
+        let df = DataFrame::new(2, vec![n]).unwrap();
+        let mut imp = SimpleImputer::mean();
+        let err = imp.fit(df.clone()).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(_)),
+            "a frame with no Float64 column must be InvalidInput, got {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SimpleImputer") && msg.contains("no Float64 columns"),
+            "error should name SimpleImputer and the missing Float64 input, got {msg}"
+        );
+        assert!(
+            matches!(imp.transform(df), Err(Error::NotFitted(_))),
+            "a rejected fit must leave the imputer unfitted"
         );
     }
 
