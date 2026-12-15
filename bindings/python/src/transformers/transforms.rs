@@ -3,11 +3,6 @@
 //! `Binarizer`, `KBinsDiscretizer`, `Winsorizer`, `OutlierClipper` and
 //! `AutoScaler`.
 
-// `native_transformer!`'s `inverse: no` arm (native.rs, `__inverse!`) never
-// uses the `py` argument of the generated `inverse_transform`, which trips
-// `unused_variables`. Remove once that arm reads `let _ = ($py, $lock, $x);`.
-#![allow(unused_variables)]
-
 use featrs::{
     AutoScaler as RsAutoScaler, BinStrategy, ClipMethod, EncodeMode, LogMethod, Norm,
     OutputDistribution, PowerMethod, ScalingStrategy,
@@ -34,8 +29,7 @@ native_transformer! {
     class LogTransformer(featrs::LogTransformer) {
         kind: unsupervised,
         inverse: yes,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (method = "log1p", base = None, check_positive = true, columns = None))]
         fn new(
             method: &str,
@@ -86,8 +80,7 @@ native_transformer! {
     class PowerTransformer(featrs::PowerTransformer) {
         kind: unsupervised,
         inverse: yes,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (method = "yeo-johnson", standardize = true))]
         fn new(method: &str, standardize: bool) -> PyResult<featrs::PowerTransformer> {
             let method = choice(
@@ -105,8 +98,7 @@ native_transformer! {
     class QuantileTransformer(featrs::QuantileTransformer) {
         kind: unsupervised,
         inverse: yes,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (n_quantiles = 1000, output_distribution = "uniform"))]
         fn new(n_quantiles: usize, output_distribution: &str) -> PyResult<featrs::QuantileTransformer> {
             if n_quantiles == 0 {
@@ -129,8 +121,7 @@ native_transformer! {
     class Normalizer(featrs::Normalizer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (norm = "l2"))]
         fn new(norm: &str) -> PyResult<featrs::Normalizer> {
             let norm = choice("norm", norm, &[("l1", Norm::L1), ("l2", Norm::L2), ("max", Norm::Max)])?;
@@ -144,8 +135,7 @@ native_transformer! {
     class Binarizer(featrs::Binarizer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (threshold = 0.0))]
         fn new(threshold: f64) -> PyResult<featrs::Binarizer> {
             Ok(featrs::Binarizer::new(finite("threshold", threshold)?))
@@ -158,8 +148,7 @@ native_transformer! {
     class KBinsDiscretizer(featrs::KBinsDiscretizer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (n_bins = 5, strategy = "uniform", encode = "ordinal"))]
         fn new(n_bins: usize, strategy: &str, encode: &str) -> PyResult<featrs::KBinsDiscretizer> {
             let strategy = choice(
@@ -212,8 +201,7 @@ native_transformer! {
     class Winsorizer(featrs::Winsorizer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (quantiles = (0.05, 0.95), columns = None))]
         fn new(quantiles: (f64, f64), columns: Option<Vec<String>>) -> PyResult<featrs::Winsorizer> {
             let (lower, upper) = quantiles;
@@ -236,8 +224,7 @@ native_transformer! {
     class OutlierClipper(featrs::OutlierClipper) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (method = "iqr", k = None, columns = None))]
         fn new(method: &str, k: Option<f64>, columns: Option<Vec<String>>) -> PyResult<featrs::OutlierClipper> {
             let kind = choice("method", method, &[("iqr", 0u8), ("zscore", 1), ("mad", 2)])?;

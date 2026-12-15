@@ -104,6 +104,10 @@ class AutoImputer(FeatrsTransformer):
     """
 
     _native_name = "AutoImputer"
+    _unpicklable_reason = (
+        "its fitted state holds the sub-transformers it chose at fit time, "
+        "which featrs cannot serialize yet"
+    )
 
     def __init__(
         self,

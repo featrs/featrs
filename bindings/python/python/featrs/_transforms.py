@@ -397,6 +397,10 @@ class AutoScaler(FeatrsTransformer):
     """
 
     _native_name = "AutoScaler"
+    _unpicklable_reason = (
+        "its fitted state holds the sub-transformers it chose at fit time, "
+        "which featrs cannot serialize yet"
+    )
 
     def __init__(self, *, strategy: str = "auto") -> None:
         self.strategy = strategy

@@ -15,7 +15,7 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from workloads import make_data, workloads  # noqa: E402
+from workloads import make_data, workloads
 
 
 def _to_numpy(out: object) -> np.ndarray:

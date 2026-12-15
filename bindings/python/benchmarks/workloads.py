@@ -167,10 +167,11 @@ def _pl_one_hot() -> Impl:
 
 
 def workloads() -> list[Workload]:
-    import featrs
     from sklearn import feature_selection as skf
     from sklearn import impute as ski
     from sklearn import preprocessing as skp
+
+    import featrs
 
     out = [
         Workload(
@@ -181,13 +182,25 @@ def workloads() -> list[Workload]:
             _pl_standard(),
         ),
         Workload(
-            "MinMaxScaler", "float", _featrs(featrs.MinMaxScaler), _sk(skp.MinMaxScaler), _pl_minmax()
+            "MinMaxScaler",
+            "float",
+            _featrs(featrs.MinMaxScaler),
+            _sk(skp.MinMaxScaler),
+            _pl_minmax(),
         ),
         Workload(
-            "RobustScaler", "float", _featrs(featrs.RobustScaler), _sk(skp.RobustScaler), _pl_robust()
+            "RobustScaler",
+            "float",
+            _featrs(featrs.RobustScaler),
+            _sk(skp.RobustScaler),
+            _pl_robust(),
         ),
         Workload(
-            "MaxAbsScaler", "float", _featrs(featrs.MaxAbsScaler), _sk(skp.MaxAbsScaler), _pl_maxabs()
+            "MaxAbsScaler",
+            "float",
+            _featrs(featrs.MaxAbsScaler),
+            _sk(skp.MaxAbsScaler),
+            _pl_maxabs(),
         ),
     ]
     if hasattr(featrs, "SimpleImputer"):

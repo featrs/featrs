@@ -1,10 +1,5 @@
 //! Missing values: `SimpleImputer`, `AutoImputer`, `MissingIndicator`.
 
-// `native_transformer!`'s `inverse: no` arm (native.rs, `__inverse!`) never
-// uses the `py` argument of the generated `inverse_transform`, which trips
-// `unused_variables`. Remove once that arm reads `let _ = ($py, $lock, $x);`.
-#![allow(unused_variables)]
-
 use featrs::preprocessing::auto_imputer::{ImputationStrategy, NullColumnBehavior};
 use featrs::{AutoImputer as RsAutoImputer, Strategy};
 use pyo3::prelude::*;
@@ -40,8 +35,7 @@ native_transformer! {
     class SimpleImputer(featrs::SimpleImputer) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (strategy = "mean", fill_value = None))]
         fn new(strategy: &str, fill_value: Option<f64>) -> PyResult<featrs::SimpleImputer> {
             Ok(featrs::SimpleImputer::new(self::strategy(strategy, fill_value)?))
@@ -142,8 +136,7 @@ native_transformer! {
     class MissingIndicator(featrs::MissingIndicator) {
         kind: unsupervised,
         inverse: no,
-        // serde: yes once featrs/serde lands
-        serde: no,
+        serde: yes,
         #[pyo3(signature = (columns = None))]
         fn new(columns: Option<Vec<String>>) -> PyResult<featrs::MissingIndicator> {
             match columns {

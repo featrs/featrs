@@ -267,14 +267,12 @@ def test_auto_imputer_all_columns_dropped() -> None:
     assert list(est.get_feature_names_out()) == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="bindings infrastructure: a zero-column DataFrame loses its height when "
-    "pyo3-polars hands it back to Python (featrs returns height 2, Python sees 0 rows)",
-)
 def test_auto_imputer_all_columns_dropped_keeps_row_count() -> None:
     df = pl.DataFrame({"a": [None, None]}, schema={"a": pl.Float64})
-    assert featrs.AutoImputer().fit_transform(df).shape == (2, 0)
+    est = featrs.AutoImputer()
+    assert est.fit_transform(df).shape == (2, 0)
+    assert est.transform(df).shape == (2, 0)
+    assert est.transform(df.to_pandas()).shape == (2, 0)
 
 
 def test_auto_imputer_fitted_attributes_and_pickle(auto_frame) -> None:

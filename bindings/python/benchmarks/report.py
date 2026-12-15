@@ -1,6 +1,6 @@
 """Render benchmark JSON files (from run.py) as Markdown tables.
 
-    python benchmarks/report.py benchmarks/results-1t.json benchmarks/results-all.json
+python benchmarks/report.py benchmarks/results-1t.json benchmarks/results-all.json
 """
 
 from __future__ import annotations
@@ -13,19 +13,19 @@ from typing import Any
 
 def _ms(entry: dict[str, Any] | None, phase: str) -> str:
     if not entry or phase not in entry:
-        return "–"
+        return "-"
     return f"{entry[phase]['best'] * 1e3:.2f}"
 
 
 def _ratio(ours: dict[str, Any] | None, theirs: dict[str, Any] | None, phase: str) -> str:
     if not ours or not theirs or phase not in ours or phase not in theirs:
-        return "–"
-    return f"{theirs[phase]['best'] / ours[phase]['best']:.2f}×"
+        return "-"
+    return f"{theirs[phase]['best'] / ours[phase]['best']:.2f}x"
 
 
 def _mib(value: Any) -> str:
     if not isinstance(value, dict) or value.get("peak_delta_bytes") is None:
-        return "–"
+        return "-"
     return f"{value['peak_delta_bytes'] / 2**20:.1f}"
 
 
@@ -59,14 +59,17 @@ def render(path: Path) -> str:
             continue
         f, s, p = t.get("featrs"), t.get("sklearn"), t.get("polars")
         mem = r.get("peak_memory", {})
-        data_desc = r["distribution"] + (f", {int(r['missing'] * 100)}% null" if r["missing"] else "")
+        data_desc = r["distribution"] + (
+            f", {int(r['missing'] * 100)}% null" if r["missing"] else ""
+        )
         lines.append(
             f"| {r['workload']} | {r['rows']:,} | {r['features']} | {data_desc} "
             f"| {_ms(f, 'fit')} | {_ms(s, 'fit')} | {_ms(p, 'fit')} "
             f"| {_ms(f, 'transform')} | {_ms(s, 'transform')} | {_ms(p, 'transform')} "
             f"| {_ratio(f, s, 'fit')} / {_ratio(f, s, 'transform')} "
             f"| {_ratio(f, p, 'fit')} / {_ratio(f, p, 'transform')} "
-            f"| {_mib(mem.get('featrs'))} / {_mib(mem.get('sklearn'))} / {_mib(mem.get('polars'))} |"
+            f"| {_mib(mem.get('featrs'))} / {_mib(mem.get('sklearn'))} "
+            f"/ {_mib(mem.get('polars'))} |"
         )
 
     conv_rows = [r for r in data["results"] if "conversion" in r["timing"]]

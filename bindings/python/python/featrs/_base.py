@@ -71,6 +71,9 @@ class FeatrsTransformer:
     #: Whether each output row depends only on the matching input row.
     #: False for time-series transformers (lags, rolling windows, ...).
     _row_independent: ClassVar[bool] = True
+    #: Why fitted state cannot be pickled, for classes whose native
+    #: ``SERIALIZABLE`` is false.
+    _unpicklable_reason: ClassVar[str] = "featrs cannot serialize its fitted state"
 
     # ------------------------------------------------------------------
     # Parameters (scikit-learn's get_params / set_params contract)
@@ -196,7 +199,15 @@ class FeatrsTransformer:
             df = df.rename(dict(zip(df.columns, self._input_names, strict=True)))
         return df, container
 
-    def _output(self, df: pl.DataFrame, container: Container) -> Any:
+    def _output(
+        self, df: pl.DataFrame, container: Container, source: pl.DataFrame | None = None
+    ) -> Any:
+        if df.width == 0 and source is not None and df.height != source.height:
+            # A frame with no columns loses its row count crossing back from
+            # Rust (pyo3-polars rebuilds it from its columns). featrs
+            # transformers preserve rows, so the input's height is the
+            # output's.
+            df = source.drop(source.columns)
         config = self.__dict__.get("_sklearn_output_config", {})
         return from_polars(df, container, _OUTPUTS.get(config.get("transform")))
 
@@ -228,7 +239,7 @@ class FeatrsTransformer:
         """
         core = self._check_fitted()
         df, container = self._input(X, reset=False)
-        return self._output(core.transform(df), container)
+        return self._output(core.transform(df), container, df)
 
     def fit_transform(self, X: Any, y: Any = None, **fit_params: Any) -> Any:
         """Fit on ``X``, then transform it, in one native call."""
@@ -236,7 +247,7 @@ class FeatrsTransformer:
         native = self._make_native()
         out = native.fit_transform(df)
         self._core = native
-        return self._output(out, container)
+        return self._output(out, container, df)
 
     # ------------------------------------------------------------------
     # Feature names and output container
@@ -320,9 +331,9 @@ class FeatrsTransformer:
         if core is not None:
             if not core.SERIALIZABLE:
                 raise SerializationError(
-                    f"A fitted {type(self).__name__} cannot be pickled: its fitted state "
-                    "holds dynamically chosen sub-transformers that featrs cannot "
-                    "serialize yet. Pickle it before fitting, or refit after loading."
+                    f"A fitted {type(self).__name__} cannot be pickled: "
+                    f"{self._unpicklable_reason}. Pickle it before fitting, or refit "
+                    "after loading."
                 )
             state["_core_bytes"] = core.to_bytes()
         state["_featrs_state_version"] = _STATE_VERSION
@@ -389,7 +400,7 @@ class SupervisedMixin:
         native = self._make_native()
         out = native.fit_transform(df, target)
         self._core = native
-        return self._output(out, container)
+        return self._output(out, container, df)
 
 
 class InverseTransformMixin:
@@ -412,7 +423,7 @@ class InverseTransformMixin:
                     f"is expecting {len(names)} features as input."
                 )
             df = df.rename(dict(zip(df.columns, names, strict=True)))
-        return self._output(core.inverse_transform(df), container)
+        return self._output(core.inverse_transform(df), container, df)
 
 
 def _same(a: object, b: object) -> bool:

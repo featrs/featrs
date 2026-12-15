@@ -412,7 +412,7 @@ macro_rules! __inverse {
         $crate::native::inverse_transform($py, $lock, $x)
     };
     (no, $py:expr, $lock:expr, $x:expr, $name:expr) => {{
-        let _ = ($lock, $x);
+        let _ = ($py, $lock, $x);
         Err($crate::native::unsupported($name, "inverse_transform"))
     }};
 }
