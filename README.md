@@ -19,7 +19,7 @@ Built on [Polars](https://pola.rs) — all transformations operate natively on `
 
 ```toml
 [dependencies]
-featrs = "0.6"
+featrs = "0.7"
 ```
 
 ## Quick start
@@ -105,6 +105,7 @@ let scaled = scaler.transform(data)?;
 |---|---|
 | `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). Needs Rust 1.95+. |
 | `parallel` | Runs `Normalizer::transform` and `FeatureHasher::transform` on the rayon thread pool. Output is identical to the default build. |
+| `quantiles` | Approximate quantiles from a t-digest, for `OnlineStatistics::new_with_quantiles` and for fitting the quantile-based transformers (`RobustScaler`, `Winsorizer`, `OutlierClipper` IQR, `KBinsDiscretizer` quantile, `QuantileTransformer`, `SimpleImputer` median) in batches. Adds the `tdigest` dependency. |
 
 ## Examples
 
@@ -340,13 +341,19 @@ let result = enc.transform(df)?;  // adds hour_sin, hour_cos
 
 ### Fitting in batches
 
-Data larger than memory can be fitted one batch at a time. `StandardScaler`,
-`MinMaxScaler`, `MaxAbsScaler`, `VarianceThreshold`, `SimpleImputer`,
-`TargetEncoder` and `LeaveOneOutEncoder` implement `FitPartial`, and every
-transformer can transform a stream of batches lazily. The two encoders take
-`(features, target)` batches. A `LeaveOneOutEncoder` fitted in batches keeps no
-rows, so `transform` (and `transform_batches`) is rejected: map
-`transform_unseen` over the batches instead.
+Data larger than memory can be fitted one batch at a time with `FitPartial`:
+`partial_fit` per batch, then `finalize_fit` (or `fit_batches` for an
+iterator). `TransformStreaming::transform_batches` transforms a stream of
+batches lazily, for every transformer.
+
+| Fits in batches | Notes |
+|---|---|
+| `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`, `VarianceThreshold` | Running statistics in O(columns) memory |
+| `SimpleImputer` | Mean, constant and most-frequent are exact; the median needs `quantiles` and is approximate |
+| `TargetEncoder`, `LeaveOneOutEncoder` | Take `(features, target)` batches; one entry per category |
+| `RobustScaler`, `Winsorizer`, `OutlierClipper` (IQR), `KBinsDiscretizer` (quantile), `QuantileTransformer` | Need `quantiles`; parameters come from a t-digest, so they are approximate |
+
+`PowerTransformer` does not fit in batches yet ([#565](https://github.com/featrs/featrs/issues/565)).
 
 ```rust
 use featrs::prelude::*;
@@ -362,10 +369,25 @@ for scaled in scaler.transform_batches(more_batches) {
 }
 ```
 
+`StreamingPipeline` chains steps that fit on a `DataFrame` alone and fits them
+with one pass over the data per step, so the source is a closure that opens
+the batches again each time:
+
+```rust
+let mut pipeline = StreamingPipeline::new(vec![
+    ("standard".into(), Box::new(StandardScaler::new())),
+    ("minmax".into(), Box::new(MinMaxScaler::new())),
+])?;
+pipeline.fit_batches(|| read_chunks().map(Ok))?;  // read_chunks() yields DataFrames
+```
+
 The fitted parameters match `fit` on the concatenated batches: exactly for
 `MinMaxScaler` and `MaxAbsScaler`, and up to floating-point rounding for the
-means and variances. `SimpleImputer`'s median is approximate (it needs the
-`quantiles` feature). Every batch must hold the `Float64` columns of the first.
+means and variances. The quantile-based fits are approximate. A
+`LeaveOneOutEncoder` fitted in batches keeps no rows, so `transform` (and
+`transform_batches`) is rejected: map `transform_unseen` over the batches
+instead. Every batch must hold the `Float64` columns of the first. Each impl's
+documentation lists how its batched fit can differ from `fit`.
 
 ### Feature Hasher
 
@@ -506,8 +528,8 @@ Work is tracked in [GitHub milestones](https://github.com/featrs/featrs/mileston
 | [v0.4.0](https://github.com/featrs/featrs/milestone/1) | New transformers: scalers, encoders, cleaners | Released (Aug 2026) |
 | [v0.4.1](https://github.com/featrs/featrs/milestone/7) | Correctness fixes for encoders, discretizers, and variance | Released (Sep 2026) |
 | [v0.5.0](https://github.com/featrs/featrs/milestone/2) | Text, time-series, feature selection | Released (Oct 2026) |
-| [v0.6.0](https://github.com/featrs/featrs/milestone/3) | Pipeline composition & automation (FeatureUnion, AutoPipeline, SchemaValidator) | Nov 2026 |
-| [v0.7.0](https://github.com/featrs/featrs/milestone/4) | Performance workstream (benchmarks, Polars-native kernels, rayon, ahash) + LazyFrame & streaming | Dec 2026 |
+| [v0.6.0](https://github.com/featrs/featrs/milestone/3) | Pipeline composition & automation (FeatureUnion, AutoPipeline, SchemaValidator) | Released (Nov 2026) |
+| [v0.7.0](https://github.com/featrs/featrs/milestone/4) | Performance workstream (benchmarks, Polars-native kernels, rayon, ahash) + LazyFrame & streaming | Released (Dec 2026) |
 | [v0.8.0](https://github.com/featrs/featrs/milestone/5) | Quality & docs hardening (lints, doc tests) | Dec 2026 |
 | [v1.0.0](https://github.com/featrs/featrs/milestone/6) | Persistence (serde), tracing, ONNX export, pipeline versioning | Mar 2027 |
 
