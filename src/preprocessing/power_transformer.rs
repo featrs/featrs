@@ -833,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn test_yeo_johnson_preserves_subnormal_values() {
+    fn test_yeo_johnson_inverse_preserves_subnormal_values() {
         // Regression for #501: `y * lambda` underflows for subnormal `y`, so
         // the inverse used to return `±0.0` instead of the input.
         let train = DataFrame::new(
