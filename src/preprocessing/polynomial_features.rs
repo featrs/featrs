@@ -326,12 +326,24 @@ impl PolynomialFeatures {
 /// Builder for [`PolynomialFeatures`].
 ///
 /// Provides a more ergonomic way to configure polynomial feature generation.
-#[derive(Default)]
+/// Every setting except `degree` defaults to the value
+/// [`PolynomialFeatures::new`] uses.
 pub struct PolynomialFeaturesBuilder {
     degree: Option<usize>,
     interaction_only: bool,
     include_bias: bool,
     max_terms: Option<usize>,
+}
+
+impl Default for PolynomialFeaturesBuilder {
+    fn default() -> Self {
+        Self {
+            degree: None,
+            interaction_only: false,
+            include_bias: true,
+            max_terms: None,
+        }
+    }
 }
 
 impl PolynomialFeaturesBuilder {
@@ -1122,6 +1134,7 @@ mod tests {
         let mut pf = PolynomialFeatures::builder()
             .degree(2)
             .interaction_only(true)
+            .include_bias(false)
             .max_terms(5)
             .build()
             .unwrap();
@@ -1130,11 +1143,27 @@ mod tests {
         let mut pf = PolynomialFeatures::builder()
             .degree(2)
             .interaction_only(true)
+            .include_bias(false)
             .max_terms(6)
             .build()
             .unwrap();
         pf.fit(three.clone()).unwrap();
         assert_eq!(pf.transform(three).unwrap().width(), 6);
+    }
+
+    /// #543: the builder keeps the documented `include_bias(true)` default, so
+    /// it produces the same columns as `new`.
+    #[test]
+    fn test_builder_default_matches_new() {
+        let df = make_test_df();
+        let mut direct = PolynomialFeatures::new(2).unwrap();
+        let mut built = PolynomialFeatures::builder().degree(2).build().unwrap();
+        direct.fit(df.clone()).unwrap();
+        built.fit(df.clone()).unwrap();
+        let direct_out = direct.transform(df.clone()).unwrap();
+        let built_out = built.transform(df).unwrap();
+        assert!(built_out.column("bias").is_ok());
+        assert_eq!(direct_out.get_column_names(), built_out.get_column_names());
     }
 
     /// #391: `max_terms` can change after `fit`, so `transform` and
