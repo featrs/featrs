@@ -196,7 +196,7 @@ where
     // Null slots hold arbitrary values that `f` also sees, but their results
     // stay masked, and every caller's `f` is plain arithmetic that cannot
     // panic.
-    let mapped = ca.apply_values(|v| f(v));
+    let mapped = ca.apply_values(&f);
     replace_column(df, name, who, op, mapped)
 }
 
