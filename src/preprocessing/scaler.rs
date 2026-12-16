@@ -42,15 +42,18 @@ use crate::util::{finite_f64_values, replace_f64_column, require_f64_columns};
 /// assert_eq!(scaled.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StandardScaler {
     fitted: bool,
     params: Option<Vec<ScaleParam>>,
     with_mean: bool,
     with_std: bool,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PerColumnOnlineStatistics>,
 }
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct ScaleParam {
     name: String,
     mean: f64,
@@ -452,11 +455,13 @@ impl HasInverse for StandardScaler {}
 /// assert_eq!(scaled.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MinMaxScaler {
     fitted: bool,
     params: Option<Vec<MinMaxParam>>,
     feature_range: (f64, f64),
     /// Running extrema of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<MinMaxPartial>,
 }
 
@@ -468,6 +473,7 @@ struct MinMaxPartial {
     extrema: Vec<Option<(f64, f64)>>,
 }
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct MinMaxParam {
     name: String,
     min: f64,
@@ -852,6 +858,7 @@ impl HasInverse for MinMaxScaler {}
 /// assert_eq!(scaled.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RobustScaler {
     fitted: bool,
     params: Option<Vec<RobustParam>>,
@@ -859,9 +866,11 @@ pub struct RobustScaler {
     with_scaling: bool,
     /// Running statistics of a batched fit ([`FitPartial`]).
     #[cfg(feature = "quantiles")]
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PerColumnOnlineStatistics>,
 }
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct RobustParam {
     name: String,
     center: f64,

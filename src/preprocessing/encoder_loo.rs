@@ -97,7 +97,7 @@ use std::collections::HashMap;
 ///   (e.g. `f64::MAX`) cannot overflow a raw sum and small residuals survive
 ///   arbitrary levels of cancellation regardless of row order. This includes mixed-sign extremes such as `[f64::MAX, -f64::MAX]`
 ///   (whose mean is `0.0`), which are accepted instead of being rejected as
-///   non-finite. The scale depends only on the row count, so a row's own value
+///   non-finite. The scale is fixed, so a row's own value
 ///   — including a null or non-finite one — never changes the units used to
 ///   encode it.
 ///
@@ -121,6 +121,7 @@ use std::collections::HashMap;
 /// assert_eq!(vals, vec![10.0, 0.0]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LeaveOneOutEncoder {
     fitted: bool,
     /// Smoothing strength. `0.0` disables smoothing (default).
@@ -141,18 +142,18 @@ pub struct LeaveOneOutEncoder {
     /// leave-one-out `Float64` encodings.
     training_loo: Option<DataFrame>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PartialFit>,
 }
 
-/// The running target statistics of a batched fit: a running mean and count
-/// of the usable targets, `(mean, n)`, as `fit` accumulates them.
+/// Running expansions for batched fits, without retaining any input rows.
 struct PartialFit {
     columns: StringColumns,
     /// The usable targets of every row.
-    global: (f64, u64),
+    global: TargetStats,
     /// One map per tracked column, in the same order: the usable targets of
     /// each category.
-    stats: Vec<HashMap<String, (f64, u64)>>,
+    stats: Vec<HashMap<String, TargetStats>>,
 }
 
 impl PartialFit {
@@ -160,16 +161,41 @@ impl PartialFit {
         let stats = columns.names().iter().map(|_| HashMap::new()).collect();
         Self {
             columns,
-            global: (0.0, 0),
+            global: TargetStats::default(),
             stats,
         }
     }
 }
 
-/// Add a usable target to a running `(mean, n)`.
-fn push_running_mean((mean, n): &mut (f64, u64), value: f64) {
-    *n += 1;
-    *mean += scaled_difference(value, *mean, *n as f64);
+/// The final row count is unknown while streaming. A fixed power of two
+/// leaves one bit of headroom even for u64::MAX copies of f64::MAX.
+/// Values too small to scale exactly stay in their original units.
+#[derive(Clone, Default)]
+struct TargetStats {
+    scaled: ExactSum,
+    tiny: ExactSum,
+    count: u64,
+}
+
+impl TargetStats {
+    const SCALE: f64 = (1_u128 << 65) as f64;
+
+    fn push(&mut self, value: f64) {
+        if value.abs() < f64::MIN_POSITIVE * Self::SCALE {
+            self.tiny.add(value);
+        } else {
+            self.scaled.add(value / Self::SCALE);
+        }
+        self.count += 1;
+    }
+
+    fn mean_count(&self) -> (f64, u64) {
+        if self.count == 0 {
+            return (0.0, 0);
+        }
+        let mean = self.scaled.mean(&self.tiny, Self::SCALE, self.count);
+        (mean, self.count)
+    }
 }
 
 impl LeaveOneOutEncoder {
@@ -384,6 +410,7 @@ impl Default for LeaveOneOutEncoder {
 }
 
 /// Compute `(a - b) / n` for finite `a` and `b` without overflowing.
+#[cfg(test)]
 fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
     let direct = (a - b) / n;
     if direct.is_finite() {
@@ -497,22 +524,11 @@ impl ExactSum {
 /// with power-of-two scaling. This preserves small residuals across arbitrary
 /// levels of cancellation and does not depend on row order.
 fn compensated_mean(values: &[Option<f64>]) -> (f64, u64) {
-    let scale = 2.0 * values.len().max(1).next_power_of_two() as f64;
-    let mut sum = ExactSum::default();
-    let mut tiny_sum = ExactSum::default();
-    let mut n = 0u64;
-    for v in values.iter().flatten().filter(|v| v.is_finite()) {
-        if v.abs() < f64::MIN_POSITIVE * scale {
-            tiny_sum.add(*v);
-        } else {
-            sum.add(*v / scale);
-        }
-        n += 1;
+    let mut stats = TargetStats::default();
+    for &value in values.iter().flatten().filter(|v| v.is_finite()) {
+        stats.push(value);
     }
-    if n == 0 {
-        return (0.0, 0);
-    }
-    (sum.mean(&tiny_sum, scale, n), n)
+    stats.mean_count()
 }
 
 /// For each row, the mean and count of the usable (finite, non-null) targets of
@@ -522,28 +538,15 @@ fn compensated_mean(values: &[Option<f64>]) -> (f64, u64) {
 /// others away) and small residuals survive arbitrary levels of cancellation.
 /// Rows with a null key get `(0.0, 0)`.
 fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)> {
-    // Sum in power-of-two units set by the row count alone, as TargetEncoder does, so no
-    // sum of finite targets can overflow and no target value or nullness changes the
-    // units. Targets that would round in those units are summed unscaled instead.
-    let scale = 2.0 * ys.len().max(1).next_power_of_two() as f64;
     let running = |order: &mut dyn Iterator<Item = usize>| {
-        // Exact scaled sum, exact unscaled tiny sum, and count.
-        let mut state: HashMap<&str, (ExactSum, ExactSum, u64)> = HashMap::new();
-        let mut out: Vec<(ExactSum, ExactSum, u64)> =
-            vec![(ExactSum::default(), ExactSum::default(), 0u64); ys.len()];
+        let mut state: HashMap<&str, TargetStats> = HashMap::new();
+        let mut out = vec![TargetStats::default(); ys.len()];
         for i in order {
             let Some(key) = keys[i] else { continue };
-            let entry = state
-                .entry(key)
-                .or_insert_with(|| (ExactSum::default(), ExactSum::default(), 0));
-            out[i] = entry.clone();
+            let entry = state.entry(key).or_default();
+            out[i].clone_from(entry);
             if let Some(v) = ys[i].filter(|v| v.is_finite()) {
-                if v.abs() < f64::MIN_POSITIVE * scale {
-                    entry.1.add(v);
-                } else {
-                    entry.0.add(v / scale);
-                }
-                entry.2 += 1;
+                entry.push(v);
             }
         }
         out
@@ -553,14 +556,11 @@ fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)>
     before
         .into_iter()
         .zip(after)
-        .map(|((mut s_b, mut t_b, n_b), (s_a, t_a, n_a))| {
-            let n = n_b + n_a;
-            if n == 0 {
-                return (0.0, 0);
-            }
-            s_b.merge(&s_a);
-            t_b.merge(&t_a);
-            (s_b.mean(&t_b, scale, n), n)
+        .map(|(mut prefix, suffix)| {
+            prefix.scaled.merge(&suffix.scaled);
+            prefix.tiny.merge(&suffix.tiny);
+            prefix.count += suffix.count;
+            prefix.mean_count()
         })
         .collect()
 }
@@ -611,7 +611,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
         })?;
 
         // Global target mean over all usable (non-null, finite) rows.
-        // Use a compensated (Neumaier) sum with power-of-two scaling so
+        // Use an expansion sum with power-of-two scaling so
         // extreme/cancelling targets (e.g. [1e16, -1e16, 1.0]) do not lose the
         // small residual and the result does not depend on row order.
         let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
@@ -653,8 +653,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // large targets cancel and keep the result independent of row
             // order.
             let keys: Vec<Option<&str>> = ca.iter().collect();
-            let mut cat_sums: HashMap<String, (ExactSum, ExactSum, u64)> = HashMap::new();
-            let scale = 2.0 * y_vals.len().max(1).next_power_of_two() as f64;
+            let mut cat_sums: HashMap<String, TargetStats> = HashMap::new();
             for (opt_cat, opt_y) in keys.iter().zip(y_vals.iter()) {
                 let (Some(cat), Some(v)) = (opt_cat, opt_y) else {
                     continue;
@@ -662,15 +661,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                 if !v.is_finite() {
                     continue;
                 }
-                let entry = cat_sums
-                    .entry((*cat).to_string())
-                    .or_insert_with(|| (ExactSum::default(), ExactSum::default(), 0u64));
-                if v.abs() < f64::MIN_POSITIVE * scale {
-                    entry.1.add(*v);
-                } else {
-                    entry.0.add(*v / scale);
-                }
-                entry.2 += 1;
+                cat_sums.entry((*cat).to_string()).or_default().push(*v);
             }
 
             // Full-sample per-category means, used at transform time for data
@@ -679,8 +670,8 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // still gets registered with an empty mapping so its output is
             // consistently `Float64` (non-null values -> global mean).
             let stats: HashMap<String, (f64, u64)> = cat_sums
-                .iter()
-                .map(|(c, (sum, tiny_sum, n))| (c.clone(), (sum.mean(tiny_sum, scale, *n), *n)))
+                .into_iter()
+                .map(|(c, stats)| (c, stats.mean_count()))
                 .collect();
             let mapping =
                 self.category_mapping("LeaveOneOutEncoder.fit", &name, &stats, global_mean)?;
@@ -762,14 +753,9 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
     }
 }
 
-/// Batched fit on `(features, target)` batches: the running mean and count of
-/// the usable targets of each category, and of the whole target, are the
-/// statistics `fit` accumulates over the concatenated batches, with the same
-/// smoothing, the same handling of null categories, null and non-finite
-/// targets, and the same checks. Fed the batches in the order of the rows, the
-/// running means are the same sequence of updates as `fit`'s, so the
-/// full-sample encodings match bit for bit. Fed in another order they match up
-/// to rounding.
+/// Batched fit on paired batches. The same expansion sums, counts and
+/// smoothing as in `fit` produce bit-identical full-sample encodings
+/// regardless of where the batch boundaries fall.
 ///
 /// The memory is one entry per distinct category of every `String` column,
 /// plus a fixed amount per column.
@@ -821,7 +807,7 @@ impl FitPartial<(DataFrame, DataFrame)> for LeaveOneOutEncoder {
         let selected = state.columns.select(&x, WHO)?;
 
         for value in targets.iter().flatten().filter(|v| v.is_finite()) {
-            push_running_mean(&mut state.global, value);
+            state.global.push(value);
         }
         for (ca, stats) in selected.iter().zip(&mut state.stats) {
             for (cat, value) in ca.iter().zip(targets.iter()) {
@@ -832,8 +818,8 @@ impl FitPartial<(DataFrame, DataFrame)> for LeaveOneOutEncoder {
                     continue;
                 }
                 match stats.get_mut(cat) {
-                    Some(category) => push_running_mean(category, value),
-                    None => push_running_mean(stats.entry(cat.to_owned()).or_default(), value),
+                    Some(category) => category.push(value),
+                    None => stats.entry(cat.to_owned()).or_default().push(value),
                 }
             }
         }
@@ -850,12 +836,19 @@ impl FitPartial<(DataFrame, DataFrame)> for LeaveOneOutEncoder {
                 "{WHO}: no batch with rows was passed to partial_fit."
             ))
         })?;
-        let global_mean = Self::checked_global_mean(WHO, state.global.0, state.global.1)?;
+        let (mean, count) = state.global.mean_count();
+        let global_mean = Self::checked_global_mean(WHO, mean, count)?;
         let names = state.columns.names();
         let encodings = names
             .iter()
             .zip(&state.stats)
-            .map(|(name, stats)| self.category_mapping(WHO, name, stats, global_mean))
+            .map(|(name, stats)| {
+                let means = stats
+                    .iter()
+                    .map(|(key, values)| (key.clone(), values.mean_count()))
+                    .collect();
+                self.category_mapping(WHO, name, &means, global_mean)
+            })
             .collect::<Result<Vec<_>>>()?;
         self.column_names = Some(names.to_vec());
         self.encodings = Some(encodings);

@@ -32,6 +32,7 @@ use crate::util::{replace_f64_column, require_f64_columns};
 
 /// The power transformation method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PowerMethod {
     /// Yeo-Johnson: works on positive and negative values.
     YeoJohnson,
@@ -46,6 +47,7 @@ const LAMBDA_MAX: f64 = 5.0;
 /// precision needs for lambda in `[-5, 5]`.
 const GOLDEN_ITERS: usize = 100;
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct PowerParam {
     name: String,
     lambda: f64,
@@ -76,6 +78,7 @@ struct PowerParam {
 /// assert_eq!(result.height(), 5);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PowerTransformer {
     fitted: bool,
     method: PowerMethod,
@@ -275,7 +278,9 @@ impl Fit<DataFrame> for PowerTransformer {
             }
 
             if self.method == PowerMethod::BoxCox {
-                let bad_vals: Vec<f64> = vals.iter().copied().filter(|v| *v <= 0.0).collect();
+                // Check every non-null value, not only the finite ones fitted
+                // below: transform rejects -inf as well, so fit must too.
+                let bad_vals: Vec<f64> = ca.iter().flatten().filter(|v| *v <= 0.0).collect();
                 if !bad_vals.is_empty() {
                     let show: Vec<String> =
                         bad_vals.iter().take(5).map(|v| format!("{v}")).collect();
@@ -555,6 +560,29 @@ mod tests {
         assert!(result.is_err(), "Box-Cox must reject non-positive values");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("x"));
+    }
+
+    /// #239: `-inf` is non-positive, so Box-Cox fit rejects it as transform
+    /// does, instead of skipping it with the other non-finite values.
+    #[test]
+    fn test_box_cox_fit_rejects_negative_infinity() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, f64::NEG_INFINITY, 3.0]));
+        let df = DataFrame::new(3, vec![col]).unwrap();
+        let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
+        let err = t.fit(df).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("-inf"), "{err}");
+    }
+
+    /// #239: `+inf` is positive, so Box-Cox fit and transform both accept it.
+    /// The lambda is fitted on the finite values.
+    #[test]
+    fn test_box_cox_accepts_positive_infinity_in_fit_and_transform() {
+        let col = Column::from(Series::new("x".into(), &[1.0f64, f64::INFINITY, 3.0, 4.0]));
+        let df = DataFrame::new(4, vec![col]).unwrap();
+        let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
+        t.fit(df.clone()).unwrap();
+        assert_eq!(t.transform(df).unwrap().height(), 4);
     }
 
     #[test]

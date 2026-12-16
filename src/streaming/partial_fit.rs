@@ -4,6 +4,7 @@
 use super::online_stats::PerColumnOnlineStatistics;
 use crate::traits::{Error, Result};
 use polars::prelude::*;
+use std::collections::HashSet;
 
 /// The running statistics of a batched fit, or the error for a
 /// `finalize_fit` that saw no batch with rows.
@@ -37,9 +38,10 @@ pub(crate) fn add_batch(
     let Some(columns) = columns else {
         return partial.get_or_insert_with(new_stats).add_batch(x, who);
     };
+    let mut seen = HashSet::new();
     let mut selected: Vec<Column> = Vec::with_capacity(columns.len());
     for name in columns {
-        if selected.iter().any(|c| c.name().as_str() == name.as_str()) {
+        if !seen.insert(name.as_str()) {
             continue;
         }
         let column = x
@@ -58,4 +60,30 @@ pub(crate) fn add_batch(
     partial
         .get_or_insert_with(new_stats)
         .add_batch(&selected, who)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_selection_tracks_each_name_in_first_occurrence_order() {
+        let batch = df!("a" => [1.0], "ignored" => [2.0], "b" => [3.0]).unwrap();
+        let columns = ["b", "a", "b", "a"].map(String::from);
+        let mut partial = None;
+        add_batch(
+            &mut partial,
+            PerColumnOnlineStatistics::new,
+            &batch,
+            Some(&columns),
+            "test",
+        )
+        .unwrap();
+        let stats = partial.unwrap();
+        let tracked: Vec<_> = stats
+            .iter()
+            .map(|(name, stats)| (name, stats.count()))
+            .collect();
+        assert_eq!(tracked, [("b", 1), ("a", 1)]);
+    }
 }

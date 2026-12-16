@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Strategy used to choose bin boundaries for each column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BinStrategy {
     /// Equal-width bins spanning the training `[min, max]` range.
     Uniform,
@@ -38,6 +39,7 @@ pub enum BinStrategy {
 
 /// How each fitted column's bins are encoded in the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EncodeMode {
     /// Replace the column with a single `Float64` column of bin indices
     /// `0 .. n_bins-1` (nulls preserved as null).
@@ -60,6 +62,7 @@ pub enum EncodeMode {
 }
 
 /// Per-column bin boundaries captured during [`Fit`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct BinEdges {
     column: String,
     /// Ascending bin boundaries; `edges.len() - 1` is the number of bins.
@@ -106,6 +109,7 @@ struct BinEdges {
 /// assert_eq!(out.column("x")?.f64()?.get(3).unwrap(), 1.0);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KBinsDiscretizer {
     fitted: bool,
     n_bins: usize,
@@ -113,6 +117,7 @@ pub struct KBinsDiscretizer {
     encode: EncodeMode,
     bin_edges: Option<Vec<BinEdges>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<KBinsPartial>,
 }
 
@@ -766,6 +771,15 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                     .into(),
             )
         })?;
+        // The one-hot modes walk the input columns, so a fitted column that is
+        // absent would never be visited and would vanish from the output.
+        // Reject it up front in every mode, as Ordinal already did.
+        if let Some(missing) = bins.iter().find(|b| x.column(&b.column).is_err()) {
+            return Err(Error::InvalidInput(format!(
+                "KBinsDiscretizer.transform: column '{}' not found",
+                missing.column
+            )));
+        }
 
         match self.encode {
             EncodeMode::Ordinal => {
@@ -843,14 +857,11 @@ impl FeatureNamesOut for KBinsDiscretizer {
                     .into(),
             )
         })?;
+        // `transform` errors in every mode when a fitted column is missing.
+        let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
+        ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;
         match self.encode {
-            EncodeMode::Ordinal => {
-                // Ordinal `transform` rewrites each fitted column in place and
-                // errors when one is missing.
-                let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
-                ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;
-                Ok(input_columns.to_vec())
-            }
+            EncodeMode::Ordinal => Ok(input_columns.to_vec()),
             EncodeMode::OneHot | EncodeMode::OneHotDropFirst => {
                 let by_name: HashMap<&str, &BinEdges> =
                     bins.iter().map(|b| (b.column.as_str(), b)).collect();
@@ -893,6 +904,35 @@ mod tests {
 
     fn col_vals(df: &DataFrame, name: &str) -> Vec<Option<f64>> {
         df.column(name).unwrap().f64().unwrap().iter().collect()
+    }
+
+    /// #222: every encode mode rejects a frame missing a fitted column.
+    #[test]
+    fn test_transform_rejects_missing_fitted_column_in_every_mode() {
+        let df = DataFrame::new(
+            4,
+            vec![
+                Column::from(Series::new("x".into(), &[0.0f64, 1.0, 2.0, 3.0])),
+                Column::from(Series::new("y".into(), &[5.0f64, 6.0, 7.0, 8.0])),
+            ],
+        )
+        .unwrap();
+        for mode in [
+            EncodeMode::Ordinal,
+            EncodeMode::OneHot,
+            EncodeMode::OneHotDropFirst,
+        ] {
+            let mut kb = KBinsDiscretizer::new().n_bins(2).encode(mode);
+            kb.fit(df.clone()).unwrap();
+            match kb.transform(df.select(["y"]).unwrap()).unwrap_err() {
+                Error::InvalidInput(msg) => assert!(msg.contains("'x' not found"), "{msg}"),
+                other => panic!("expected InvalidInput for {mode:?}, got {other:?}"),
+            }
+            assert!(matches!(
+                kb.feature_names_out(&["y".to_string()]),
+                Err(Error::InvalidInput(_))
+            ));
+        }
     }
 
     fn onehot_kb() -> KBinsDiscretizer {

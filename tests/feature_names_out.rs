@@ -188,8 +188,10 @@ fn feature_generators_match() {
         frame(
             4,
             vec![
+                str_col("label", &["w", "x", "y", "z"]),
                 f64_col("a", &[1.0, 2.0, 3.0, 4.0]),
                 f64_col("b", &[2.0, 3.0, 4.0, 5.0]),
+                str_col("id", &["4", "3", "2", "1"]),
             ],
         ),
     );
@@ -227,6 +229,22 @@ fn feature_generators_match() {
     );
     assert_names_match(Difference::diff(&["a"], 1), numeric_df());
     assert_names_match(CyclicalEncoder::new(&["a"], 24), numeric_df());
+}
+
+#[test]
+fn polynomial_schema_rejects_passthrough_name_collisions() {
+    let mut polynomial = PolynomialFeatures::new(2).unwrap().include_bias(true);
+    polynomial.fit(numeric_df()).unwrap();
+
+    for input in [
+        ["a", "b", "c", "bias", "label"],
+        ["a", "b", "c", "label", "label"],
+    ] {
+        let error = polynomial
+            .feature_names_out(&input.map(str::to_owned))
+            .unwrap_err();
+        assert!(matches!(error, featrs::traits::Error::InvalidInput(_)));
+    }
 }
 
 #[test]

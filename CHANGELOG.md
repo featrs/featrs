@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
+  fitted state of every leaf transformer. The `Auto*` transformers, pipeline
+  and automation types, and an in-progress `FitPartial` batch fit are not
+  serialized. Serialized fitted state is only guaranteed to load with the
+  same featrs version.
+- Python bindings in `bindings/python` (PyPI package `featrs`, not yet
+  published). They are built with PyO3 and maturin as a separate,
+  unpublished workspace crate and expose every transformer with
+  scikit-learn's estimator API. Polars input reaches Rust without a copy,
+  pandas and NumPy input is converted, and the GIL is released. Fitted
+  transformers can be pickled. See `docs/python.md`. The Rust crate's API is
+  unchanged.
+
+### Changed (breaking)
+
+- `Lagger`, `Difference`, `CyclicalEncoder` and `RollingAggregator` return
+  `Error::InvalidInput` from `fit`, `transform` and `feature_names_out` when a
+  generated name (such as `x_lag_1`) already exists, instead of silently
+  overwriting that column (#219). This includes a column configured twice and
+  a frame that already went through the same transformer.
+- `ExpandingAggregator` does the same (#592). It used to replace an input
+  column named like a generated one (such as `x_expanding_mean`), as its
+  documentation described; `fit`, `transform` and `feature_names_out` now
+  return `Error::InvalidInput` instead.
+
+- `PolynomialFeatures::builder()` now defaults to `include_bias(true)`, as its
+  documentation, `PolynomialFeatures::new` and `Default` already said
+  (#543). The builder used to default to `false`, so
+  `builder().degree(n).build()` now emits a `bias` column and rejects an input
+  column named `bias` at `fit`. Call `.include_bias(false)` to keep the
+  previous output.
+- `ColumnTransformer` keeps a transformer's error variant instead of
+  reporting every `fit` and `transform` failure as `Error::Computation`
+  (#223). Errors from `AutoImputer`, `AutoScaler` and `AutoPipeline` that
+  start in a delegated transformer change with it: for example, a
+  non-finite `AutoImputer` fill and the `AutoPipeline` one-hot
+  `max_output_cells` budget now return `Error::InvalidInput`. Callers that
+  matched `Error::Computation` for those errors need to match the delegate's
+  variant.
+- `LabelEncoder` and `OrdinalEncoder` reject a category that was not seen
+  during `fit` with `Error::InvalidInput` instead of encoding it as null,
+  matching `OneHotEncoder` (#231, #197). Both take
+  `.handle_unknown(HandleUnknown::Ignore)` to keep the null. `LabelEncoder`
+  also requires its input to be exactly the fitted column, by name, in
+  `transform` and `feature_names_out`. It used to encode whatever column came
+  first, and panicked on a frame with no columns (#193).
+- `VarianceThreshold` now keeps a feature only when its variance is strictly
+  greater than the threshold, as scikit-learn does (#279). The default
+  `threshold = 0.0` therefore removes constant columns (and a column with one
+  finite value) instead of keeping every column, and a variance exactly equal
+  to a positive threshold is dropped. A non-constant column whose variance
+  underflows to `0.0` is still kept at the default threshold. When no feature
+  passes, `fit` and `finalize_fit` return `Error::InvalidInput` as before, so
+  the default threshold now errors on a frame of constant columns.
+- `AutoPipeline::fit` applies `max_output_cells` only to the encoders in the
+  fitted plan (#621). A high-cardinality column that is target-encoded is no
+  longer rejected over the rows x `hash_buckets` of a hasher the plan does not
+  use. When the plan does hash, the hasher's budget error at `fit` now returns
+  `Error::InvalidInput`, like the one-hot budget error, instead of
+  `Error::Computation`.
+
 ## [0.7.0] - 2026-12-14
 
 **Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)

@@ -20,6 +20,67 @@ pub trait ScoreFunction: Send + Sync {
     /// Scores may be positive infinity when a feature separates the target
     /// perfectly. Equal scores retain their input-column order in [`SelectKBest`].
     fn score(&self, x: &DataFrame, y: &Column) -> Result<Vec<(String, f64)>>;
+
+    /// The stable name this scorer is serialized under, or `None` if it
+    /// cannot be serialized.
+    ///
+    /// With the `serde` feature, [`SelectKBest`] and
+    /// [`SelectPercentile`](crate::feature_selection::SelectPercentile) store
+    /// their score function by this name. The built-in scorers return
+    /// `"f_classif"` ([`FClassif`]) and `"f_regression"` ([`FRegression`]);
+    /// only those names deserialize. A custom scorer keeps the default `None`,
+    /// and serializing a selector that holds one returns an error.
+    fn serde_name(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// [`ScoreFunction::serde_name`] of [`FClassif`].
+const F_CLASSIF_NAME: &str = "f_classif";
+
+/// [`ScoreFunction::serde_name`] of [`FRegression`].
+const F_REGRESSION_NAME: &str = "f_regression";
+
+/// Serialize a boxed [`ScoreFunction`] by its
+/// [`serde_name`](ScoreFunction::serde_name), and deserialize a built-in
+/// scorer from that name.
+#[cfg(feature = "serde")]
+pub(crate) mod score_fn_serde {
+    use super::{F_CLASSIF_NAME, F_REGRESSION_NAME, FClassif, FRegression, ScoreFunction};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Write the scorer's name, or fail for a scorer without one.
+    // `serde(with)` passes a reference to the field itself.
+    #[allow(clippy::borrowed_box)]
+    pub(crate) fn serialize<S: Serializer>(
+        score_fn: &Box<dyn ScoreFunction>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match score_fn.serde_name() {
+            Some(name) => serializer.serialize_str(name),
+            None => Err(serde::ser::Error::custom(
+                "cannot serialize a custom ScoreFunction: only the built-in \
+                 FClassif and FRegression scorers are serializable. Override \
+                 ScoreFunction::serde_name only for a scorer this crate can \
+                 rebuild, or refit the selector after loading.",
+            )),
+        }
+    }
+
+    /// Rebuild a built-in scorer from its name.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Box<dyn ScoreFunction>, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        match name.as_str() {
+            F_CLASSIF_NAME => Ok(Box::new(FClassif::new())),
+            F_REGRESSION_NAME => Ok(Box::new(FRegression::new())),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[F_CLASSIF_NAME, F_REGRESSION_NAME],
+            )),
+        }
+    }
 }
 
 /// ANOVA F-value scoring function.
@@ -42,7 +103,11 @@ pub trait ScoreFunction: Send + Sync {
 /// feature scores zero. Deviations outside the finite `f64` range are rejected
 /// with [`Error::InvalidInput`]; center or scale the feature before scoring.
 ///
-/// Requires the target column to be [`Float64`](DataType::Float64).
+/// Requires the target column to be [`Float64`](DataType::Float64). Each
+/// distinct label value is its own class, compared exactly (`-0.0` and `0.0`
+/// are one class), so labels that differ only by rounding are separate
+/// classes. A `NaN` or infinite label is rejected with
+/// [`Error::InvalidInput`].
 pub struct FClassif;
 
 impl FClassif {
@@ -59,6 +124,10 @@ impl Default for FClassif {
 }
 
 impl ScoreFunction for FClassif {
+    fn serde_name(&self) -> Option<&'static str> {
+        Some(F_CLASSIF_NAME)
+    }
+
     fn score(&self, x: &DataFrame, y: &Column) -> Result<Vec<(String, f64)>> {
         let y_ca = y.as_materialized_series().f64().map_err(|_| {
             Error::InvalidInput(format!(
@@ -69,6 +138,15 @@ impl ScoreFunction for FClassif {
             ))
         })?;
         let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
+        // A NaN label never equals itself, so it cannot name a class, and an
+        // infinite label is not a class index either.
+        if let Some(bad) = y_ca.iter().flatten().find(|v| !v.is_finite()) {
+            return Err(Error::InvalidInput(format!(
+                "FClassif: target column '{}' contains the non-finite value {bad}. \
+                 Class labels must be finite; drop or relabel those rows first.",
+                y.name()
+            )));
+        }
         let mut classes: Vec<f64> = y_ca.iter().flatten().collect();
         classes.sort_by(|a, b| a.total_cmp(b));
         classes.dedup();
@@ -149,39 +227,18 @@ impl ScoreFunction for FClassif {
             // derives a common scale from the deviations and squares the
             // scaled values. The F ratio is invariant under a common
             // rescale of both sums of squares.
-            // Well-separated finite labels match exactly one class under the
-            // existing tolerance. Group them in one pass, retaining row order.
-            // Overlapping labels still use the tolerance scan below.
-            let separated = observed_classes.len() >= 16
-                && observed_classes.iter().all(|v| v.is_finite())
-                && observed_classes.windows(2).all(|w| w[1] - w[0] >= 1e-10);
-            let mut group_values = if separated {
-                let mut values = vec![Vec::new(); observed_classes.len()];
-                for &(value, target) in &observed {
-                    let index = observed_classes.partition_point(|&class| class < target);
-                    values[index].push(value);
-                }
-                values
-            } else {
-                Vec::new()
-            };
+            // Partition rows by exact label, the same equality that built
+            // `observed_classes`, so every row lands in exactly one group and
+            // the group count matches the class count used for the degrees of
+            // freedom. Labels are finite, so `partition_point` finds the
+            // row's own class; -0.0 and 0.0 share one, as `dedup` merged them.
+            let mut group_values = vec![Vec::new(); observed_classes.len()];
+            for &(value, target) in &observed {
+                let index = observed_classes.partition_point(|&class| class < target);
+                group_values[index].push(value);
+            }
             let mut groups: Vec<(f64, Vec<f64>)> = Vec::with_capacity(observed_classes.len());
-            for (index, &cls) in observed_classes.iter().enumerate() {
-                let group_vals: Vec<f64> = if separated {
-                    std::mem::take(&mut group_values[index])
-                } else {
-                    observed
-                        .iter()
-                        .filter_map(|&(value, target)| {
-                            if (target - cls).abs() < 1e-10 {
-                                Some(value)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                };
-
+            for group_vals in group_values {
                 let group_origin = group_vals[0];
                 let g_n = group_vals.len() as f64;
                 let group_mean_offset = group_vals
@@ -278,6 +335,10 @@ impl Default for FRegression {
 }
 
 impl ScoreFunction for FRegression {
+    fn serde_name(&self) -> Option<&'static str> {
+        Some(F_REGRESSION_NAME)
+    }
+
     fn score(&self, x: &DataFrame, y: &Column) -> Result<Vec<(String, f64)>> {
         let y_ca = y.as_materialized_series().f64().map_err(|_| {
             Error::InvalidInput(format!(
@@ -434,9 +495,11 @@ impl ScoreFunction for FRegression {
 /// assert_eq!(selected.width(), 1);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SelectKBest {
     fitted: bool,
     k: usize,
+    #[cfg_attr(feature = "serde", serde(with = "score_fn_serde"))]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
     scores: Option<Vec<(String, f64)>>,
@@ -469,6 +532,11 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
+        // Reset first so a failed re-fit cannot leave the previous selection
+        // usable by transform.
+        self.fitted = false;
+        self.selected_columns = None;
+        self.scores = None;
         if x.width() == 0 {
             return Err(Error::InvalidInput(
                 "SelectKBest.fit received a DataFrame with 0 columns.".into(),
@@ -730,8 +798,11 @@ mod tests {
         assert!((score - 272.0 / 3.0).abs() < 1e-10, "{score}");
     }
 
+    /// #275: labels closer than any tolerance are still distinct classes, so
+    /// each row joins exactly one group. With 5e-11 in place of 1.0 the groups
+    /// are the same as in `test_f_classif_many_interleaved_classes`.
     #[test]
-    fn test_f_classif_many_classes_with_overlapping_tolerance() {
+    fn test_f_classif_near_duplicate_labels_are_distinct_classes() {
         let target: Vec<f64> = (0..32)
             .map(|i| if i % 16 == 1 { 5e-11 } else { (i % 16) as f64 })
             .collect();
@@ -741,12 +812,66 @@ mod tests {
         let features =
             DataFrame::new(32, vec![Column::from(Series::new("x".into(), feature))]).unwrap();
         let target = Column::from(Series::new("y".into(), target));
-        // The first two groups each include both classes: SS_between=3500,
-        // SS_within=44, with 15 and 16 degrees of freedom respectively.
         let score = FClassif.score(&features, &target).unwrap()[0].1;
-        assert!(
-            (score - (3500.0 / 15.0) / (44.0 / 16.0)).abs() < 1e-10,
-            "{score}"
+        assert!((score - 272.0 / 3.0).abs() < 1e-10, "{score}");
+    }
+
+    /// #275: the issue's three-class repro scores the same whether the middle
+    /// label sits within 1e-10 of another class or far from it.
+    #[test]
+    fn test_f_classif_few_near_duplicate_labels_match_separated_labels() {
+        let x = DataFrame::new(
+            4,
+            vec![Column::from(Series::new(
+                "f".into(),
+                &[0.0f64, 1.0, 2.0, 3.0],
+            ))],
+        )
+        .unwrap();
+        let near = Column::from(Series::new("y".into(), &[0.0f64, 1e-11, 1.0, 1.0]));
+        let apart = Column::from(Series::new("y".into(), &[0.0f64, 0.5, 1.0, 1.0]));
+        let near = FClassif.score(&x, &near).unwrap()[0].1;
+        let apart = FClassif.score(&x, &apart).unwrap()[0].1;
+        assert_eq!(near, apart);
+        assert!((apart - 4.5).abs() < 1e-12, "{apart}");
+    }
+
+    /// #269: a NaN or infinite label is rejected instead of panicking.
+    #[test]
+    fn test_f_classif_rejects_non_finite_targets() {
+        let x = DataFrame::new(
+            4,
+            vec![Column::from(Series::new(
+                "f".into(),
+                &[0.0f64, 1.0, 2.0, 3.0],
+            ))],
+        )
+        .unwrap();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let y = Column::from(Series::new("y".into(), &[0.0f64, 0.0, 1.0, bad]));
+            match FClassif.score(&x, &y) {
+                Err(Error::InvalidInput(msg)) => assert!(msg.contains("non-finite"), "{msg}"),
+                other => panic!("expected InvalidInput for {bad}, got {other:?}"),
+            }
+        }
+    }
+
+    /// Signed zeros are one class: `dedup` merges them, and grouping must too.
+    #[test]
+    fn test_f_classif_signed_zero_labels_are_one_class() {
+        let x = DataFrame::new(
+            4,
+            vec![Column::from(Series::new(
+                "f".into(),
+                &[0.0f64, 1.0, 2.0, 3.0],
+            ))],
+        )
+        .unwrap();
+        let mixed = Column::from(Series::new("y".into(), &[-0.0f64, 0.0, 1.0, 1.0]));
+        let plain = Column::from(Series::new("y".into(), &[0.0f64, 0.0, 1.0, 1.0]));
+        assert_eq!(
+            FClassif.score(&x, &mixed).unwrap(),
+            FClassif.score(&x, &plain).unwrap()
         );
     }
 
@@ -1053,6 +1178,29 @@ mod tests {
             .map(|(name, _)| name.as_str())
             .collect();
         assert_eq!(names, ["first", "second"]);
+    }
+
+    /// #227: a failed re-fit leaves the selector unfitted, without scores.
+    #[test]
+    fn test_select_kbest_failed_refit_clears_state() {
+        let mut sel = SelectKBest::new(1, Box::new(FClassif::new()));
+        let target = DataFrame::new(6, vec![make_target_col()]).unwrap();
+        sel.fit(make_features(), target.clone()).unwrap();
+
+        let two_targets = DataFrame::new(
+            6,
+            vec![
+                make_target_col(),
+                make_target_col().with_name("other".into()),
+            ],
+        )
+        .unwrap();
+        assert!(sel.fit(make_features(), two_targets).is_err());
+        assert!(sel.scores().is_none());
+        assert!(matches!(
+            sel.transform(make_features()).unwrap_err(),
+            Error::NotFitted(_)
+        ));
     }
 
     #[test]

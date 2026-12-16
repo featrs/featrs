@@ -1,0 +1,252 @@
+name: Python
+
+# Lint, test and build wheels for the Python bindings in bindings/python.
+# Publishing is a separate, manually gated workflow (python-release.yml).
+#
+# Pull requests run the quick jobs: lint and the test suite on Linux. The
+# wheels for every platform, and the test suite against each of them, run on
+# pushes to main and release branches, on manual dispatch, and before every
+# release (python-release.yml calls this workflow). To get the full run on a
+# PR branch: gh workflow run python.yml --ref <branch>
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+    branches: [main]
+    # The bindings compile the core crate, so a change to either can break
+    # them. Not a required check, so skipping it cannot block a merge.
+    paths:
+      - "src/**"
+      - "bindings/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/python.yml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  UV_PYTHON_PREFERENCE: only-managed
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    # rustfmt and clippy for the bindings run in ci.yml's Lint job.
+    name: Python lint (ruff, mypy)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/python
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          activate-environment: true
+          enable-cache: false
+          python-version: "3.11"
+
+      - name: Install lint tools
+        run: uv pip install --group lint polars numpy
+
+      - name: ruff
+        run: |
+          uv run --no-project ruff check python tests scripts benchmarks
+          uv run --no-project ruff format --check python tests scripts benchmarks
+
+      - name: mypy (strict)
+        run: uv run --no-project mypy
+
+  test:
+    # Linux only. macOS and Windows are tested through wheel-smoke, which
+    # runs the same suite against the built wheels.
+    name: Python ${{ matrix.python }} (ubuntu-latest)
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported and newest released CPython; see docs/python.md.
+        python: ["3.11", "3.15"]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/python
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: python-test-ubuntu-latest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          activate-environment: true
+          enable-cache: false
+          python-version: ${{ matrix.python }}
+
+      - name: Install test dependencies
+        run: uv pip install maturin pytest hypothesis polars numpy pandas pyarrow scikit-learn scipy
+
+      - name: Build and install featrs (release)
+        run: uv run --no-project maturin develop --release
+
+      - name: pytest
+        run: uv run --no-project python -m pytest -q
+
+  test-minimum-versions:
+    name: Python 3.11, oldest supported dependencies
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/python
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: python-test-min
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          activate-environment: true
+          enable-cache: false
+          python-version: "3.11"
+
+      - name: Install the lower bounds from pyproject.toml
+        run: >-
+          uv pip install maturin pytest hypothesis
+          "polars==1.28.0" "numpy==1.26.*" "pandas==2.1.*" "pyarrow==15.*"
+          "scikit-learn==1.6.*" "scipy==1.11.*"
+
+      - name: Build and install featrs (release)
+        run: uv run --no-project maturin develop --release
+
+      - name: pytest
+        run: uv run --no-project python -m pytest -q
+
+  wheels:
+    name: Wheel ${{ matrix.target }} (${{ matrix.os }})
+    # Not on pull requests; wheel-smoke needs this job, so it skips with it.
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, manylinux: "2_28" }
+          - { os: ubuntu-latest, target: aarch64, manylinux: "2_28" }
+          - { os: macos-latest, target: aarch64 }
+          - { os: macos-latest, target: x86_64 }
+          - { os: windows-latest, target: x64 }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+          sccache: "false"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: bindings/python/dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: bindings/python
+          command: sdist
+          args: --out dist
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: bindings/python/dist/*.tar.gz
+          if-no-files-found: error
+
+  wheel-smoke:
+    name: Install wheel (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, artifact: wheel-ubuntu-latest-x86_64, python: "3.11" }
+          - { os: ubuntu-latest, artifact: wheel-ubuntu-latest-x86_64, python: "3.15" }
+          - { os: ubuntu-24.04-arm, artifact: wheel-ubuntu-latest-aarch64, python: "3.13" }
+          - { os: macos-latest, artifact: wheel-macos-latest-aarch64, python: "3.13" }
+          - { os: windows-latest, artifact: wheel-windows-latest-x64, python: "3.13" }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          activate-environment: true
+          enable-cache: false
+          python-version: ${{ matrix.python }}
+
+      # Run the full test suite against the built wheel, from outside the
+      # source tree, so the installed package (not the checkout) is imported.
+      - name: Install wheel and test dependencies
+        shell: bash
+        run: |
+          uv pip install dist/*.whl pytest hypothesis pandas pyarrow scikit-learn scipy
+          cp -r bindings/python/tests "$RUNNER_TEMP/tests"
+          # The pytest configuration (markers, warnings as errors) lives here.
+          cp bindings/python/pyproject.toml "$RUNNER_TEMP/pyproject.toml"
+
+      - name: pytest against the wheel
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: uv run --no-project python -m pytest -q -p no:cacheprovider tests

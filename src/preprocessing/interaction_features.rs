@@ -4,7 +4,7 @@
 //! of input columns, without the pure-power terms (`a²`, `b²`, …) or
 //! higher-degree crosses (`a·b·c`) that [`PolynomialFeatures`] would
 //! produce. It is a focused alternative to
-//! `PolynomialFeatures::builder().degree(2).interaction_only(true).build()`,
+//! `PolynomialFeatures::builder().degree(2).interaction_only(true).include_bias(false).build()`,
 //! offered as a dedicated, more discoverable transformer.
 //!
 //! # Output semantics
@@ -34,7 +34,7 @@
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
@@ -78,6 +78,7 @@ const NAME_SEP: &str = "_x_";
 /// assert_eq!(out.column("a_x_b")?.f64()?.get(1).unwrap(), 10.0);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InteractionFeatures {
     fitted: bool,
     /// Explicit column configuration. `None` means auto-discover at fit time.
@@ -154,6 +155,7 @@ impl Default for InteractionFeatures {
 ///
 /// [`PolynomialFeaturesBuilder`]: crate::preprocessing::polynomial_features::PolynomialFeaturesBuilder
 #[derive(Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InteractionFeaturesBuilder {
     columns: Option<Vec<String>>,
     include_self_products: bool,
@@ -170,7 +172,8 @@ impl InteractionFeaturesBuilder {
     /// Each column must exist in the frame passed to `fit` and have dtype
     /// `Float64`; otherwise `fit` returns
     /// [`Error::InvalidInput`]. An explicit empty slice is also rejected at
-    /// `fit` rather than treated as auto-discovery.
+    /// `fit` rather than treated as auto-discovery. A repeated name is used
+    /// once, at its first position, so it never pairs a column with itself.
     pub fn columns(mut self, cols: &[&str]) -> Self {
         self.columns = Some(cols.iter().map(|s| s.to_string()).collect());
         self
@@ -246,7 +249,15 @@ impl Fit<DataFrame> for InteractionFeatures {
                         )));
                     }
                 }
-                cols.clone()
+                // A repeated name would pair a column with itself; keep the
+                // first occurrence so the user's order is preserved.
+                let mut unique: Vec<String> = Vec::with_capacity(cols.len());
+                for col in cols {
+                    if !unique.contains(col) {
+                        unique.push(col.clone());
+                    }
+                }
+                unique
             }
             None => {
                 let discovered = numeric_f64_columns(&x);
@@ -298,6 +309,18 @@ impl Transform<DataFrame> for InteractionFeatures {
 
         let mut out = x.clone();
         let who = "InteractionFeatures";
+
+        // Check every fitted column up front: a selection that generates no
+        // pairs (such as a single column) never looks one up below.
+        for col in &self.fitted_columns {
+            out.column(col.as_str()).map_err(|e| {
+                Error::InvalidInput(format!(
+                    "{who}.transform: column '{col}' not found. The transformer was \
+                     fitted on columns: {:?}. {e}",
+                    self.fitted_columns
+                ))
+            })?;
+        }
 
         check_generated_name_collisions(
             &out,
@@ -352,8 +375,7 @@ impl FeatureNamesOut for InteractionFeatures {
             .named_pairs(&self.fitted_columns)
             .map(|(_, _, name)| name)
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "InteractionFeatures")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "InteractionFeatures")
     }
 }
 
@@ -389,6 +411,66 @@ mod tests {
         assert_eq!(prod.get(0).unwrap(), 4.0);
         assert_eq!(prod.get(1).unwrap(), 10.0);
         assert_eq!(prod.get(2).unwrap(), 18.0);
+    }
+
+    #[test]
+    fn test_interaction_repeated_column_is_not_a_self_product() {
+        let df = make_two_col_df();
+        let mut xf = InteractionFeatures::builder().columns(&["a", "a"]).build();
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+        let names: Vec<String> = out
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn test_interaction_transform_rejects_missing_column_without_pairs() {
+        let df = make_two_col_df();
+        let mut xf = InteractionFeatures::builder().columns(&["a", "a"]).build();
+        xf.fit(df.clone()).unwrap();
+        let without_a = df.drop("a").unwrap();
+        let err = xf.transform(without_a).unwrap_err();
+        match err {
+            Error::InvalidInput(msg) => assert!(msg.contains("column 'a' not found"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_interaction_repeated_column_keeps_first_seen_order() {
+        let df = make_three_col_df();
+        let mut xf = InteractionFeatures::builder()
+            .columns(&["b", "a", "b"])
+            .build();
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+        let names: Vec<String> = out
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(names, ["a", "b", "c", "b_x_a"]);
+    }
+
+    #[test]
+    fn test_interaction_repeated_column_with_self_products() {
+        let df = make_two_col_df();
+        let mut xf = InteractionFeatures::builder()
+            .columns(&["a", "a", "b"])
+            .include_self_products(true)
+            .build();
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+        let names: Vec<String> = out
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(names, ["a", "b", "a_x_a", "a_x_b", "b_x_b"]);
     }
 
     #[test]

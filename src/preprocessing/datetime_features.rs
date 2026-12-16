@@ -8,7 +8,7 @@
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
@@ -24,6 +24,7 @@ use std::ops::Not;
 /// which is `1 = Monday … 7 = Sunday`). [`IsWeekend`](DatetimeComponent::IsWeekend)
 /// is `1.0` for Saturday/Sunday and `0.0` otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DatetimeComponent {
     /// Calendar year (e.g. `2024`).
     Year,
@@ -130,6 +131,7 @@ impl DatetimeComponent {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DatetimeFeatures {
     fitted: bool,
     /// Resolved at fit time: either the explicit configuration from
@@ -162,17 +164,30 @@ impl DatetimeFeatures {
     /// present at fit time are auto-discovered on every fit. Each column must
     /// exist at fit time with dtype `Date` or `Datetime`; otherwise `fit`
     /// returns [`Error::InvalidInput`].
+    ///
+    /// Calling this on a fitted transformer clears the fit, so `transform`
+    /// returns [`Error::NotFitted`] until `fit` runs again.
     pub fn columns(mut self, cols: &[&str]) -> Self {
         self.column_config = Some(cols.iter().map(|s| s.to_string()).collect());
+        self.reset_fit();
         self
     }
 
     /// Set the components to extract.
     ///
     /// When omitted, the default set `[Year, Month, Day]` is used at fit time.
+    /// Calling this on a fitted transformer clears the fit, so `transform`
+    /// returns [`Error::NotFitted`] until `fit` runs again.
     pub fn components(mut self, comps: &[DatetimeComponent]) -> Self {
         self.components = comps.to_vec();
+        self.reset_fit();
         self
+    }
+
+    /// Discard the columns resolved by the previous fit.
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.columns.clear();
     }
 }
 
@@ -457,8 +472,7 @@ impl FeatureNamesOut for DatetimeFeatures {
             .into_iter()
             .map(|(_, name, _)| name)
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "DatetimeFeatures")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "DatetimeFeatures")
     }
 }
 
@@ -1004,5 +1018,41 @@ mod tests {
         // ...and must NOT leave the transformer in a fitted state
         let err = xf.transform(DataFrame::empty()).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)));
+    }
+
+    /// #235: reconfiguring after fit must invalidate the fit, so transform
+    /// cannot apply the old column list or the new components unfitted.
+    #[test]
+    fn test_setter_after_fit_invalidates() {
+        let a = datetime_col("a", &[Some(T0), Some(T0 + DAY_US)]);
+        let b = datetime_col("b", &[Some(T0), Some(T0 + DAY_US)]);
+        let df = DataFrame::new(2, vec![a, b]).unwrap();
+
+        let mut xf = DatetimeFeatures::new()
+            .columns(&["a"])
+            .components(&[DatetimeComponent::Year]);
+        xf.fit(df.clone()).unwrap();
+        xf = xf.columns(&["b"]);
+        assert!(matches!(
+            xf.transform(df.clone()).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+
+        xf.fit(df.clone()).unwrap();
+        xf = xf.components(&[DatetimeComponent::Year, DatetimeComponent::Month]);
+        assert!(matches!(
+            xf.transform(df.clone()).unwrap_err(),
+            Error::NotFitted(_)
+        ));
+
+        xf.fit(df.clone()).unwrap();
+        let names: Vec<String> = xf
+            .transform(df)
+            .unwrap()
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(names, ["a", "b", "b_year", "b_month"]);
     }
 }

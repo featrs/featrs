@@ -73,6 +73,7 @@ use std::collections::HashMap;
 /// assert_eq!(encoded.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TargetEncoder {
     fitted: bool,
     alpha: f64,
@@ -80,6 +81,7 @@ pub struct TargetEncoder {
     encodings: Option<Vec<HashMap<String, f64>>>,
     global_mean: Option<f64>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PartialFit>,
 }
 

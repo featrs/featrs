@@ -22,6 +22,7 @@ use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{replace_f64_column, require_f64_columns};
 
 /// Per-column clipping bounds learned at [`fit`](Fit::fit) time.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct WinsorParam {
     name: String,
     lo: f64,
@@ -80,6 +81,7 @@ struct WinsorParam {
 /// assert_eq!(clipped.height(), 5);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Winsorizer {
     fitted: bool,
     columns: Option<Vec<String>>,
@@ -88,6 +90,7 @@ pub struct Winsorizer {
     limits: Option<Vec<WinsorParam>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
     #[cfg(feature = "quantiles")]
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PerColumnOnlineStatistics>,
 }
 
