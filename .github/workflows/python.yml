@@ -140,7 +140,7 @@ jobs:
       - name: Install the lower bounds from pyproject.toml
         run: >-
           uv pip install maturin pytest hypothesis
-          "polars==1.20.*" "numpy==1.26.*" "pandas==2.1.*" "pyarrow==15.*"
+          "polars==1.28.0" "numpy==1.26.*" "pandas==2.1.*" "pyarrow==15.*"
           "scikit-learn==1.6.*" "scipy==1.11.*"
 
       - name: Build and install featrs (release)
@@ -239,6 +239,8 @@ jobs:
         run: |
           uv pip install dist/*.whl pytest hypothesis pandas pyarrow scikit-learn scipy
           cp -r bindings/python/tests "$RUNNER_TEMP/tests"
+          # The pytest configuration (markers, warnings as errors) lives here.
+          cp bindings/python/pyproject.toml "$RUNNER_TEMP/pyproject.toml"
 
       - name: pytest against the wheel
         shell: bash

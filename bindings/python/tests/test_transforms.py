@@ -3,6 +3,7 @@ NumPy / scikit-learn, edge cases, properties."""
 
 from __future__ import annotations
 
+import inspect
 import pickle
 import warnings
 
@@ -310,7 +311,9 @@ def test_binarizer_keeps_missing_values_missing() -> None:
 @pytest.mark.parametrize("n_bins", [2, 4, 5, 9])
 def test_kbins_parity_with_sklearn(n_bins, strategy, encode, mixed) -> None:
     ours = featrs.KBinsDiscretizer(n_bins=n_bins, strategy=strategy, encode=encode).fit(mixed)
-    extra = {"quantile_method": "linear"} if strategy == "quantile" else {}
+    # scikit-learn >= 1.7 takes quantile_method; "linear" is what 1.6 always used.
+    has_method = "quantile_method" in inspect.signature(skp.KBinsDiscretizer).parameters
+    extra = {"quantile_method": "linear"} if strategy == "quantile" and has_method else {}
     theirs = skp.KBinsDiscretizer(n_bins=n_bins, strategy=strategy, encode=encode, **extra)
     theirs.fit(mixed)
     X_test = np.vstack([mixed, mixed[:20] * 3])  # includes out-of-range values

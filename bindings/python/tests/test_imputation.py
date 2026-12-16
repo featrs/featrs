@@ -270,9 +270,13 @@ def test_auto_imputer_all_columns_dropped() -> None:
 def test_auto_imputer_all_columns_dropped_keeps_row_count() -> None:
     df = pl.DataFrame({"a": [None, None]}, schema={"a": pl.Float64})
     est = featrs.AutoImputer()
-    assert est.fit_transform(df).shape == (2, 0)
-    assert est.transform(df).shape == (2, 0)
+    # Polars 1 cannot represent a frame with rows but no columns.
+    polars_rows = 2 if int(pl.__version__.split(".")[0]) >= 2 else 0
+    assert est.fit_transform(df).shape == (polars_rows, 0)
+    assert est.transform(df).shape == (polars_rows, 0)
     assert est.transform(df.to_pandas()).shape == (2, 0)
+    with pytest.warns(UserWarning, match="does not have valid feature names"):
+        assert est.transform(df.to_numpy()).shape == (2, 0)
 
 
 def test_auto_imputer_fitted_attributes_and_pickle(auto_frame) -> None:

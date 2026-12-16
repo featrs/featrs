@@ -202,14 +202,18 @@ class FeatrsTransformer:
     def _output(
         self, df: pl.DataFrame, container: Container, source: pl.DataFrame | None = None
     ) -> Any:
+        n_rows = None
         if df.width == 0 and source is not None and df.height != source.height:
             # A frame with no columns loses its row count crossing back from
             # Rust (pyo3-polars rebuilds it from its columns). featrs
             # transformers preserve rows, so the input's height is the
-            # output's.
+            # output's. Polars 2 keeps the height of a column-less frame;
+            # Polars 1 cannot represent one, so only NumPy and pandas output
+            # keep it there.
+            n_rows = source.height
             df = source.drop(source.columns)
         config = self.__dict__.get("_sklearn_output_config", {})
-        return from_polars(df, container, _OUTPUTS.get(config.get("transform")))
+        return from_polars(df, container, _OUTPUTS.get(config.get("transform")), n_rows=n_rows)
 
     def fit(self, X: Any, y: Any = None) -> Self:
         """Fit the transformer on ``X``.

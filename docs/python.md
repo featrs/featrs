@@ -173,6 +173,12 @@ encoders read `String` columns. Cast integer columns yourself
 scaled. NumPy input is typed per transformer: numeric transformers convert it
 to `Float64`, encoders and text vectorizers to `String`.
 
+**Column-less output.** A transformer can drop every column, for example
+`AutoImputer` on all-null columns or a selector that removes every feature.
+NumPy and pandas output then keeps the input's row count (shape `(n, 0)`).
+Polars 2 does too, but Polars 1 cannot represent a frame with rows and no
+columns, so there the result has shape `(0, 0)`.
+
 **Missing values.** Polars separates `null` (missing) from `NaN` (a float
 value); featrs follows Polars. NumPy and pandas have no float `null`, so `NaN`
 in NumPy or pandas input becomes `null` (missing), which matches
@@ -359,7 +365,7 @@ for measured results and how they were produced, and
   platform covers every supported CPython, including new releases.
 - CI tests the oldest (3.11) and newest (3.15) supported versions on Linux,
   macOS and Windows, and the oldest supported versions of the dependencies
-  (polars 1.20, numpy 1.26, pandas 2.1, scikit-learn 1.6).
+  (polars 1.28, numpy 1.26, pandas 2.1, scikit-learn 1.6).
 - PyPy and free-threaded CPython are not supported.
 
 ## Versioning

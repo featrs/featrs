@@ -247,17 +247,30 @@ def target_to_polars(y: Any, n_rows: int) -> pl.DataFrame:
     return s.to_frame()
 
 
-def from_polars(df: pl.DataFrame, container: Container, output: OutputKind | None) -> Any:
-    """Convert a result back to the requested container (default: the input's)."""
+def from_polars(
+    df: pl.DataFrame,
+    container: Container,
+    output: OutputKind | None,
+    *,
+    n_rows: int | None = None,
+) -> Any:
+    """Convert a result back to the requested container (default: the input's).
+
+    ``n_rows`` is the row count of a column-less result, which a Polars 1
+    frame cannot carry.
+    """
     kind = output or container.kind
+    empty = n_rows is not None and df.width == 0
     if kind == "polars":
         return df
     if kind == "numpy":
-        return df.to_numpy()
+        return np.empty((n_rows, 0)) if empty and n_rows is not None else df.to_numpy()
     try:
         out = df.to_pandas()
     except ModuleNotFoundError as e:  # pragma: no cover - depends on environment
         raise ModuleNotFoundError(_PANDAS_MISSING) from e
+    if empty and len(out) != n_rows:
+        out = type(out)(index=range(n_rows or 0))
     if container.index is not None and len(container.index) == len(out):
         out.index = container.index
     return out
