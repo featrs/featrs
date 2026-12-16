@@ -240,10 +240,8 @@ impl Transform<DataFrame> for ExpandingAggregator {
         let mut out = x.clone();
 
         for col in &self.columns {
-            // Snapshot each source from the immutable input `x`, not the
-            // growing output `out`: a generated name can collide with a
-            // configured column (e.g. `"x"` and `"x_expanding_mean"`), and
-            // reading from `out` would then aggregate the derived values.
+            // Read each source from the input `x`, not the growing output
+            // `out`, so a source column is never a derived one.
             let s = x
                 .column(col.as_str())
                 .map_err(|e| {
