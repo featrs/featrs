@@ -117,6 +117,10 @@ def render(path: Path) -> str:
 
 
 def main(paths: list[str]) -> None:
+    # The tables contain non-ASCII characters; Windows consoles and redirected
+    # output default to a legacy code page that cannot encode them.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     print("\n".join(render(Path(p)) for p in paths))
 
 
