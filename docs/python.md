@@ -362,8 +362,10 @@ for measured results and how they were produced, and
 - Wheels use the stable ABI (`abi3`, built for 3.11), so one wheel per
   platform covers every supported CPython, including new releases.
 - CI tests the oldest (3.11) and newest (3.15) supported versions on Linux,
-  macOS and Windows, and the oldest supported versions of the dependencies
-  (polars 1.28, numpy 1.26, pandas 2.1, scikit-learn 1.6).
+  and the oldest supported versions of the dependencies (polars 1.28,
+  numpy 1.26, pandas 2.1, scikit-learn 1.6), on every pull request. Pushes
+  to `main` and every release also build the wheel for each platform and run
+  the test suite against it on Linux (x86_64 and arm64), macOS and Windows.
 - PyPy and free-threaded CPython are not supported.
 
 ## Versioning

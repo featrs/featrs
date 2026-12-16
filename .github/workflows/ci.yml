@@ -12,6 +12,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Full debug info makes test binaries slow to link, most of all on Windows
+  # and macOS. Line tables keep file:line in panic backtraces.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,31 +22,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint (fmt + clippy)
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: stable-lint
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -W clippy::cognitive_complexity -D warnings
-
-  action-pins:
-    name: Action pins
+    name: Lint (fmt, clippy, action pins)
     runs-on: ubuntu-latest
 
     steps:
@@ -56,6 +35,29 @@ jobs:
 
       - name: Check action pins
         run: python3 .github/scripts/check_action_pins.py
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: stable-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # --all covers the Python bindings, a workspace member outside
+      # default-members.
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -W clippy::cognitive_complexity -D warnings
+
+      - name: Clippy (Python bindings)
+        run: cargo clippy -p featrs-python --all-targets -- -W clippy::cognitive_complexity -D warnings
 
   build-test:
     name: Build & Test (${{ matrix.os }})
@@ -77,15 +79,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: stable-${{ matrix.os }}
-
-      - name: Build
-        run: cargo build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
         run: cargo test
 
-  build-test-lazy:
-    name: Build & Test (lazy feature)
+  build-test-features:
+    name: Test (all features)
     runs-on: ubuntu-latest
 
     steps:
@@ -99,39 +99,13 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: stable-lazy
+          key: stable-all-features
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build
-        run: cargo build --features lazy
-
+      # lazy, parallel, quantiles and serde in one build. Each feature set
+      # used to be its own job or step, and each one recompiled Polars.
       - name: Test
-        run: cargo test --features lazy
-
-      - name: Test (quantiles feature)
-        run: cargo test --features quantiles --lib streaming
-
-      - name: Test (serde feature)
-        run: cargo test --features serde
-
-  build-test-parallel:
-    name: Test (parallel feature)
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: stable-parallel
-
-      - name: Test
-        run: cargo test --features parallel
+        run: cargo test --all-features
 
   docs:
     name: Rustdoc
@@ -149,6 +123,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: stable-docs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check docs
         env:
@@ -166,18 +141,17 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.91.0
-          components: clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv-1.91
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Check build on MSRV
-        run: cargo +1.91.0 build
-
-      - name: Test on MSRV
-        run: cargo +1.91.0 test
+      # Compiling the test targets on 1.91 is what proves the MSRV. Running
+      # them again here only repeated the stable run.
+      - name: Build tests on MSRV
+        run: cargo +1.91.0 test --no-run
 
   audit:
     name: Security audit
@@ -195,6 +169,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: stable-audit
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Generate lockfile
         run: cargo generate-lockfile
@@ -223,6 +198,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: stable-publish
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo publish --dry-run
         run: cargo publish --dry-run --allow-dirty
