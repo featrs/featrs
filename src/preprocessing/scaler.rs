@@ -2259,6 +2259,49 @@ mod tests {
         assert_overflow_error(min_max.transform(one_col(&[1e308])), "MinMaxScaler");
     }
 
+    /// Null slots hold arbitrary values in the buffer: an overflow is found
+    /// with a null in the column, and a null never reports one by itself.
+    #[test]
+    fn test_overflow_check_with_nulls() {
+        let mut robust = RobustScaler::new();
+        robust
+            .fit(one_col(&[0.0, 1e-15, 2e-15, 3e-15, 4e-15]))
+            .unwrap();
+        let with_null = |vals: &[Option<f64>]| {
+            DataFrame::new(
+                vals.len(),
+                vec![Column::from(Series::new("x".into(), vals))],
+            )
+            .unwrap()
+        };
+        assert_overflow_error(
+            robust.transform(with_null(&[None, Some(1e305), None])),
+            "RobustScaler",
+        );
+        // A null whose buffer slot holds a value that would overflow.
+        let masked: Float64Chunked = ChunkedArray::from_vec_validity(
+            "x".into(),
+            vec![1e305, 1e-15, 1e305],
+            with_null(&[None, Some(0.0), None])
+                .column("x")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .downcast_iter()
+                .next()
+                .unwrap()
+                .validity()
+                .cloned(),
+        );
+        let out = robust
+            .transform(DataFrame::new(3, vec![masked.into_series().into()]).unwrap())
+            .unwrap();
+        let vals: Vec<Option<f64>> = out.column("x").unwrap().f64().unwrap().iter().collect();
+        assert_eq!(vals[0], None);
+        assert!(vals[1].is_some_and(f64::is_finite));
+        assert_eq!(vals[2], None);
+    }
+
     /// Large but representable results, and non-finite input, are unchanged:
     /// only finite input that becomes non-finite is refused.
     #[test]

@@ -244,7 +244,7 @@ fn replace_column(
 /// `±inf`) still passes through as before, and so does a NaN result (for
 /// example from parameters fitted on `±inf` input, which is the input policy's
 /// concern rather than an overflow); nulls stay null.
-pub fn replace_f64_column_finite<F>(
+pub(crate) fn replace_f64_column_finite<F>(
     df: &mut DataFrame,
     name: &str,
     who: &str,
@@ -254,39 +254,30 @@ pub fn replace_f64_column_finite<F>(
 where
     F: Fn(f64) -> f64,
 {
-    let s = df
-        .column(name)
-        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
-    let ca = s.f64().map_err(|_| {
-        Error::InvalidInput(format!(
-            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
-            s.dtype()
-        ))
-    })?;
-    let mapped = ca
-        .iter()
-        .map(|opt| match opt {
-            Some(v) => {
-                let r = f(v);
-                if v.is_finite() && r.is_infinite() {
-                    Err(Error::InvalidInput(format!(
-                        "{who}.{op}: column '{name}': finite value {v:e} becomes {r} \
-                         when scaled with the fitted parameters (the result is outside \
-                         the f64 range)"
-                    )))
-                } else {
-                    Ok(Some(r))
-                }
+    let ca = f64_column(df, name, who, op)?;
+    // Map the value buffers as `replace_f64_column` does (#628), then scan
+    // input and output slices together. Null slots hold arbitrary values, so
+    // a hit is confirmed against the validity bitmap before it is reported.
+    let mapped = ca.apply_values(&f);
+    for (input, output) in ca.downcast_iter().zip(mapped.downcast_iter()) {
+        let (vals, outs) = (input.values().as_slice(), output.values().as_slice());
+        let overflowed = |(v, r): (&f64, &f64)| r.is_infinite() && v.is_finite();
+        // Branchless over the output alone, so it vectorizes; an infinite
+        // output is rare and only then are the inputs and validity read.
+        if !outs.iter().fold(false, |acc, r| acc | r.is_infinite()) {
+            continue;
+        }
+        for (i, (v, r)) in vals.iter().zip(outs).enumerate() {
+            if overflowed((v, r)) && input.validity().is_none_or(|bits| bits.get_bit(i)) {
+                return Err(Error::InvalidInput(format!(
+                    "{who}.{op}: column '{name}': finite value {v:e} becomes {r} \
+                     when scaled with the fitted parameters (the result is outside \
+                     the f64 range)"
+                )));
             }
-            None => Ok(None),
-        })
-        .collect::<Result<ChunkedArray<Float64Type>>>()?;
-    df.replace(name, mapped.into_series().into()).map_err(|e| {
-        Error::Computation(format!(
-            "{who}.{op}: failed to replace column '{name}'. {e}"
-        ))
-    })?;
-    Ok(())
+        }
+    }
+    replace_column(df, name, who, op, mapped)
 }
 
 /// Apply a per-element optional f64 transform to a single named column of `df`,
