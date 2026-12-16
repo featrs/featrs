@@ -53,7 +53,8 @@ test = [
     "scikit-learn>=1.6",
     "scipy>=1.11",
 ]
-lint = ["ruff>=0.8", "mypy>=1.13"]
+# Pinned: a new ruff or mypy release can change lint results without a code change.
+lint = ["ruff==0.17.7", "mypy==2.4.1"]
 bench = ["psutil>=5.9", "pandas>=2.1", "pyarrow>=15", "scikit-learn>=1.6"]
 dev = [
     { include-group = "test" },

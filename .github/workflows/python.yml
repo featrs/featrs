@@ -58,7 +58,7 @@ jobs:
         run: cargo clippy -p featrs-python --all-targets -- -W clippy::cognitive_complexity -D warnings
 
       - name: Install lint tools
-        run: uv pip install ruff mypy polars numpy
+        run: uv pip install --group lint polars numpy
 
       - name: ruff
         run: |

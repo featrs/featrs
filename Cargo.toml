@@ -50,7 +50,7 @@ serde = ["dep:serde", "polars/serde"]
 approx = "0.5"
 proptest = "1"
 criterion = "0.8"
-postcard = { version = "1", features = ["use-std"] }
+rmp-serde = "1"
 
 [lib]
 name = "featrs"

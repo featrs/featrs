@@ -3,9 +3,11 @@
 //! Each transformer is checked through the same helpers: an unfitted instance
 //! round-trips, still reports `NotFitted`, and fits to the same output as the
 //! original; a fitted instance round-trips and its `transform` output and
-//! `feature_names_out` match the original's exactly. Postcard is used as the
-//! wire format because it is compact and not self-describing, so it catches
-//! any field whose serialized form does not match its deserialized form.
+//! `feature_names_out` match the original's exactly. Every value goes through
+//! two MessagePack encodings: `rmp_serde::to_vec`, which writes structs as
+//! positional arrays (not self-describing, so a field whose serialized form
+//! does not match its deserialized form fails), and `rmp_serde::to_vec_named`,
+//! the format the Python bindings pickle with.
 
 use featrs::prelude::*;
 use polars::prelude::*;
@@ -13,8 +15,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 fn roundtrip<T: Serialize + DeserializeOwned>(value: &T) -> T {
-    let bytes = postcard::to_allocvec(value).expect("serialize should succeed");
-    postcard::from_bytes(&bytes).expect("deserialize should succeed")
+    let named = rmp_serde::to_vec_named(value).expect("serialize (named) should succeed");
+    let _: T = rmp_serde::from_slice(&named).expect("deserialize (named) should succeed");
+    let bytes = rmp_serde::to_vec(value).expect("serialize should succeed");
+    rmp_serde::from_slice(&bytes).expect("deserialize should succeed")
 }
 
 fn names(df: &DataFrame) -> Vec<String> {
@@ -605,17 +609,17 @@ impl featrs::feature_selection::select_kbest::ScoreFunction for CustomScore {
 #[test]
 fn custom_score_function_fails_to_serialize() {
     let mut selector = SelectKBest::new(1, Box::new(CustomScore));
-    let error = postcard::to_allocvec(&selector).expect_err("custom scorer must not serialize");
+    let error = rmp_serde::to_vec(&selector).expect_err("custom scorer must not serialize");
     assert!(
-        matches!(error, postcard::Error::SerdeSerCustom),
+        error.to_string().contains("custom ScoreFunction"),
         "unexpected error: {error}"
     );
 
     selector.fit(numeric_df(), y_regression()).unwrap();
-    assert!(postcard::to_allocvec(&selector).is_err());
+    assert!(rmp_serde::to_vec(&selector).is_err());
 
     let percentile = SelectPercentile::new().score_func(Box::new(CustomScore));
-    assert!(postcard::to_allocvec(&percentile).is_err());
+    assert!(rmp_serde::to_vec(&percentile).is_err());
 }
 
 #[test]
