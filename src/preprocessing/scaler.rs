@@ -974,9 +974,8 @@ impl RobustScaler {
             )));
         }
 
-        // Exact, as for `MinMaxScaler`: quartiles of equal order statistics
-        // are exact (`percentile_sorted`), so only a column whose middle half
-        // is one value has a zero IQR.
+        // Exact, as for `MinMaxScaler`: only a column whose middle half is
+        // one value has a zero IQR.
         if self.with_scaling && iqr == 0.0 {
             return Err(Error::Computation(format!(
                 "RobustScaler: column '{}' has zero IQR (Q1=Q3={}). \
@@ -1015,9 +1014,7 @@ pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let idx = (p / 100.0) * (n - 1) as f64;
     let lo = idx.floor() as usize;
     let hi = idx.ceil() as usize;
-    // Equal neighbours are the percentile exactly; interpolating them can be
-    // off by a rounding step and give a constant run a nonzero spread.
-    if lo == hi || sorted[lo] == sorted[hi] {
+    if lo == hi {
         sorted[lo]
     } else {
         let frac = idx - lo as f64;
@@ -2293,8 +2290,8 @@ mod tests {
 
     #[test]
     fn test_robust_zero_iqr_with_outliers_still_rejected() {
-        // The middle half is one value; interpolating `0.1` with itself must
-        // not leave a rounding-step IQR.
+        // The middle half is one value, so the IQR is zero despite the
+        // outliers.
         let df = single(&[-5.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 9.0]);
         let result = RobustScaler::new().fit(df);
         assert!(matches!(result, Err(Error::Computation(_))), "{result:?}");

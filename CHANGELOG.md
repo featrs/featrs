@@ -81,8 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejected. A truly constant column still gets the same error, and
   `StandardScaler::fit` now also rejects one far from zero (for example every
   value `1e9 + 0.1`), which it used to let through with a rounding-sized
-  standard deviation. Interpolated percentiles of equal neighbours are now
-  exact (#558).
+  standard deviation (#558).
 
 ## [0.7.0] - 2026-12-14
 
