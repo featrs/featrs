@@ -2,11 +2,13 @@
 
 [![Crates.io](https://img.shields.io/crates/v/featrs)](https://crates.io/crates/featrs)
 [![Docs.rs](https://img.shields.io/docsrs/featrs)](https://docs.rs/featrs)
+[![PyPI](https://img.shields.io/pypi/v/featrs)](https://pypi.org/project/featrs/)
+[![Python](https://img.shields.io/pypi/pyversions/featrs)](https://pypi.org/project/featrs/)
 [![CI](https://github.com/featrs/featrs/actions/workflows/ci.yml/badge.svg)](https://github.com/featrs/featrs/actions/workflows/ci.yml)
 [![GitHub Stars](https://img.shields.io/github/stars/featrs/featrs?style=social)](https://github.com/featrs/featrs)
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Feature engineering library for Rust, inspired by scikit-learn.
+Feature engineering library for Rust and Python, inspired by scikit-learn.
 
 Built on [Polars](https://pola.rs) — all transformations operate natively on `DataFrame` and preserve column names.
 
@@ -17,23 +19,58 @@ Built on [Polars](https://pola.rs) — all transformations operate natively on `
 
 ## Installation
 
+Rust:
+
 ```toml
 [dependencies]
 featrs = "0.7"
 ```
 
-Python bindings live in [`bindings/python`](bindings/python); see [Python](#python).
+Python (3.11 or newer):
+
+```bash
+pip install featrs
+```
+
+See [Python](#python) for the optional extras and supported platforms.
 
 ## Python
 
-The same transformers, compiled from this crate, behind scikit-learn's
-estimator API. They take Polars, pandas or NumPy input. A Polars frame
-crosses into Rust without a copy, and Rust releases the GIL while it computes.
+The [`featrs` package on PyPI](https://pypi.org/project/featrs/) exposes 50
+of the crate's transformers behind scikit-learn's estimator API: scalers,
+imputers, encoders, discretizers, feature selection, text vectorizers,
+datetime and time-series features, and the `Auto*` transformers. They are
+the same Rust code, not a Python port.
 
 ```bash
-# Not on PyPI yet; build from a checkout (needs Rust 1.91+):
-pip install ./bindings/python
+pip install featrs                 # polars + numpy
+pip install "featrs[pandas]"       # + pandas and pyarrow, for pandas input/output
+pip install "featrs[sklearn]"      # + scikit-learn, for Pipeline / clone / check_estimator
+pip install "featrs[all]"          # everything above
 ```
+
+Wheels are built for CPython 3.11 and newer (one abi3 wheel per platform) on
+Linux (x86_64 and aarch64, glibc 2.28 or newer), macOS (Apple silicon,
+Intel) and Windows (x64). Elsewhere, including Alpine and other musl-based
+Linux, pip builds from source, which needs Rust 1.91 or newer.
+
+- **Inputs and outputs:** Polars, pandas or NumPy in; the same container
+  type out by default, or choose with `set_output`. Polars and pandas keep
+  column names, nulls and the dtypes of the columns a transformer does not
+  change. NumPy input is converted to float64.
+- **Speed at the boundary:** a Polars frame crosses into Rust without a
+  copy (about 0.03-0.2 ms at any row count). NumPy and pandas input is
+  converted first. Rust releases the GIL while it computes, so other Python
+  threads keep running.
+- **scikit-learn:** `get_params` / `set_params`, `clone`, `Pipeline`,
+  `ColumnTransformer`, cross-validation, `get_feature_names_out` and
+  `check_estimator`.
+- **Pickling:** fitted transformers pickle, and load in the same featrs
+  version. The exceptions are fitted `AutoScaler`, `AutoImputer` and
+  `AutoTypeDetector`, which raise `SerializationError`.
+- **Errors:** Rust errors become Python exceptions (subclasses of
+  `featrs.exceptions.FeatrsError`); a Rust panic becomes
+  `featrs.exceptions.InternalError` instead of crashing the interpreter.
 
 ```python
 import polars as pl
@@ -58,11 +95,24 @@ flowchart LR
     D --> C --> B --> E["same container as the input"]
 ```
 
-[`docs/python.md`](docs/python.md) covers the full guide: data conversion and
-where copies happen, scikit-learn compatibility and differences, pickling,
-threads, the API table and building from source. Benchmarks against
-scikit-learn and native Polars are in
-[`bindings/python/benchmarks/RESULTS.md`](bindings/python/benchmarks/RESULTS.md).
+**Differences from scikit-learn** worth knowing before switching:
+`SimpleImputer` and `AutoImputer` only fill columns that had missing values
+at `fit`; `NaN` in a Polars float column stays `NaN` rather than becoming
+null (in NumPy and pandas input it becomes null), and only the imputers
+fill it; and numeric transformers act on `Float64` columns, passing other
+columns through, but reject a frame that has no `Float64` column at all.
+
+**Benchmarks** (Ryzen 7 7700X, 10k-1M rows, full results in
+[`bindings/python/benchmarks/RESULTS.md`](bindings/python/benchmarks/RESULTS.md)):
+`fit` is usually faster than scikit-learn (scalers 1.0-5.3x,
+`QuantileTransformer` 1.8-4.1x), and `transform` is usually slower
+(scalers 0.3-0.8x). `QuantileTransformer` transforms faster (1.7-2.4x)
+and `PowerTransformer` is 0.8-2.0x, faster on most shapes measured. Hand-written Polars expressions are faster than
+featrs for the same computation.
+
+[`docs/python.md`](docs/python.md) is the full guide: data conversion and
+where copies happen, every difference from scikit-learn, pickling, threads,
+the API table, and building from source.
 
 ## Quick start
 
@@ -584,6 +634,7 @@ New contributors: start with a `good first issue` in the next milestone.
 
 - [Crates.io](https://crates.io/crates/featrs)
 - [Docs.rs](https://docs.rs/featrs)
+- [PyPI](https://pypi.org/project/featrs/)
 - [Python guide](docs/python.md)
 - [GitHub](https://github.com/featrs/featrs)
 

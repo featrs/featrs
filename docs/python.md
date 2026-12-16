@@ -37,9 +37,6 @@ x86_64 and aarch64), macOS (arm64 and x86_64) and Windows (x64). On other
 platforms pip builds from the source distribution, which needs a Rust
 toolchain (1.91 or newer) and a C compiler.
 
-> No release has been published to PyPI yet. Until one is, install from a
-> checkout as described in [Building and testing locally](#building-and-testing-locally).
-
 ## Quick start
 
 ```python
@@ -182,8 +179,9 @@ columns, so there the result has shape `(0, 0)`.
 **Missing values.** Polars separates `null` (missing) from `NaN` (a float
 value); featrs follows Polars. NumPy and pandas have no float `null`, so `NaN`
 in NumPy or pandas input becomes `null` (missing), which matches
-scikit-learn, where `NaN` means missing. `NaN` in Polars input is a value and
-is treated as one.
+scikit-learn, where `NaN` means missing. `NaN` in Polars input stays `NaN`:
+`SimpleImputer` and `AutoImputer` fill it as well as `null`, and other
+transformers keep it as a value.
 
 ## scikit-learn compatibility
 
