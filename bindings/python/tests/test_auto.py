@@ -10,6 +10,7 @@ import pytest
 
 import featrs
 from featrs.exceptions import (
+    ComputationError,
     InvalidInputError,
     InvalidParameterError,
     NotFittedError,
@@ -84,9 +85,14 @@ def test_invalid_params(params, match, frame: pl.DataFrame) -> None:
         featrs.AutoTypeDetector(**params).fit(frame)
 
 
-def test_one_hot_budget(frame: pl.DataFrame) -> None:
-    with pytest.raises(InvalidInputError):
+def test_output_budget(frame: pl.DataFrame) -> None:
+    # The budget covers one-hot and hashed columns (featrs #615); here the
+    # hasher trips first, and the core reports that as a ComputationError.
+    with pytest.raises((InvalidInputError, ComputationError), match="max_output_cells budget"):
         featrs.AutoTypeDetector(max_output_cells=10).fit_transform(frame)
+    one_hot_only = frame.select("channel")
+    with pytest.raises(InvalidInputError, match="max_output_cells budget"):
+        featrs.AutoTypeDetector(max_output_cells=10).fit_transform(one_hot_only)
 
 
 def test_missing_column_and_refit(frame: pl.DataFrame) -> None:

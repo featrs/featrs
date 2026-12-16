@@ -41,9 +41,11 @@ class AutoTypeDetector(FeatrsTransformer):
         Fraction of sampled string values that must parse as a number or an
         ISO 8601 date for the column to count as numeric, in ``[0, 1]``.
     max_output_cells : int, default=100_000_000
-        Largest one-hot output (rows * columns) allowed per categorical
-        column; larger fails with
-        :class:`~featrs.exceptions.InvalidInputError`.
+        Largest dense output (rows * columns) allowed per encoded column,
+        one-hot or hashed. Exceeding it fails: with
+        :class:`~featrs.exceptions.InvalidInputError` for a one-hot column,
+        and with :class:`~featrs.exceptions.ComputationError` (wrapping the
+        hasher's error) for a hashed one.
 
     Attributes
     ----------
