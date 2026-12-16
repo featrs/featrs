@@ -247,12 +247,15 @@ impl AutoTypeDetector {
         self.encoders = None;
     }
 
-    /// Set the one-hot output-cell budget for each categorical column.
+    /// Set the output-cell budget for each categorical or hashed column.
     ///
     /// The internal [`OneHotEncoder`] rejects an output of more than `value`
     /// cells (rows times one-hot columns) with [`Error::InvalidInput`] before
-    /// allocating it. [`AutoTypeDetector::transform`] keeps that variant and
-    /// adds the column name to the encoder's message. Default:
+    /// allocating it; [`AutoTypeDetector::transform`] keeps that variant and
+    /// adds the column name to the encoder's message. The internal
+    /// [`FeatureHasher`] gets the same budget for rows times hash buckets and
+    /// checks it at fit too; [`Fit::fit`] reports that as
+    /// [`Error::Computation`] with the column name. Default:
     /// [`DEFAULT_MAX_OUTPUT_CELLS`].
     ///
     /// The budget is read when [`Fit::fit`] builds the internal encoders.
@@ -383,7 +386,8 @@ impl Fit<DataFrame> for AutoTypeDetector {
                         .clone()
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
-                    let mut fh = FeatureHasher::new(&[name.as_str()], self.hash_buckets);
+                    let mut fh = FeatureHasher::new(&[name.as_str()], self.hash_buckets)
+                        .max_output_cells(self.max_output_cells);
                     fh.fit(subset.clone()).map_err(|e| {
                         Error::Computation(format!(
                             "AutoType.fit: hashing failed on '{}': {}",
@@ -618,6 +622,24 @@ mod tests {
 
     /// #404: the detector forwards its one-hot budget to the encoder it
     /// builds, and the default budget leaves a small output unchanged.
+    #[test]
+    fn test_max_output_cells_budget_is_forwarded_to_the_feature_hasher() {
+        // #613: 4 distinct values over cat_threshold(2) are hashed into 3
+        // buckets: 4 rows x 3 buckets = 12 cells, checked at fit.
+        let df = string_df("s", &["a", "b", "c", "d"]);
+        let detector = || AutoTypeDetector::new().cat_threshold(2).hash_buckets(3);
+        let err = detector().max_output_cells(11).fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("max_output_cells budget of 11"),
+            "{err}"
+        );
+
+        let mut exact = detector().max_output_cells(12);
+        exact.fit(df.clone()).unwrap();
+        assert_eq!(exact.transform(df).unwrap().width(), 3);
+    }
+
     #[test]
     fn test_max_output_cells_budget_is_forwarded_to_the_one_hot_encoder() {
         let df = string_df("s", &["a", "b", "c", "a"]);

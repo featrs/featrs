@@ -396,8 +396,8 @@ impl AutoPipelineConfig {
 /// available through [`prepared_pipeline`](AutoPipeline::prepared_pipeline).
 ///
 /// `AutoPipeline` owns the assembled [`Pipeline`], so the pipeline is refitted
-/// as a unit and its steps keep their configuration across re-fits. The one-hot
-/// output budget set by [`max_output_cells`](AutoPipeline::max_output_cells) is
+/// as a unit and its steps keep their configuration across re-fits. The
+/// encoders' output budget set by [`max_output_cells`](AutoPipeline::max_output_cells) is
 /// kept across re-fits too; changing it after `fit` clears the fitted plan and
 /// requires a re-fit, because the budget is baked into the assembled encoder.
 pub struct AutoPipeline {
@@ -425,12 +425,15 @@ impl AutoPipeline {
         }
     }
 
-    /// Set the one-hot output-cell budget (default
+    /// Set the output-cell budget of the internal encoders (default
     /// [`DEFAULT_MAX_OUTPUT_CELLS`]).
     ///
     /// The internal [`OneHotEncoder`] rejects an output of more than `n` cells
-    /// (rows times one-hot columns) before allocating it. The pipeline reports
-    /// this encoder error as [`Error::InvalidInput`] with the original message.
+    /// (rows times one-hot columns) before allocating it, and the internal
+    /// [`FeatureHasher`] rejects more than `n` cells (rows times hash buckets),
+    /// at fit as well as at transform. The pipeline reports a one-hot budget
+    /// error as [`Error::InvalidInput`] and a hasher budget error at fit as
+    /// [`Error::Computation`], each with the original message.
     ///
     /// The budget is baked into the assembled encoder when [`fit`](Fit::fit)
     /// runs. Changing it after a successful fit clears the fitted plan, so
@@ -837,7 +840,10 @@ impl AutoPipeline {
             let refs = column_refs(&high_cardinality);
             entries.push((
                 "high_cardinality".to_string(),
-                Box::new(FeatureHasher::new(&refs, config.hash_buckets)),
+                Box::new(
+                    FeatureHasher::new(&refs, config.hash_buckets)
+                        .max_output_cells(self.max_output_cells),
+                ),
                 high_cardinality,
             ));
         }
@@ -1368,6 +1374,29 @@ mod tests {
 
     /// #404: the pipeline forwards its one-hot budget to the automatic encoder,
     /// and the default budget leaves a small output unchanged.
+    #[test]
+    fn max_output_cells_budget_is_forwarded_to_the_feature_hasher() {
+        // #613: 4 distinct values over cat_threshold(2) are hashed into 3
+        // buckets: 4 rows x 3 buckets = 12 cells, checked at fit.
+        let x = frame(vec![str_column("user", &["a", "b", "c", "d"])]);
+        let config = AutoPipelineConfig::default()
+            .cat_threshold(2)
+            .hash_buckets(3);
+        let err = AutoPipeline::new(config.clone())
+            .max_output_cells(11)
+            .fit(x.clone())
+            .unwrap_err();
+        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("max_output_cells budget of 11"),
+            "{err}"
+        );
+
+        let mut exact = AutoPipeline::new(config).max_output_cells(12);
+        exact.fit(x.clone()).unwrap();
+        assert_eq!(exact.transform(x).unwrap().width(), 3);
+    }
+
     #[test]
     fn max_output_cells_budget_is_forwarded_to_the_one_hot_encoder() {
         let x = frame(vec![str_column("city", &["a", "b", "c", "a"])]);
