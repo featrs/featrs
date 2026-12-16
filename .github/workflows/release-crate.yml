@@ -61,7 +61,7 @@ jobs:
       - name: Verify tag matches Cargo.toml
         run: |
           set -euo pipefail
-          manifest_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          manifest_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "featrs") | .version')
           if [ "$manifest_version" != "$VERSION" ]; then
             echo "Tag is $VERSION but Cargo.toml is $manifest_version" >&2
             exit 1

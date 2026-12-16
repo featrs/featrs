@@ -96,6 +96,7 @@ const NAME_SEP: &str = "_div_";
 /// assert!((v - 4.0).abs() < 1e-9);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RatioFeatures {
     fitted: bool,
     /// User-configured columns; empty means auto-discover all `Float64`

@@ -78,6 +78,7 @@ const NAME_SEP: &str = "_x_";
 /// assert_eq!(out.column("a_x_b")?.f64()?.get(1).unwrap(), 10.0);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InteractionFeatures {
     fitted: bool,
     /// Explicit column configuration. `None` means auto-discover at fit time.
@@ -154,6 +155,7 @@ impl Default for InteractionFeatures {
 ///
 /// [`PolynomialFeaturesBuilder`]: crate::preprocessing::polynomial_features::PolynomialFeaturesBuilder
 #[derive(Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InteractionFeaturesBuilder {
     columns: Option<Vec<String>>,
     include_self_products: bool,

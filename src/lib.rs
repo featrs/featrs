@@ -32,6 +32,31 @@
 //! | [`streaming`] | Running statistics over batches (`OnlineStatistics`, `PerColumnOnlineStatistics`); batched fitting is the `FitPartial` trait in [`traits::streaming`] |
 //! | [`time_series`] | Lag features, rolling windows, difference, cyclical encoding |
 //! | [`util`] | Helpers for finding, validating, and replacing `Float64` columns, plus default limits for feature generation |
+//!
+//! # Serialization (`serde` feature)
+//!
+//! With the optional `serde` Cargo feature, every leaf transformer in
+//! [`preprocessing`], [`feature_selection`] and [`time_series`] implements
+//! `serde::Serialize` and `serde::Deserialize`, together with the public
+//! configuration enums it holds. The serialized form carries the parameters
+//! and the finalized fitted state, so a fitted transformer can be saved and
+//! restored with any serde format and transforms exactly as before.
+//!
+//! - An in-progress [`FitPartial`] batched fit
+//!   is **not** serialized: a restored transformer has no batches pending, so
+//!   call `finalize_fit` before saving. Only finalized fitted state is kept.
+//! - `StringCleaner` stores its regex patterns and recompiles them on
+//!   deserialization.
+//! - `SelectKBest` and `SelectPercentile` store their score function by
+//!   [`ScoreFunction::serde_name`](feature_selection::select_kbest::ScoreFunction::serde_name).
+//!   The built-in `FClassif` and `FRegression` serialize; a custom score
+//!   function makes serialization fail with an error.
+//! - `LeaveOneOutEncoder` stores its training frames through Polars' own
+//!   serde support (Arrow IPC), so every dtype round-trips exactly. This is
+//!   why the feature also enables `polars/serde`.
+//! - `AutoScaler`, `AutoImputer`, `AutoTypeDetector`, the [`pipeline`] types
+//!   and the [`automation`] types hold boxed transformers and do not
+//!   implement serde.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

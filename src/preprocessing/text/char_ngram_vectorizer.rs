@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 /// Which characters the n-grams are extracted from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Analyzer {
     /// Extract n-grams over the entire string, spaces included.
     #[default]
@@ -104,6 +105,7 @@ pub enum Analyzer {
 /// assert_eq!(names, vec!["el", "he", "ll", "lo"]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CharacterNGramVectorizer {
     fitted: bool,
     column: Option<String>,

@@ -14,6 +14,7 @@ use super::{column_names, ensure_new_column, push_generated};
 
 /// Expanding window function to apply.
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExpandingFn {
     /// Expanding mean over all rows seen so far.
     Mean,
@@ -72,6 +73,7 @@ pub enum ExpandingFn {
 /// assert_eq!(expanded.column("value_expanding_mean").unwrap().f64().unwrap().get(4), Some(3.0));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExpandingAggregator {
     fitted: bool,
     columns: Vec<String>,

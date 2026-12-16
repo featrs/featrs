@@ -16,6 +16,7 @@ use polars::prelude::*;
 
 /// How a term's raw count is turned into its term frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TfWeighting {
     /// The raw term count.
     RawCount,
@@ -37,6 +38,7 @@ pub enum TfWeighting {
 /// How a term's inverse document frequency is derived from its document
 /// frequency `df` and the number of documents seen at fit time, `N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum IDFWeighting {
     /// `ln(N / df)`.
     Unsmoothed,
@@ -50,6 +52,7 @@ pub enum IDFWeighting {
 
 /// How each output row is scaled after the TF-IDF weights are applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NormMethod {
     /// No scaling; the weights are emitted as they are.
     None,
@@ -133,6 +136,7 @@ pub enum NormMethod {
 /// assert_eq!(tfidf.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TFIDFVectorizer {
     fitted: bool,
     column: Option<String>,

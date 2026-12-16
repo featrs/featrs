@@ -17,6 +17,7 @@ use std::collections::HashMap;
 /// Whether the target of [`MutualInformationSelector`] is discrete or
 /// continuous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MITask {
     /// A discrete target (class labels), as with scikit-learn's
     /// `mutual_info_classif`.
@@ -142,6 +143,7 @@ pub enum MITask {
 /// assert_eq!(selected.get_column_names(), &["signal"]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MutualInformationSelector {
     fitted: bool,
     k: usize,

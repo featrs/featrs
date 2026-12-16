@@ -20,6 +20,7 @@ use std::collections::HashSet;
 /// [`EWMAStatistic::Mean`] statistic an `alpha` of `1.0` disables smoothing
 /// (the output equals the input).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EWMASmoothing {
     /// Direct smoothing factor in `(0, 1]`.
     Alpha(f64),
@@ -38,6 +39,7 @@ pub enum EWMASmoothing {
 
 /// The statistic to compute.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EWMAStatistic {
     /// Exponentially weighted mean.
     Mean,
@@ -104,6 +106,7 @@ pub enum EWMAStatistic {
 /// assert_eq!(out.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExponentiallyWeightedMovingAverage {
     fitted: bool,
     columns: Vec<String>,

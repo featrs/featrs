@@ -13,6 +13,7 @@ use super::{column_names, ensure_new_column, push_generated};
 
 /// Rolling window function to apply.
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RollingFn {
     /// Rolling mean over the window.
     Mean,
@@ -55,6 +56,7 @@ pub enum RollingFn {
 /// assert_eq!(rolled.height(), 5);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RollingAggregator {
     fitted: bool,
     columns: Vec<String>,

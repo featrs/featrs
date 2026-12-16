@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Strategy used to choose bin boundaries for each column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BinStrategy {
     /// Equal-width bins spanning the training `[min, max]` range.
     Uniform,
@@ -38,6 +39,7 @@ pub enum BinStrategy {
 
 /// How each fitted column's bins are encoded in the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EncodeMode {
     /// Replace the column with a single `Float64` column of bin indices
     /// `0 .. n_bins-1` (nulls preserved as null).
@@ -60,6 +62,7 @@ pub enum EncodeMode {
 }
 
 /// Per-column bin boundaries captured during [`Fit`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct BinEdges {
     column: String,
     /// Ascending bin boundaries; `edges.len() - 1` is the number of bins.
@@ -106,6 +109,7 @@ struct BinEdges {
 /// assert_eq!(out.column("x")?.f64()?.get(3).unwrap(), 1.0);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KBinsDiscretizer {
     fitted: bool,
     n_bins: usize,
@@ -113,6 +117,7 @@ pub struct KBinsDiscretizer {
     encode: EncodeMode,
     bin_edges: Option<Vec<BinEdges>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<KBinsPartial>,
 }
 

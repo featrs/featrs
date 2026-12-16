@@ -48,11 +48,13 @@ use crate::util::{replace_f64_column, require_f64_columns};
 /// assert_eq!(scaled.height(), 2);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MaxAbsScaler {
     fitted: bool,
     max_abs: Option<Vec<f64>>,
     column_names: Option<Vec<String>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PerColumnOnlineStatistics>,
 }
 

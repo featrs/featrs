@@ -22,6 +22,48 @@ Built on [Polars](https://pola.rs) — all transformations operate natively on `
 featrs = "0.7"
 ```
 
+Python bindings live in [`bindings/python`](bindings/python); see [Python](#python).
+
+## Python
+
+The same transformers, compiled from this crate, behind scikit-learn's
+estimator API. They take Polars, pandas or NumPy input. A Polars frame
+crosses into Rust without a copy, and Rust releases the GIL while it computes.
+
+```bash
+# Not on PyPI yet; build from a checkout (needs Rust 1.91+):
+pip install ./bindings/python
+```
+
+```python
+import polars as pl
+import featrs
+from sklearn.pipeline import make_pipeline
+
+df = pl.DataFrame({
+    "age": [23.0, 35.0, None, 52.0],
+    "income": [32_000.0, 54_000.0, 61_000.0, 120_000.0],
+    "city": ["Paris", "Lyon", "Paris", "Nice"],
+})
+
+pipe = make_pipeline(featrs.SimpleImputer(strategy="median"), featrs.StandardScaler())
+out = pipe.fit_transform(df)   # polars.DataFrame; "city" passes through untouched
+```
+
+```mermaid
+flowchart LR
+    A["polars / pandas / NumPy"] --> B["featrs (Python)<br/>sklearn API, input conversion"]
+    B -- "Arrow C Data Interface<br/>(Polars: no copy)" --> C["featrs._featrs<br/>PyO3 extension, GIL released"]
+    C --> D["featrs crate<br/>Fit / Transform"]
+    D --> C --> B --> E["same container as the input"]
+```
+
+[`docs/python.md`](docs/python.md) covers the full guide: data conversion and
+where copies happen, scikit-learn compatibility and differences, pickling,
+threads, the API table and building from source. Benchmarks against
+scikit-learn and native Polars are in
+[`bindings/python/benchmarks/RESULTS.md`](bindings/python/benchmarks/RESULTS.md).
+
 ## Quick start
 
 ```rust
@@ -106,6 +148,7 @@ let scaled = scaler.transform(data)?;
 | `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). Needs Rust 1.95+. |
 | `parallel` | Runs `Normalizer::transform` and `FeatureHasher::transform` on the rayon thread pool. Output is identical to the default build. |
 | `quantiles` | Approximate quantiles from a t-digest, for `OnlineStatistics::new_with_quantiles` and for fitting the quantile-based transformers (`RobustScaler`, `Winsorizer`, `OutlierClipper` IQR, `KBinsDiscretizer` quantile, `QuantileTransformer`, `SimpleImputer` median) in batches. Adds the `tdigest` dependency. |
+| `serde` | `Serialize`/`Deserialize` for every leaf transformer's parameters and finalized fitted state (pickling, saving fitted models); an in-progress `FitPartial` batch fit is not serialized, and the `Auto*` transformers and pipeline/automation types are excluded. Enables `polars/serde`. |
 
 ## Examples
 
@@ -541,6 +584,7 @@ New contributors: start with a `good first issue` in the next milestone.
 
 - [Crates.io](https://crates.io/crates/featrs)
 - [Docs.rs](https://docs.rs/featrs)
+- [Python guide](docs/python.md)
 - [GitHub](https://github.com/featrs/featrs)
 
 ## Star History

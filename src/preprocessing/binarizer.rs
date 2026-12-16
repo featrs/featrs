@@ -50,6 +50,7 @@ use polars::prelude::*;
 /// assert_eq!(binarized.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Binarizer {
     fitted: bool,
     threshold: f64,

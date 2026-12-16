@@ -46,6 +46,7 @@ use super::{column_names, ensure_new_column, push_generated};
 /// assert_eq!(encoded.height(), 4);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CyclicalEncoder {
     fitted: bool,
     columns: Vec<(String, f64)>,

@@ -51,6 +51,7 @@ use std::collections::HashSet;
 /// assert_eq!(result.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PolynomialFeatures {
     fitted: bool,
     degree: usize,
@@ -330,6 +331,7 @@ impl PolynomialFeatures {
 /// Provides a more ergonomic way to configure polynomial feature generation.
 /// Every setting except `degree` defaults to the value
 /// [`PolynomialFeatures::new`] uses.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PolynomialFeaturesBuilder {
     degree: Option<usize>,
     interaction_only: bool,
