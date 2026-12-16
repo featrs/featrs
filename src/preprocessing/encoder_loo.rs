@@ -430,6 +430,38 @@ impl ExactSum {
         }
     }
 
+    /// Combine both expansions before dividing, including when the quotient
+    /// would underflow in scaled units. Keep very large numerators scaled so
+    /// that restoring their original units cannot overflow before division.
+    fn mean(&self, tiny: &Self, scale: f64, n: u64) -> f64 {
+        let large = self
+            .partials
+            .last()
+            .is_some_and(|x| x.abs() > (f64::MAX / 2.0) / scale);
+        if tiny.partials.is_empty() {
+            let sum = self.total();
+            let mean = if large {
+                (sum / n as f64) * scale
+            } else {
+                (sum * scale) / n as f64
+            };
+            return mean.clamp(-f64::MAX, f64::MAX);
+        }
+        let mut combined = if large { self.clone() } else { tiny.clone() };
+        if large {
+            for &part in &tiny.partials {
+                combined.add(part / scale);
+            }
+        } else {
+            for &part in &self.partials {
+                combined.add(part * scale);
+            }
+        }
+        let mean = combined.total() / n as f64;
+        let mean = if large { mean * scale } else { mean };
+        mean.clamp(-f64::MAX, f64::MAX)
+    }
+
     fn total(&self) -> f64 {
         let mut n = self.partials.len();
         let mut hi = 0.0_f64;
@@ -480,8 +512,7 @@ fn compensated_mean(values: &[Option<f64>]) -> (f64, u64) {
     if n == 0 {
         return (0.0, 0);
     }
-    let mean = (sum.total() / n as f64) * scale + tiny_sum.total() / n as f64;
-    (mean.clamp(-f64::MAX, f64::MAX), n)
+    (sum.mean(&tiny_sum, scale, n), n)
 }
 
 /// For each row, the mean and count of the usable (finite, non-null) targets of
@@ -529,8 +560,7 @@ fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)>
             }
             s_b.merge(&s_a);
             t_b.merge(&t_a);
-            let mean = (s_b.total() / n as f64) * scale + t_b.total() / n as f64;
-            (mean.clamp(-f64::MAX, f64::MAX), n)
+            (s_b.mean(&t_b, scale, n), n)
         })
         .collect()
 }
@@ -650,11 +680,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // consistently `Float64` (non-null values -> global mean).
             let stats: HashMap<String, (f64, u64)> = cat_sums
                 .iter()
-                .map(|(c, (sum, tiny_sum, n))| {
-                    let mean = ((sum.total() / *n as f64) * scale + tiny_sum.total() / *n as f64)
-                        .clamp(-f64::MAX, f64::MAX);
-                    (c.clone(), (mean, *n))
-                })
+                .map(|(c, (sum, tiny_sum, n))| (c.clone(), (sum.mean(tiny_sum, scale, *n), *n)))
                 .collect();
             let mapping =
                 self.category_mapping("LeaveOneOutEncoder.fit", &name, &stats, global_mean)?;
@@ -1903,6 +1929,39 @@ mod tests {
         match enc.transform_unseen(x) {
             Err(Error::NotFitted(_)) => {}
             other => panic!("expected NotFitted, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn test_null_padding_preserves_subnormal_means() {
+        let a = 8.0 * f64::MIN_POSITIVE;
+        let b = -f64::from_bits(a.to_bits() - 1);
+        let expected = f64::from_bits(1);
+        for len in [4, 5] {
+            let mut values = vec![Some(a), Some(b), Some(0.0)];
+            values.resize(len, None);
+            assert_eq!(compensated_mean(&values), (expected, 3));
+            let keys = vec![Some("a"); len];
+            assert_eq!(means_of_others(&keys, &values)[3], (expected, 3));
+
+            let x = DataFrame::new(
+                len,
+                vec![Column::from(Series::new("cat".into(), vec!["a"; len]))],
+            )
+            .unwrap();
+            let y =
+                DataFrame::new(len, vec![Column::from(Series::new("y".into(), values))]).unwrap();
+            let mut enc = LeaveOneOutEncoder::new().alpha(0.0);
+            enc.fit(x, y).unwrap();
+            let unseen = DataFrame::new(
+                2,
+                vec![Column::from(Series::new("cat".into(), &["a", "unknown"]))],
+            )
+            .unwrap();
+            let out = enc.transform_unseen(unseen).unwrap();
+            let encoded = out.column("cat").unwrap().f64().unwrap();
+            assert_eq!(encoded.get(0), Some(expected));
+            assert_eq!(encoded.get(1), Some(expected));
         }
     }
 
