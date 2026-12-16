@@ -70,6 +70,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Error::InvalidInput`, like the one-hot budget error, instead of
   `Error::Computation`.
 
+### Fixed
+
+- `StandardScaler`, `MinMaxScaler` and `RobustScaler` now treat a column as
+  constant only when it is constant, not when its spread is below an absolute
+  `f64::EPSILON`. A column on a small scale, such as `[1e-17, 2e-17, 3e-17,
+  4e-17]`, used to be rejected as constant by all three. `MinMaxScaler` and
+  `RobustScaler` now scale it. `StandardScaler` scales it as long as its
+  variance doesn't underflow to zero, so a spread near `1e-300` is still
+  rejected. A truly constant column still gets the same error, and
+  `StandardScaler::fit` now also rejects one far from zero (for example every
+  value `1e9 + 0.1`), which it used to let through with a rounding-sized
+  standard deviation. Interpolated percentiles of equal neighbours are now
+  exact (#558).
+
 ## [0.7.0] - 2026-12-14
 
 **Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)

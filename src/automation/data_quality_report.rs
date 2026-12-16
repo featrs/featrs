@@ -1688,12 +1688,13 @@ mod tests {
     }
 
     #[test]
-    fn test_rejected_min_max_falls_back() {
-        // A flat column whose range is below `MinMaxScaler`'s tolerance: the
-        // shape tests pick `MinMaxScaler`, which rejects it as constant.
+    fn test_small_range_column_gets_min_max() {
+        // A range far below `f64::EPSILON` is still a range: the shape tests
+        // pick `MinMaxScaler`, and it now fits the column (#558) instead of
+        // rejecting it as constant and falling back.
         let frame = df(vec![col("x", &[1e-160, 2e-160, 3e-160, 4e-160, 5e-160])]);
-        assert!(MinMaxScaler::new().fit(frame.clone()).is_err());
-        assert_ne!(fitting_scaler(&frame, "x"), "MinMaxScaler");
+        assert!(MinMaxScaler::new().fit(frame.clone()).is_ok());
+        assert_eq!(fitting_scaler(&frame, "x"), "MinMaxScaler");
     }
 
     #[test]

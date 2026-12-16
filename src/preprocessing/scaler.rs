@@ -116,10 +116,17 @@ impl StandardScaler {
     /// turn them into its fitted parameters. `fit` reads them with Polars
     /// kernels and `finalize_fit` from running statistics, so both apply the
     /// same checks. `var` is only called when scaling is enabled.
+    ///
+    /// `constant` says whether the finite values' minimum equals their
+    /// maximum. That, not the size of the standard deviation, decides a
+    /// zero-variance column: rounding can leave a constant column far from
+    /// zero with a small nonzero deviation, while genuine spread can sit far
+    /// below `f64::EPSILON`.
     fn param_from_stats(
         &self,
         name: &str,
         mean: Option<f64>,
+        constant: bool,
         var: impl FnOnce() -> Option<f64>,
     ) -> Result<ScaleParam> {
         let fitted_mean = match mean {
@@ -168,7 +175,7 @@ impl StandardScaler {
                         name
                     )));
                 }
-                if s < f64::EPSILON {
+                if constant || s == 0.0 {
                     return Err(Error::Computation(format!(
                         "StandardScaler: column '{}' has zero variance. \
                          Try removing it with VarianceThreshold or setting with_std(false).",
@@ -235,7 +242,8 @@ impl Fit<DataFrame> for StandardScaler {
 
             let finite = finite_f64_values(ca, "StandardScaler")?;
 
-            params.push(self.param_from_stats(name, finite.mean(), || finite.var(0))?);
+            let constant = finite.min() == finite.max();
+            params.push(self.param_from_stats(name, finite.mean(), constant, || finite.var(0))?);
         }
 
         self.params = Some(params);
@@ -283,8 +291,6 @@ impl Transform<DataFrame> for StandardScaler {
 /// batches, up to rounding, with the same checks. Rounding and overflow can
 /// change an outcome at the edge:
 ///
-/// * A constant column far from zero (every value `1e9 + 0.1`, say) is
-///   rejected for zero variance here, where `fit` can let it through.
 /// * A spread near `1e154`, such as `[0.0, 2e154]`, gets a finite variance
 ///   here, where `fit`'s sum of squared deviations overflows.
 /// * The running mean is centred on the first value seen, so when huge values
@@ -324,7 +330,8 @@ impl FitPartial<DataFrame> for StandardScaler {
             .iter()
             .map(|(name, col)| {
                 let finite = col.count() > 0;
-                self.param_from_stats(name, finite.then(|| col.mean()), || {
+                let constant = col.min() == col.max();
+                self.param_from_stats(name, finite.then(|| col.mean()), constant, || {
                     finite.then(|| col.population_variance())
                 })
             })
@@ -561,7 +568,9 @@ impl MinMaxScaler {
             )));
         }
 
-        if span.abs() < f64::EPSILON {
+        // Exact: a scale-free threshold cannot tell genuine spread at `1e-17`
+        // from rounding, and the overflow check below covers a tiny span.
+        if span == 0.0 {
             return Err(Error::Computation(format!(
                 "MinMaxScaler: column '{}' is constant (all values = {}). \
                  Cannot scale a constant column. Remove it or use StandardScaler \
@@ -965,7 +974,10 @@ impl RobustScaler {
             )));
         }
 
-        if self.with_scaling && iqr < f64::EPSILON {
+        // Exact, as for `MinMaxScaler`: quartiles of equal order statistics
+        // are exact (`percentile_sorted`), so only a column whose middle half
+        // is one value has a zero IQR.
+        if self.with_scaling && iqr == 0.0 {
             return Err(Error::Computation(format!(
                 "RobustScaler: column '{}' has zero IQR (Q1=Q3={}). \
                  All values are the same. Remove the column or use a different scaler.",
@@ -1003,7 +1015,9 @@ pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let idx = (p / 100.0) * (n - 1) as f64;
     let lo = idx.floor() as usize;
     let hi = idx.ceil() as usize;
-    if lo == hi {
+    // Equal neighbours are the percentile exactly; interpolating them can be
+    // off by a rounding step and give a constant run a nonzero spread.
+    if lo == hi || sorted[lo] == sorted[hi] {
         sorted[lo]
     } else {
         let frac = idx - lo as f64;
@@ -2193,5 +2207,113 @@ mod tests {
             .with_scaling(false);
         scaler.fit(df.clone()).unwrap();
         assert!(scaler.transform(df.clone()).unwrap().equals(&df));
+    }
+
+    /// Genuine spread far below `f64::EPSILON` (#558).
+    const SMALL_MAGNITUDE: [f64; 4] = [1e-17, 2e-17, 3e-17, 4e-17];
+
+    fn single(values: &[f64]) -> DataFrame {
+        df!("x" => values).unwrap()
+    }
+
+    #[test]
+    fn test_small_magnitude_column_is_scaled_not_rejected() {
+        let df = single(&SMALL_MAGNITUDE);
+
+        let mut standard = StandardScaler::new();
+        standard.fit(df.clone()).unwrap();
+        let got = column_values(&standard.transform(df.clone()).unwrap(), "x");
+        let z = 1.0 / 1.25f64.sqrt();
+        for (g, w) in got.iter().zip([-1.5 * z, -0.5 * z, 0.5 * z, 1.5 * z]) {
+            assert_relative_eq!(*g, w, epsilon = 1e-9);
+        }
+
+        let mut min_max = MinMaxScaler::new();
+        min_max.fit(df.clone()).unwrap();
+        let got = column_values(&min_max.transform(df.clone()).unwrap(), "x");
+        for (g, w) in got.iter().zip([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]) {
+            assert_relative_eq!(*g, w, epsilon = 1e-9);
+        }
+
+        let mut robust = RobustScaler::new();
+        robust.fit(df.clone()).unwrap();
+        let got = column_values(&robust.transform(df).unwrap(), "x");
+        // Median 2.5e-17, IQR 1.5e-17 (numpy's linear percentile).
+        for (g, w) in got.iter().zip([-1.0, -1.0 / 3.0, 1.0 / 3.0, 1.0]) {
+            assert_relative_eq!(*g, w, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_small_magnitude_column_batched_fit() {
+        let mut standard = StandardScaler::new();
+        standard.partial_fit(single(&SMALL_MAGNITUDE[..2])).unwrap();
+        standard.partial_fit(single(&SMALL_MAGNITUDE[2..])).unwrap();
+        standard.finalize_fit().unwrap();
+
+        let mut min_max = MinMaxScaler::new();
+        min_max.partial_fit(single(&SMALL_MAGNITUDE[..2])).unwrap();
+        min_max.partial_fit(single(&SMALL_MAGNITUDE[2..])).unwrap();
+        min_max.finalize_fit().unwrap();
+
+        #[cfg(feature = "quantiles")]
+        {
+            let mut robust = RobustScaler::new();
+            robust.partial_fit(single(&SMALL_MAGNITUDE[..2])).unwrap();
+            robust.partial_fit(single(&SMALL_MAGNITUDE[2..])).unwrap();
+            robust.finalize_fit().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_constant_columns_still_rejected_at_any_magnitude() {
+        // `0.1` and `1e9 + 0.1` leave rounding in a computed mean or an
+        // interpolated quartile; constancy must not depend on it.
+        for value in [0.0, -0.0, 1e-300, 0.1, 7.0, 1e9 + 0.1, 1e150] {
+            let df = single(&[value; 7]);
+            for result in [
+                StandardScaler::new().fit(df.clone()),
+                MinMaxScaler::new().fit(df.clone()),
+                RobustScaler::new().fit(df.clone()),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::Computation(_))),
+                    "{value}: {result:?}"
+                );
+            }
+            let mut batched = StandardScaler::new();
+            batched.partial_fit(df.clone()).unwrap();
+            batched.partial_fit(df.clone()).unwrap();
+            assert!(
+                matches!(batched.finalize_fit(), Err(Error::Computation(_))),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_robust_zero_iqr_with_outliers_still_rejected() {
+        // The middle half is one value; interpolating `0.1` with itself must
+        // not leave a rounding-step IQR.
+        let df = single(&[-5.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 9.0]);
+        let result = RobustScaler::new().fit(df);
+        assert!(matches!(result, Err(Error::Computation(_))), "{result:?}");
+    }
+
+    #[test]
+    fn test_large_magnitude_adjacent_values_keep_their_spread() {
+        // One representable step apart at `1e16`: a magnitude-relative
+        // threshold would call this constant.
+        let df = single(&[1e16, 1e16 + 2.0]);
+        let mut min_max = MinMaxScaler::new();
+        min_max.fit(df.clone()).unwrap();
+        assert_eq!(
+            column_values(&min_max.transform(df.clone()).unwrap(), "x"),
+            [0.0, 1.0]
+        );
+        let mut standard = StandardScaler::new();
+        standard.fit(df.clone()).unwrap();
+        let got = column_values(&standard.transform(df).unwrap(), "x");
+        assert!(got[0] < got[1], "{got:?}");
     }
 }
