@@ -104,7 +104,7 @@ impl Normalizer {
     /// Note: the L2 variant sums squares, so it can overflow to infinity on
     /// extreme-magnitude inputs; callers must reject non-finite divisors.
     ///
-    /// This is the reference that [`row_norms`](Self::row_norms) reproduces
+    /// This is the reference that `row_norms` reproduces
     /// bit for bit without gathering rows; the tests compare the two.
     #[cfg(test)]
     fn row_norm(values: &[f64], norm: Norm) -> RowNorm {
@@ -121,10 +121,10 @@ impl Normalizer {
     /// Each row's first-pass total (the sum of absolute values, the sum of
     /// squares, or the largest absolute value) is accumulated column by
     /// column into one slot per row. That adds the same terms in the same
-    /// order as [`row_norm`](Self::row_norm) folding the row, so the result is
-    /// bit-identical, without gathering every row into its own vector. An L2
-    /// row whose sum of squares falls below the normal range is rare and
-    /// takes the rescaled [`l2_norm`](Self::l2_norm) path on its gathered row.
+    /// order as `row_norm` folding the row, so the result is bit-identical,
+    /// without gathering every row into its own vector. L2 rows whose sum of
+    /// squares falls below the normal range (all-zero rows among them) take
+    /// the rescaled path of `l2_norm` in at most two more column passes.
     /// With the `parallel` feature, blocks of rows are accumulated on the
     /// rayon pool.
     fn row_norms(columns: &[&Float64Chunked], n_rows: usize, norm: Norm) -> Vec<RowNorm> {
@@ -132,21 +132,47 @@ impl Normalizer {
         // accumulators there too.
         let sum_start = std::iter::empty::<f64>().sum::<f64>();
         let totals = match norm {
-            Norm::L1 => accumulate_rows(columns, n_rows, sum_start, |total, v| total + v.abs()),
-            Norm::L2 => accumulate_rows(columns, n_rows, sum_start, |total, v| total + v * v),
-            Norm::Max => accumulate_rows(columns, n_rows, 0.0, |total, v| total.max(v.abs())),
+            Norm::L1 => accumulate_rows(columns, n_rows, sum_start, |total, v, _| total + v.abs()),
+            Norm::L2 => accumulate_rows(columns, n_rows, sum_start, |total, v, _| total + v * v),
+            Norm::Max => accumulate_rows(columns, n_rows, 0.0, |total, v, _| total.max(v.abs())),
         };
+        if !matches!(norm, Norm::L2) {
+            return totals.into_iter().map(RowNorm::direct).collect();
+        }
+        let tiny = |total: f64| total < f64::MIN_POSITIVE;
+        if !totals.iter().copied().any(tiny) {
+            return totals
+                .into_iter()
+                .map(|total| RowNorm::direct(total.sqrt()))
+                .collect();
+        }
 
+        // Some sums of squares fell below the normal range (all-zero rows
+        // among them). Rescale those rows by their largest absolute value, as
+        // `l2_norm` does, still folding column by column.
+        let scales = accumulate_rows(columns, n_rows, 0.0, |total, v, _| total.max(v.abs()));
+        let rescaled = totals
+            .iter()
+            .zip(&scales)
+            .any(|(&total, &scale)| tiny(total) && scale != 0.0)
+            .then(|| {
+                accumulate_rows(columns, n_rows, sum_start, |total, v, row| {
+                    let ratio = v / scales[row];
+                    total + ratio * ratio
+                })
+            });
         totals
             .into_iter()
+            .zip(scales)
             .enumerate()
-            .map(|(i, total)| match norm {
-                Norm::L2 if total < f64::MIN_POSITIVE => {
-                    let row: Vec<f64> = columns.iter().filter_map(|ca| ca.get(i)).collect();
-                    Self::l2_norm(&row)
-                }
-                Norm::L2 => RowNorm::direct(total.sqrt()),
-                Norm::L1 | Norm::Max => RowNorm::direct(total),
+            .map(|(row, (total, scale))| match &rescaled {
+                _ if !tiny(total) => RowNorm::direct(total.sqrt()),
+                _ if scale == 0.0 => RowNorm::direct(0.0),
+                Some(rescaled) => RowNorm {
+                    scale,
+                    divisor: rescaled[row].sqrt(),
+                },
+                None => unreachable!("a tiny row with a nonzero scale is rescaled"),
             })
             .collect()
     }
@@ -156,6 +182,10 @@ impl Normalizer {
     /// component. Reconstructing it as `scale * divisor` would round a
     /// subnormal norm to a whole multiple of `scale` and lose the direction.
     /// A sum of squares that overflows still yields an infinite divisor.
+    ///
+    /// `row_norms` reproduces this column by column; the
+    /// tests compare the two.
+    #[cfg(test)]
     fn l2_norm(values: &[f64]) -> RowNorm {
         let clean_vals = values.iter().copied().filter(|v| !v.is_nan());
         let sum_sq: f64 = clean_vals.clone().map(|v| v * v).sum();
@@ -178,34 +208,35 @@ impl Normalizer {
 }
 
 /// Fold every row's non-null, non-`NaN` values into one total per row,
-/// starting from `start` and adding the columns in order, as `step(total, v)`.
+/// starting from `start` and adding the columns in order, as
+/// `step(total, v, row)`.
 /// With the `parallel` feature, blocks of rows are folded on the rayon pool;
 /// each row still sees its values in column order, so the totals match.
 fn accumulate_rows(
     columns: &[&Float64Chunked],
     n_rows: usize,
     start: f64,
-    step: impl Fn(f64, f64) -> f64 + Sync,
+    step: impl Fn(f64, f64, usize) -> f64 + Sync,
 ) -> Vec<f64> {
     let accumulate = |offset: usize, totals: &mut [f64]| {
         for ca in columns {
             // `offset` is below `n_rows`, a frame height, so it fits in `i64`.
             let rows = ca.slice(offset as i64, totals.len());
-            let mut totals = totals.iter_mut();
+            let mut totals = totals.iter_mut().enumerate();
             for arr in rows.downcast_iter() {
                 let chunk = totals.by_ref().take(arr.len());
                 if arr.validity().is_none_or(|valid| valid.unset_bits() == 0) {
-                    for (total, &v) in chunk.zip(arr.values().iter()) {
+                    for ((k, total), &v) in chunk.zip(arr.values().iter()) {
                         if !v.is_nan() {
-                            *total = step(*total, v);
+                            *total = step(*total, v, offset + k);
                         }
                     }
                 } else {
-                    for (total, value) in chunk.zip(arr.iter()) {
+                    for ((k, total), value) in chunk.zip(arr.iter()) {
                         if let Some(&v) = value
                             && !v.is_nan()
                         {
-                            *total = step(*total, v);
+                            *total = step(*total, v, offset + k);
                         }
                     }
                 }
