@@ -66,6 +66,10 @@ def render(path: Path) -> str:
         data_desc = r["distribution"] + (
             f", {int(r['missing'] * 100)}% null" if r["missing"] else ""
         )
+        if r["workload"].startswith("SimpleImputer") and not r["missing"]:
+            # featrs plans imputation at fit: no nulls at fit means an empty
+            # plan, and transform returns its input. Not a speed result.
+            data_desc += " (no nulls: featrs transform is a no-op)"
         lines.append(
             f"| {r['workload']} | {r['rows']:,} | {r['features']} | {data_desc} "
             f"| {_ms(f, 'fit')} | {_ms(s, 'fit')} | {_ms(p, 'fit')} "

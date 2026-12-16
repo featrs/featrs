@@ -13,7 +13,7 @@ import pytest
 
 import featrs
 from featrs import _featrs
-from featrs._io import target_to_polars, to_polars
+from featrs._io import _columns_major, target_to_polars, to_polars
 from featrs.exceptions import InvalidInputError
 
 
@@ -93,6 +93,37 @@ def test_numpy_string_dtype() -> None:
 def test_single_column_array() -> None:
     df, _ = to_polars(np.arange(5.0).reshape(-1, 1), array_dtype="float")
     assert df.shape == (5, 1)
+
+
+@pytest.mark.parametrize("n_rows", [1, 2047, 2048, 2049, 5000])
+@pytest.mark.parametrize(
+    "layout", ["C", "F", "strided", "float32", "int64", "nan"], ids=lambda s: s
+)
+def test_array_layouts_convert_exactly(n_rows: int, layout: str) -> None:
+    # Conversion transposes in blocks of rows; check every memory layout, and
+    # row counts on and around a block boundary, against plain NumPy.
+    rng = np.random.default_rng(n_rows)
+    base = rng.normal(size=(n_rows, 6))
+    arr = {
+        "C": base,
+        "F": np.asfortranarray(base),
+        "strided": base[:, ::2],
+        "float32": base.astype(np.float32),
+        "int64": (base * 10).astype(np.int64),
+        "nan": np.where(base > 1, np.nan, base),
+    }[layout]
+    df, _ = to_polars(arr, array_dtype="float")
+    assert df.columns == [f"x{j}" for j in range(arr.shape[1])]
+    assert all(dt == pl.Float64 for dt in df.dtypes)
+    expected = arr.astype(np.float64)
+    got = df.to_numpy()  # nulls come back as NaN
+    np.testing.assert_array_equal(got, expected)
+    assert df.null_count().sum_horizontal().item() == int(np.isnan(expected).sum())
+
+
+def test_fortran_float64_array_is_not_copied() -> None:
+    arr = np.asfortranarray(np.arange(12.0).reshape(4, 3))
+    assert np.shares_memory(_columns_major(arr), arr)
 
 
 def test_list_of_lists_and_array_like() -> None:

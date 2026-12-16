@@ -25,11 +25,13 @@ Wheels are abi3 wheels for CPython 3.11+ on Linux (x86_64, aarch64), macOS
 import polars as pl
 import featrs
 
-df = pl.DataFrame({
-    "age": [23.0, 35.0, None, 52.0],
-    "income": [32_000.0, 54_000.0, 61_000.0, 120_000.0],
-    "city": ["Paris", "Lyon", "Paris", "Nice"],
-})
+df = pl.DataFrame(
+    {
+        "age": [23.0, 35.0, None, 52.0],
+        "income": [32_000.0, 54_000.0, 61_000.0, 120_000.0],
+        "city": ["Paris", "Lyon", "Paris", "Nice"],
+    }
+)
 
 imputer = featrs.SimpleImputer(strategy="median")
 scaled = featrs.StandardScaler().fit_transform(imputer.fit_transform(df))
@@ -44,16 +46,20 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import cross_val_score
 from sklearn.pipeline import make_pipeline
 
-X = pl.DataFrame({
-    "age": [23.0, 35.0, None, 52.0, 41.0, None, 60.0, 33.0],
-    "income": [32e3, 54e3, 61e3, 120e3, 75e3, 40e3, 98e3, 51e3],
-    "city": ["Paris", "Lyon", "Paris", "Nice", "Lyon", "Nice", "Paris", "Lyon"],
-}).to_pandas()
+X = pl.DataFrame(
+    {
+        "age": [23.0, 35.0, None, 52.0, 41.0, None, 60.0, 33.0],
+        "income": [32e3, 54e3, 61e3, 120e3, 75e3, 40e3, 98e3, 51e3],
+        "city": ["Paris", "Lyon", "Paris", "Nice", "Lyon", "Nice", "Paris", "Lyon"],
+    }
+).to_pandas()
 y = [0, 1, 0, 1, 1, 0, 1, 0]
-pre = ColumnTransformer([
-    ("num", make_pipeline(featrs.SimpleImputer(), featrs.StandardScaler()), ["age", "income"]),
-    ("cat", featrs.OneHotEncoder(handle_unknown="ignore"), ["city"]),
-])
+pre = ColumnTransformer(
+    [
+        ("num", make_pipeline(featrs.SimpleImputer(), featrs.StandardScaler()), ["age", "income"]),
+        ("cat", featrs.OneHotEncoder(handle_unknown="ignore"), ["city"]),
+    ]
+)
 model = make_pipeline(pre, LogisticRegression()).fit(X, y)
 scores = cross_val_score(model, X, y, cv=2)
 ```

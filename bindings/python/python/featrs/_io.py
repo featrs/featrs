@@ -133,11 +133,35 @@ def _from_array(X: Any, names: Sequence[str] | None, dtype: ArrayDtype) -> pl.Da
             ) from None
         # A TypeError (e.g. a dict inside an object array) propagates as-is,
         # matching numpy and scikit-learn.
-    # Transposing to C order puts each feature in one contiguous buffer, so
-    # each Polars column is built from a contiguous 1-D slice.
-    columns_major = np.ascontiguousarray(arr.T, dtype=np.float64)
+    columns_major = _columns_major(arr)
     df = pl.DataFrame({c: columns_major[j] for j, c in enumerate(cols)})
     return _nan_to_null(df)
+
+
+# Rows per block of the transpose. Measured on a Ryzen 7 5800H: 1.6x faster
+# than np.ascontiguousarray(arr.T) at 100k x 64 and 1M x 8, 1.4x at 1M x 64,
+# where the cost is mostly faulting in the new 512 MB (a plain arr.copy()
+# takes ~90% as long). Block sizes from 128 to 4096 measured the same.
+_TRANSPOSE_BLOCK = 2048
+
+
+def _columns_major(arr: npt.NDArray[Any]) -> npt.NDArray[np.float64]:
+    """Return ``arr`` as a float64 (features, rows) C-ordered array.
+
+    Each Polars column is then built from one contiguous 1-D slice. A
+    Fortran-ordered float64 input is already in that layout and is not copied;
+    any other input is copied once, transposing block by block, which is much
+    faster than ``np.ascontiguousarray(arr.T)`` on large row-major arrays.
+    """
+    t = arr.T
+    if t.dtype == np.float64 and t.flags.c_contiguous:
+        return t
+    n_rows = arr.shape[0]
+    out = np.empty(t.shape, dtype=np.float64)
+    for start in range(0, n_rows, _TRANSPOSE_BLOCK):
+        stop = start + _TRANSPOSE_BLOCK
+        out[:, start:stop] = arr[start:stop].T
+    return out
 
 
 def to_polars(

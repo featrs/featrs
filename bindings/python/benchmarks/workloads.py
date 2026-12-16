@@ -275,7 +275,9 @@ def workloads() -> list[Workload]:
             Workload(
                 "OneHotEncoder",
                 "category",
-                _featrs(featrs.OneHotEncoder),
+                # Raise featrs's dense-output safety budget (100M cells by
+                # default) so the 1M-row case runs; sklearn has no such cap.
+                _featrs(lambda: featrs.OneHotEncoder(max_output_cells=10**9)),
                 _sk(lambda: skp.OneHotEncoder(sparse_output=False)),
                 _pl_one_hot(),
                 max_features=16,
