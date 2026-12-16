@@ -46,9 +46,10 @@ pub enum Cardinality {
 /// `±Inf` are excluded, matching the convention used by the crate's fitted
 /// transformers. `mean` and `std` are finite whenever they are representable,
 /// even when a direct sum of the values or of their squared deviations would
-/// overflow. `skew` and `kurtosis` are `NaN` when the variance is zero or
-/// not finite (a constant column, or magnitudes large enough to overflow the
-/// second moment), because the standardized moments are undefined there.
+/// overflow. `skew` and `kurtosis` are `NaN` when the variance is zero or its
+/// direct computation overflows (a constant column, or magnitudes large
+/// enough to overflow the second moment), as in
+/// [`AutoScaler`](crate::preprocessing::auto_scaler::AutoScaler).
 /// `kurtosis` is the raw (non-excess) fourth standardized moment: `3.0` for a
 /// Gaussian, as in [`AutoScaler`](crate::preprocessing::auto_scaler::AutoScaler).
 ///
@@ -904,7 +905,12 @@ fn scaling_candidates(c: &ColumnQualityReport) -> Vec<&'static str> {
     };
 
     let mut out = Vec::new();
-    if outliers.iqr_outlier_count > 0 || outliers.zscore_outlier_count > 0 {
+    // When the second moment overflows (`skew` is NaN), the z-score count is
+    // still reported but does not steer the choice: those columns go to
+    // `MaxAbsScaler`, as in `AutoScaler`, because centring them on the
+    // median can overflow a finite value to `Inf`.
+    let zscore_outliers = outliers.zscore_outlier_count > 0 && !stats.skew.is_nan();
+    if outliers.iqr_outlier_count > 0 || zscore_outliers {
         out.push("RobustScaler");
     }
     if stats.skew.is_nan() || stats.kurtosis.is_nan() {
@@ -1932,6 +1938,32 @@ mod tests {
         // The second moment still overflows, so the shape stays undefined.
         assert!(stats.skew.is_nan() && stats.kurtosis.is_nan());
         assert_eq!(mixed.outliers.as_ref().unwrap().zscore_outlier_count, 0);
+    }
+
+    /// A z-score outlier in a column whose second moment overflows does not
+    /// promote `RobustScaler`: centring on the median would turn the finite
+    /// `1e308` into `Inf`, so the column keeps `MaxAbsScaler`.
+    #[test]
+    fn test_overflowing_column_with_zscore_outlier_keeps_max_abs_scaler() {
+        let mut vals = vec![-1.5e308_f64; 26];
+        vals.extend([-0.5e308; 26]);
+        vals.extend([-1e308; 48]);
+        vals.push(1e308);
+        let r = report(&df(vec![col("x", &vals)]));
+        let outliers = column(&r, "x").outliers.as_ref().unwrap();
+        assert_eq!(outliers.iqr_outlier_count, 0);
+        assert_eq!(outliers.zscore_outlier_count, 1);
+        let scalers: Vec<&str> = r
+            .recommendations
+            .iter()
+            .filter_map(|x| match x {
+                Recommendation::ScaleColumn {
+                    suggested_scaler, ..
+                } => Some(suggested_scaler.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scalers, ["MaxAbsScaler"]);
     }
 
     #[test]
