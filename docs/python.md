@@ -179,8 +179,9 @@ columns, so there the result has shape `(0, 0)`.
 **Missing values.** Polars separates `null` (missing) from `NaN` (a float
 value); featrs follows Polars. NumPy and pandas have no float `null`, so `NaN`
 in NumPy or pandas input becomes `null` (missing), which matches
-scikit-learn, where `NaN` means missing. `NaN` in Polars input is a value and
-is treated as one.
+scikit-learn, where `NaN` means missing. `NaN` in Polars input stays `NaN`:
+`SimpleImputer` and `AutoImputer` fill it as well as `null`, and other
+transformers keep it as a value.
 
 ## scikit-learn compatibility
 
