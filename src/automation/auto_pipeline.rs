@@ -1392,8 +1392,6 @@ mod tests {
         assert_eq!(names, vec!["city_a", "city_b"]);
     }
 
-    /// #404: the pipeline forwards its one-hot budget to the automatic encoder,
-    /// and the default budget leaves a small output unchanged.
     /// #614: an input column named like a generated output column makes every
     /// `transform` fail, so `fit` rejects the plan instead of succeeding.
     #[test]
@@ -1431,9 +1429,10 @@ mod tests {
         }
     }
 
+    /// #613: the pipeline forwards its budget to the automatic feature hasher.
     #[test]
     fn max_output_cells_budget_is_forwarded_to_the_feature_hasher() {
-        // #613: 4 distinct values over cat_threshold(2) are hashed into 3
+        // 4 distinct values over cat_threshold(2) are hashed into 3
         // buckets: 4 rows x 3 buckets = 12 cells, checked at fit.
         let x = frame(vec![str_column("user", &["a", "b", "c", "d"])]);
         let config = AutoPipelineConfig::default()
@@ -1454,6 +1453,8 @@ mod tests {
         assert_eq!(exact.transform(x).unwrap().width(), 3);
     }
 
+    /// #404: the pipeline forwards its one-hot budget to the automatic encoder,
+    /// and the default budget leaves a small output unchanged.
     #[test]
     fn max_output_cells_budget_is_forwarded_to_the_one_hot_encoder() {
         let x = frame(vec![str_column("city", &["a", "b", "c", "a"])]);

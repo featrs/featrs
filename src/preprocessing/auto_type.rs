@@ -620,11 +620,10 @@ mod tests {
         assert_eq!(out.height(), 3);
     }
 
-    /// #404: the detector forwards its one-hot budget to the encoder it
-    /// builds, and the default budget leaves a small output unchanged.
+    /// #613: the detector forwards its budget to the feature hasher it builds.
     #[test]
     fn test_max_output_cells_budget_is_forwarded_to_the_feature_hasher() {
-        // #613: 4 distinct values over cat_threshold(2) are hashed into 3
+        // 4 distinct values over cat_threshold(2) are hashed into 3
         // buckets: 4 rows x 3 buckets = 12 cells, checked at fit.
         let df = string_df("s", &["a", "b", "c", "d"]);
         let detector = || AutoTypeDetector::new().cat_threshold(2).hash_buckets(3);
@@ -640,6 +639,8 @@ mod tests {
         assert_eq!(exact.transform(df).unwrap().width(), 3);
     }
 
+    /// #404: the detector forwards its one-hot budget to the encoder it
+    /// builds, and the default budget leaves a small output unchanged.
     #[test]
     fn test_max_output_cells_budget_is_forwarded_to_the_one_hot_encoder() {
         let df = string_df("s", &["a", "b", "c", "a"]);
