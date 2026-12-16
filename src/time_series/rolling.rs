@@ -81,38 +81,132 @@ impl RollingAggregator {
             .f64()
             .map_err(|_| Error::InvalidInput("column must be f64".into()))?;
         let vals: Vec<Option<f64>> = ca.iter().collect();
-        let n = vals.len();
         let w = self.window_size;
 
-        let result: Vec<Option<f64>> = (0..n)
-            .map(|i| {
-                if i < w - 1 {
-                    None
-                } else {
-                    let start = i + 1 - w;
-                    let window = &vals[start..=i];
-                    if window.iter().any(Option::is_none) {
-                        None
-                    } else {
-                        match self.function {
-                            RollingFn::Mean => Some(window_mean(window)),
-                            RollingFn::Sum => Some(window.iter().flatten().copied().sum()),
-                            // NaN values are ignored for Min and Max, matching
-                            // `ExpandingAggregator`. A window whose values are
-                            // all NaN therefore yields NaN, not the former
-                            // `INFINITY`/`NEG_INFINITY` fold seed.
-                            RollingFn::Min => window.iter().flatten().copied().reduce(f64::min),
-                            RollingFn::Max => window.iter().flatten().copied().reduce(f64::max),
-                            RollingFn::Std => Some(window_std_dev(window)),
+        let result: Vec<Option<f64>> = match self.function {
+            // NaN values are ignored for Min and Max, matching
+            // `ExpandingAggregator`. A window whose values are all NaN
+            // therefore yields NaN, not an infinite fold seed.
+            RollingFn::Min => {
+                rolling_extreme(&vals, w, f64::min, |candidate, kept| candidate < kept)
+            }
+            RollingFn::Max => {
+                rolling_extreme(&vals, w, f64::max, |candidate, kept| candidate > kept)
+            }
+            function => {
+                // The newest null at or before the current row. A window holds a
+                // null exactly when that row falls inside it, so the check is
+                // O(1) per row instead of a rescan of the whole window.
+                let mut last_null = None;
+                vals.iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        if value.is_none() {
+                            last_null = Some(i);
                         }
-                    }
-                }
-            })
-            .collect();
+                        if i + 1 < w {
+                            return None;
+                        }
+                        let start = i + 1 - w;
+                        if last_null.is_some_and(|null| null >= start) {
+                            return None;
+                        }
+                        let window = &vals[start..=i];
+                        Some(match function {
+                            RollingFn::Mean => window_mean(window),
+                            RollingFn::Sum => window.iter().flatten().copied().sum(),
+                            RollingFn::Std => window_std_dev(window),
+                            RollingFn::Min | RollingFn::Max => unreachable!("handled above"),
+                        })
+                    })
+                    .collect()
+            }
+        };
 
         let new_ca: ChunkedArray<Float64Type> = result.into_iter().collect();
         Ok(new_ca.into_series())
     }
+}
+
+/// Rolling minimum or maximum in O(n) with a monotonic deque.
+///
+/// `fold` is `f64::min` or `f64::max`, and `better(candidate, kept)` is the
+/// matching `<` or `>`.
+/// The deque holds the indices of the window's non-`NaN` values whose value
+/// can still become the extreme, best first, so each row is pushed and
+/// popped at most once. The result matches folding the window with
+/// `f64::min` or `f64::max`: `NaN` is skipped and a window holding a null
+/// yields null. Two kinds of window fall back to the fold itself, so their
+/// bits match exactly: a window of only `NaN` (the fold returns one of them,
+/// with its sign and payload), and a window whose extreme is a zero when it
+/// holds both `0.0` and `-0.0` (the fold may return either).
+fn rolling_extreme(
+    vals: &[Option<f64>],
+    w: usize,
+    fold: fn(f64, f64) -> f64,
+    better: impl Fn(f64, f64) -> bool,
+) -> Vec<Option<f64>> {
+    let mut deque = std::collections::VecDeque::with_capacity(w.min(vals.len()));
+    let mut last_null = None;
+    // Zeros of each sign inside the current window.
+    let (mut negative_zeros, mut positive_zeros) = (0usize, 0usize);
+    let zero_sign = |value: Option<f64>| match value {
+        Some(v) if v == 0.0 => Some(v.is_sign_negative()),
+        _ => None,
+    };
+
+    let mut out = Vec::with_capacity(vals.len());
+    for (i, value) in vals.iter().copied().enumerate() {
+        match value {
+            None => last_null = Some(i),
+            Some(v) if !v.is_nan() => {
+                while deque.back().is_some_and(|&j: &usize| {
+                    vals[j].is_some_and(|kept| better(v, kept) || v == kept)
+                }) {
+                    deque.pop_back();
+                }
+                deque.push_back(i);
+            }
+            Some(_) => {}
+        }
+        match zero_sign(value) {
+            Some(true) => negative_zeros += 1,
+            Some(false) => positive_zeros += 1,
+            None => {}
+        }
+        if i >= w {
+            match zero_sign(vals[i - w]) {
+                Some(true) => negative_zeros -= 1,
+                Some(false) => positive_zeros -= 1,
+                None => {}
+            }
+        }
+        if i + 1 < w {
+            out.push(None);
+            continue;
+        }
+        let start = i + 1 - w;
+        while deque.front().is_some_and(|&j| j < start) {
+            deque.pop_front();
+        }
+        if last_null.is_some_and(|null| null >= start) {
+            out.push(None);
+            continue;
+        }
+        let window = &vals[start..=i];
+        match deque.front().and_then(|&j| vals[j]) {
+            // Two signed zeros tie as the extreme, and the fold decides which
+            // one it returns.
+            Some(extreme) if extreme == 0.0 && negative_zeros > 0 && positive_zeros > 0 => {
+                out.push(window.iter().flatten().copied().reduce(fold));
+            }
+            Some(extreme) => out.push(Some(extreme)),
+            // Every value is NaN: the fold returns one of them, keeping its
+            // sign and payload.
+            None => out.push(window.iter().flatten().copied().reduce(fold)),
+        }
+    }
+    out
 }
 
 impl RollingAggregator {
@@ -226,6 +320,8 @@ impl FeatureNamesOut for RollingAggregator {
 
 #[cfg(test)]
 mod tests {
+    use proptest::strategy::Strategy as _;
+
     proptest::proptest! {
         #[test]
         fn prop_initial_window_is_null(df in crate::property_test_support::any_dataframe(1usize..2, 1usize..30), window in 2usize..30) {
@@ -234,6 +330,75 @@ mod tests {
             let out = rolling.transform(df).unwrap();
             let col = out.column(&format!("x0_mean_{window}")).unwrap().f64().unwrap();
             proptest::prop_assert!(col.iter().take(window - 1).all(|v| v.is_none()));
+        }
+
+        /// Every function matches a fold over each whole window, bit for bit,
+        /// on values with many ties, `NaN`, nulls and both signed zeros.
+        #[test]
+        fn prop_matches_whole_window_fold(
+            vals in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::sample::select(vec![
+                        0.0,
+                        -0.0,
+                        1.0,
+                        -1.0,
+                        2.5,
+                        f64::NAN,
+                        -f64::NAN,
+                        f64::from_bits(0x7FF8_0000_0000_00AB),
+                    ])
+                    .prop_map(Some),
+                    (-4i8..4).prop_map(|v| Some(f64::from(v))),
+                    proptest::strategy::Just(None),
+                ],
+                1..80,
+            ),
+            window in 2usize..12,
+        ) {
+            for (function, name) in [
+                (RollingFn::Mean, "mean"),
+                (RollingFn::Std, "std"),
+                (RollingFn::Min, "min"),
+                (RollingFn::Max, "max"),
+                (RollingFn::Sum, "sum"),
+            ] {
+                let df = DataFrame::new(
+                    vals.len(),
+                    vec![Column::from(Series::new("x".into(), &vals))],
+                )
+                .unwrap();
+                let mut rolling = RollingAggregator::new(&["x"], window, function);
+                rolling.fit(df.clone()).unwrap();
+                let out = rolling.transform(df).unwrap();
+                let got: Vec<Option<u64>> = out
+                    .column(&format!("x_{name}_{window}"))
+                    .unwrap()
+                    .f64()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.map(f64::to_bits))
+                    .collect();
+                let expected: Vec<Option<u64>> = (0..vals.len())
+                    .map(|i| {
+                        let start = (i + 1).checked_sub(window)?;
+                        let w = &vals[start..=i];
+                        if w.iter().any(Option::is_none) {
+                            return None;
+                        }
+                        let values = w.iter().flatten().copied();
+                        let value: f64 = match function {
+                            RollingFn::Mean => window_mean(w),
+                            RollingFn::Std => window_std_dev(w),
+                            RollingFn::Sum => values.sum(),
+                            RollingFn::Min => values.reduce(f64::min).unwrap(),
+                            RollingFn::Max => values.reduce(f64::max).unwrap(),
+                        };
+                        Some(value.to_bits())
+                    })
+                    .collect();
+                proptest::prop_assert_eq!(got, expected, "function {}", name);
+            }
         }
     }
 
