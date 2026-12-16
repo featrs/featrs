@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use polars::prelude::{
-    ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
+    ChunkApply, ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
 };
 
 use crate::traits::{Error, Result};
@@ -190,7 +190,49 @@ pub fn replace_f64_column<F>(
 where
     F: Fn(f64) -> f64,
 {
-    replace_f64_column_opt(df, name, who, op, move |v| Some(f(v)))
+    let ca = f64_column(df, name, who, op)?;
+    // `f` never yields a null, so map the value buffers and reuse the input's
+    // validity instead of rebuilding a nullable array element by element.
+    // Null slots hold arbitrary values that `f` also sees, but their results
+    // stay masked, and every caller's `f` is plain arithmetic that cannot
+    // panic.
+    let mapped = ca.apply_values(&f);
+    replace_column(df, name, who, op, mapped)
+}
+
+/// The named `Float64` column of `df`, with the shared not-found and dtype
+/// errors of [`replace_f64_column`] and [`replace_f64_column_opt`].
+fn f64_column<'a>(
+    df: &'a DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+) -> Result<&'a ChunkedArray<Float64Type>> {
+    let s = df
+        .column(name)
+        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
+    s.f64().map_err(|_| {
+        Error::InvalidInput(format!(
+            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
+            s.dtype()
+        ))
+    })
+}
+
+/// Replace the named column of `df` with `mapped`.
+fn replace_column(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    mapped: ChunkedArray<Float64Type>,
+) -> Result<()> {
+    df.replace(name, mapped.into_series().into()).map_err(|e| {
+        Error::Computation(format!(
+            "{who}.{op}: failed to replace column '{name}'. {e}"
+        ))
+    })?;
+    Ok(())
 }
 
 /// Apply a per-element optional f64 transform to a single named column of `df`,
@@ -211,22 +253,9 @@ pub fn replace_f64_column_opt<F>(
 where
     F: Fn(f64) -> Option<f64>,
 {
-    let s = df
-        .column(name)
-        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
-    let ca = s.f64().map_err(|_| {
-        Error::InvalidInput(format!(
-            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
-            s.dtype()
-        ))
-    })?;
+    let ca = f64_column(df, name, who, op)?;
     let mapped: ChunkedArray<Float64Type> = ca.iter().map(|opt| opt.and_then(&f)).collect();
-    df.replace(name, mapped.into_series().into()).map_err(|e| {
-        Error::Computation(format!(
-            "{who}.{op}: failed to replace column '{name}'. {e}"
-        ))
-    })?;
-    Ok(())
+    replace_column(df, name, who, op, mapped)
 }
 
 /// Raise every non-null `f64` element of `s` to the integer power `exp`.
