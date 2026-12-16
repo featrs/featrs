@@ -224,10 +224,6 @@ fn catalog() -> Vec<Case> {
 /// plus `f64::MAX`, when the generated cells happen to be finite).
 fn known_gap(case: &str, frame: &str) -> bool {
     match (case, frame) {
-        // Known gap: PolynomialFeatures squares and products of |x| above ~1.3e154 overflow to ±inf.
-        ("PolynomialFeatures", "huge" | "any_magnitude" | "wild") => true,
-        // Known gap: InteractionFeatures products of |x| above ~1.3e154 overflow to ±inf.
-        ("InteractionFeatures", "huge" | "any_magnitude" | "wild") => true,
         // Known gap: EWMA(Var) of values ~1e300 overflows to +inf.
         ("EWMA(Var)", "huge" | "any_magnitude" | "wild") => true,
         // Known gap: RatioFeatures divides a huge numerator by a tiny denominator and overflows to ±inf.

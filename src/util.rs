@@ -275,6 +275,71 @@ pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
     Ok(result.into_series())
 }
 
+/// Return `Error::InvalidInput` when a generated term is not finite at a row
+/// where every factor it was computed from is finite: the power or product
+/// overflowed `f64` (#554).
+///
+/// `term` is the computed column and `factors` the input columns it came
+/// from; `who` names the transformer and `term_name` the generated column.
+/// The common case costs one branch-free pass over the term's value buffer;
+/// rows are compared with their factors only when that pass finds a
+/// non-finite value. Nulls, and non-finite input that the term carries
+/// through, are left as they are.
+pub(crate) fn check_term_finite(
+    term: &Series,
+    factors: &[&Series],
+    who: &str,
+    term_name: &str,
+) -> Result<()> {
+    let ca = term.f64().map_err(|e| {
+        Error::Computation(format!(
+            "{who}: expected an f64 term for '{term_name}'. {e}"
+        ))
+    })?;
+    let any_non_finite = ca.downcast_iter().any(|arr| {
+        arr.values()
+            .as_slice()
+            .iter()
+            .fold(false, |acc, v| acc | !v.is_finite())
+    });
+    if !any_non_finite {
+        return Ok(());
+    }
+    let factor_cas = factors
+        .iter()
+        .map(|f| {
+            f.f64().map_err(|e| {
+                Error::Computation(format!(
+                    "{who}: expected f64 series for column '{}'. {e}",
+                    f.name()
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (row, value) in ca.iter().enumerate() {
+        let Some(value) = value else { continue };
+        if value.is_finite() {
+            continue;
+        }
+        let inputs: Option<Vec<f64>> = factor_cas.iter().map(|f| f.get(row)).collect();
+        let Some(inputs) = inputs else { continue };
+        if inputs.iter().all(|v| v.is_finite()) {
+            let named: Vec<String> = factors
+                .iter()
+                .zip(&inputs)
+                .map(|(f, v)| format!("'{}' = {v:e}", f.name()))
+                .collect();
+            return Err(Error::InvalidInput(format!(
+                "{who}.transform: term '{term_name}' overflows at row {row}: \
+                 finite input ({}) gives {value}, which is outside the f64 range. \
+                 Scale the input columns down before generating features.",
+                named.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Element-wise product of two `f64` series.
 ///
 /// `who` names the calling transformer for error context. The returned

@@ -38,8 +38,8 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, numeric_f64_columns,
-    pair_count, series_mul,
+    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, check_term_finite,
+    numeric_f64_columns, pair_count, series_mul,
 };
 use polars::prelude::*;
 
@@ -354,6 +354,7 @@ impl Transform<DataFrame> for InteractionFeatures {
                 .clone();
 
             let product = series_mul(&s_i, &s_j, who)?;
+            check_term_finite(&product, &[&s_i, &s_j], who, out_name.as_str())?;
 
             let mut product = product;
             product.rename(out_name.as_str().into());
@@ -858,5 +859,45 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("1000405 terms"), "{msg}");
         assert!(msg.contains("max_terms budget of 1000000"), "{msg}");
+    }
+
+    /// Regression for #554: a finite product that overflows is refused with
+    /// the generated column and both inputs named.
+    #[test]
+    fn test_interaction_overflow_is_rejected() {
+        let a = Column::from(Series::new("a".into(), &[2e154_f64, 3e154]));
+        let b = Column::from(Series::new("b".into(), &[2e154_f64, 3e154]));
+        let df = DataFrame::new(2, vec![a, b]).unwrap();
+        let mut xf = InteractionFeatures::new();
+        xf.fit(df.clone()).unwrap();
+        match xf.transform(df) {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains("'a_x_b'"), "names the term: {msg}");
+                assert!(msg.contains("'a' = 2e154"), "{msg}");
+                assert!(msg.contains("'b' = 2e154"), "{msg}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    /// Infinite or NaN input still multiplies through as before.
+    #[test]
+    fn test_interaction_non_finite_input_passes_through() {
+        let a = Column::from(Series::new("a".into(), &[f64::INFINITY, f64::NAN, 1e150]));
+        let b = Column::from(Series::new("b".into(), &[2.0_f64, 2.0, 1e150]));
+        let df = DataFrame::new(3, vec![a, b]).unwrap();
+        let mut xf = InteractionFeatures::new();
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+        let p: Vec<f64> = out
+            .column("a_x_b")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+        assert_eq!(p[0], f64::INFINITY);
+        assert!(p[1].is_nan());
+        assert!(p[2].is_finite() && p[2] > 9.9e299, "got {}", p[2]);
     }
 }
