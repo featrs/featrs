@@ -612,17 +612,24 @@ fn mean_and_spread(vals: &[f64]) -> (f64, f64, f64) {
     }
     // Finite values that overflow are non-zero, so the scale is positive.
     let scale = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-    let scaled_mean = vals.iter().map(|v| v / scale).sum::<f64>() / n;
-    let scaled_variance = vals
+    // Keep a finite direct mean: recomputing it at the reduced scale would
+    // drop contributions far below `scale` (e.g. the 1e-16 in
+    // `[1e308, -1e308, 1e-16]`).
+    let (mean, scaled_mean) = if mean.is_finite() {
+        (mean, mean / scale)
+    } else {
+        let scaled_mean = vals.iter().map(|v| v / scale).sum::<f64>() / n;
+        (scaled_mean * scale, scaled_mean)
+    };
+    // The scaled values lie in [-1, 1], so their variance is at most 1. Cap
+    // the rounding excess, or the rescaled standard deviation could overflow.
+    let scaled_variance = (vals
         .iter()
         .map(|v| (v / scale - scaled_mean).powi(2))
         .sum::<f64>()
-        / n;
-    (
-        scaled_mean * scale,
-        variance,
-        scaled_variance.sqrt() * scale,
-    )
+        / n)
+        .min(1.0);
+    (mean, variance, scaled_variance.sqrt() * scale)
 }
 
 /// Mean, spread and standardized moments of the finite values.
@@ -1964,6 +1971,35 @@ mod tests {
             })
             .collect();
         assert_eq!(scalers, ["MaxAbsScaler"]);
+    }
+
+    /// Only the variance overflows here, so the exact direct mean is kept
+    /// rather than recomputed at a scale that loses the `1e-16`.
+    #[test]
+    fn test_finite_direct_mean_is_kept_when_only_variance_overflows() {
+        let vals = [1e308_f64, -1e308, 1e-16];
+        let direct = vals.iter().sum::<f64>() / 3.0;
+        assert!(direct > 0.0);
+        let r = report(&df(vec![col("x", &vals)]));
+        let stats = column(&r, "x").statistics.as_ref().unwrap();
+        assert_eq!(stats.mean, direct);
+        assert!(stats.std.is_finite());
+    }
+
+    /// Rounding can push the scaled variance of values at `±f64::MAX` past 1;
+    /// the cap keeps the rescaled standard deviation finite.
+    #[test]
+    fn test_scaled_std_at_f64_max_stays_finite() {
+        let mut vals = vec![f64::MAX; 500_001];
+        vals.extend(std::iter::repeat_n(-f64::MAX, 499_999));
+        let r = report(&df(vec![col("x", &vals)]));
+        let stats = column(&r, "x").statistics.as_ref().unwrap();
+        assert!(
+            stats.std.is_finite() && stats.std <= f64::MAX,
+            "{}",
+            stats.std
+        );
+        assert!(stats.mean.is_finite());
     }
 
     #[test]
