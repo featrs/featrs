@@ -43,7 +43,8 @@ def render(path: Path) -> str:
         "Polars frame; scikit-learn takes the same data as a NumPy array. *featrs (NumPy)* "
         "is featrs given that NumPy array, so it includes the conversion in and out. "
         "Speed-up columns are *other / featrs* on Polars input (above 1 means featrs is "
-        "faster). Peak memory is the growth of peak RSS during one fit + transform, in MiB.",
+        "faster). Peak memory is the growth of peak RSS (peak working set on Windows) "
+        "during one fit + transform, in MiB.",
         "",
         "| workload | rows | features | data | featrs fit | sklearn fit | polars fit "
         "| featrs transform | sklearn transform | polars transform "

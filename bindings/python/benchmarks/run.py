@@ -23,7 +23,8 @@ Measured separately, per (workload, rows, features, distribution):
   (``featrs._featrs._echo``) and the NumPy/pandas <-> Polars conversions the
   Python layer does for non-Polars input.
 
-Peak memory uses ``resource.getrusage`` and is only reported on Linux/macOS.
+Peak memory uses ``resource.getrusage`` on Linux/macOS and the process's peak
+working set (``psutil``) on Windows.
 """
 
 from __future__ import annotations
@@ -52,8 +53,12 @@ THREAD_VARS = (
 def _peak_rss_bytes() -> int | None:
     try:
         import resource
-    except ImportError:  # pragma: no cover - Windows
-        return None
+    except ImportError:  # Windows: the peak working set is the equivalent.
+        try:
+            import psutil
+        except ImportError:
+            return None
+        return int(psutil.Process().memory_info().peak_wset)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # Linux reports KiB, macOS bytes.
     return int(peak if sys.platform == "darwin" else peak * 1024)
@@ -138,21 +143,56 @@ def worker(args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
+#: Workers above this resident memory are stopped (--max-rss-gib).
+MAX_RSS_BYTES = 8 * 2**30
+
+
 def _spawn(cli: list[str], threads: int) -> dict[str, Any]:
     env = dict(os.environ)
     n = str(threads if threads > 0 else os.cpu_count() or 1)
     for var in THREAD_VARS:
         env[var] = n
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [sys.executable, __file__, "--worker", *cli],
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        check=False,
     )
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            rss = _rss_bytes(proc.pid)
+            if rss is not None and rss > MAX_RSS_BYTES:
+                # A worker that would exhaust the machine's memory is stopped
+                # (and reported) instead of taking the host down with it.
+                proc.kill()
+                proc.communicate()
+                return {"error": f"stopped: RSS passed {MAX_RSS_BYTES / 2**30:.1f} GiB"}
     if proc.returncode != 0:
-        return {"error": proc.stderr.strip().splitlines()[-1] if proc.stderr else "failed"}
-    return json.loads(proc.stdout.strip().splitlines()[-1])  # type: ignore[no-any-return]
+        return {"error": stderr.strip().splitlines()[-1] if stderr else "failed"}
+    return json.loads(stdout.strip().splitlines()[-1])  # type: ignore[no-any-return]
+
+
+def _rss_bytes(pid: int) -> int | None:
+    """Current resident set size of ``pid`` (``/proc``, else ``psutil``)."""
+    if not os.path.exists("/proc"):
+        try:
+            import psutil
+
+            return int(psutil.Process(pid).memory_info().rss)
+        except Exception:  # psutil missing, or the process just exited
+            return None
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
 
 
 def _environment(threads: int) -> dict[str, Any]:
@@ -203,7 +243,15 @@ def main() -> None:
     p.add_argument("--budget", type=float, default=3.0, help="seconds per timing loop")
     p.add_argument("--no-memory", action="store_true")
     p.add_argument("--out", type=Path, default=HERE / "results.json")
+    p.add_argument(
+        "--max-rss-gib",
+        type=float,
+        default=8.0,
+        help="stop (and report) a worker whose resident memory passes this",
+    )
     args = p.parse_args()
+    global MAX_RSS_BYTES
+    MAX_RSS_BYTES = int(args.max_rss_gib * 2**30)
 
     if args.worker:
         print(json.dumps(worker(args)))
@@ -242,7 +290,7 @@ def main() -> None:
                         "missing": missing,
                         "timing": _spawn(cli, args.threads),
                     }
-                    if not args.no_memory and sys.platform != "win32":
+                    if not args.no_memory:
                         entry["peak_memory"] = {
                             impl: _spawn([*cli, "--mode=memory", f"--impl={impl}"], args.threads)
                             for impl in ("featrs", "sklearn", "polars")

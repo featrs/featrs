@@ -133,8 +133,11 @@ def _pl_l2_normalize() -> Impl:
         return None
 
     def transform(_: None, df: pl.DataFrame) -> pl.DataFrame:
-        norm = pl.sum_horizontal([pl.col(c) ** 2 for c in df.columns]).sqrt()
-        return df.with_columns([pl.col(c) / norm for c in df.columns])
+        # Compute the row norms once. Writing `pl.col(c) / norm_expr` per
+        # column re-evaluates the norm for every column, which made this
+        # baseline both slow and, at 16 threads, exhaust memory.
+        norm = df.select(pl.sum_horizontal(pl.all() ** 2).sqrt()).to_series()
+        return df.select(pl.all() / pl.lit(norm))
 
     return Impl(fit, transform)
 
