@@ -50,12 +50,14 @@ pip install "featrs[all]"          # everything above
 ```
 
 Wheels are built for CPython 3.11 and newer (one abi3 wheel per platform) on
-Linux (x86_64, aarch64), macOS (Apple silicon, Intel) and Windows (x64).
-Elsewhere pip builds from source, which needs Rust 1.91 or newer.
+Linux (x86_64 and aarch64, glibc 2.28 or newer), macOS (Apple silicon,
+Intel) and Windows (x64). Elsewhere, including Alpine and other musl-based
+Linux, pip builds from source, which needs Rust 1.91 or newer.
 
 - **Inputs and outputs:** Polars, pandas or NumPy in; the same container
-  type out by default, or choose with `set_output`. Column names, dtypes and
-  nulls are kept.
+  type out by default, or choose with `set_output`. Polars and pandas keep
+  column names, nulls and the dtypes of the columns a transformer does not
+  change. NumPy input is converted to float64.
 - **Speed at the boundary:** a Polars frame crosses into Rust without a
   copy (about 0.03-0.2 ms at any row count). NumPy and pandas input is
   converted first. Rust releases the GIL while it computes, so other Python
@@ -64,7 +66,8 @@ Elsewhere pip builds from source, which needs Rust 1.91 or newer.
   `ColumnTransformer`, cross-validation, `get_feature_names_out` and
   `check_estimator`.
 - **Pickling:** fitted transformers pickle, and load in the same featrs
-  version.
+  version. The exceptions are fitted `AutoScaler`, `AutoImputer` and
+  `AutoTypeDetector`, which raise `SerializationError`.
 - **Errors:** Rust errors become Python exceptions (subclasses of
   `featrs.exceptions.FeatrsError`); a Rust panic becomes
   `featrs.exceptions.InternalError` instead of crashing the interpreter.
@@ -94,16 +97,17 @@ flowchart LR
 
 **Differences from scikit-learn** worth knowing before switching:
 `SimpleImputer` and `AutoImputer` only fill columns that had missing values
-at `fit`; `NaN` in a Polars float column is a value, not a missing value
-(in NumPy and pandas input it is treated as missing); and numeric
-transformers act on `Float64` columns, passing other columns through.
+at `fit`; `NaN` in a Polars float column stays `NaN` rather than becoming
+null (in NumPy and pandas input it becomes null), and only the imputers
+fill it; and numeric transformers act on `Float64` columns, passing other
+columns through, but reject a frame that has no `Float64` column at all.
 
 **Benchmarks** (Ryzen 7 7700X, 10k-1M rows, full results in
 [`bindings/python/benchmarks/RESULTS.md`](bindings/python/benchmarks/RESULTS.md)):
 `fit` is usually faster than scikit-learn (scalers 1.0-5.3x,
 `QuantileTransformer` 1.8-4.1x), and `transform` is usually slower
-(scalers 0.3-0.8x), except `QuantileTransformer` and `PowerTransformer`,
-which transform faster. Hand-written Polars expressions are faster than
+(scalers 0.3-0.8x). `QuantileTransformer` transforms faster (1.7-2.4x)
+and `PowerTransformer` is 0.8-2.0x, faster on most shapes measured. Hand-written Polars expressions are faster than
 featrs for the same computation.
 
 [`docs/python.md`](docs/python.md) is the full guide: data conversion and

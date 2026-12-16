@@ -71,8 +71,8 @@ transform is a no-op there.
 - **Transform is usually slower.** The scalers transform at 0.3-0.8x of
   scikit-learn's speed (at 1M x 64: ~335 ms vs ~210 ms), Normalizer at
   0.15-0.23x single-threaded, OneHotEncoder at 0.6-0.7x. Faster:
-  QuantileTransformer (1.7-2.4x), PowerTransformer (0.8-2.0x, faster from
-  100k rows), SimpleImputer with nulls (0.9-1.5x), and VarianceThreshold, whose transform is a
+  QuantileTransformer (1.7-2.4x), PowerTransformer (0.8-2.0x; slower only on normal
+  data at 100k rows), SimpleImputer with nulls (0.9-1.5x), and VarianceThreshold, whose transform is a
   zero-copy column selection (Polars input) where scikit-learn copies.
 - **Memory.** At 1M rows featrs's peak is at most 2% above scikit-learn's
   (the scalers: 449 vs 440 MiB) and often far below (SimpleImputer 1M x 64:
