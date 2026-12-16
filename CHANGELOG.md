@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   underflows to `0.0` is still kept at the default threshold. When no feature
   passes, `fit` and `finalize_fit` return `Error::InvalidInput` as before, so
   the default threshold now errors on a frame of constant columns.
+- `AutoPipeline::fit` applies `max_output_cells` only to the encoders in the
+  fitted plan (#621). A high-cardinality column that is target-encoded is no
+  longer rejected over the rows x `hash_buckets` of a hasher the plan does not
+  use. When the plan does hash, the hasher's budget error at `fit` now returns
+  `Error::InvalidInput`, like the one-hot budget error, instead of
+  `Error::Computation`.
 
 ## [0.7.0] - 2026-12-14
 

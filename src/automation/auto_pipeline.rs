@@ -429,11 +429,12 @@ impl AutoPipeline {
     /// [`DEFAULT_MAX_OUTPUT_CELLS`]).
     ///
     /// The internal [`OneHotEncoder`] rejects an output of more than `n` cells
-    /// (rows times one-hot columns) before allocating it, and the internal
-    /// [`FeatureHasher`] rejects more than `n` cells (rows times hash buckets),
-    /// at fit as well as at transform. The pipeline reports a one-hot budget
-    /// error as [`Error::InvalidInput`] and a hasher budget error at fit as
-    /// [`Error::Computation`], each with the original message.
+    /// (rows times one-hot columns) at transform, before allocating it, and the
+    /// internal [`FeatureHasher`] rejects more than `n` cells (rows times hash
+    /// buckets) at fit as well as at transform. Both errors are reported as
+    /// [`Error::InvalidInput`] with the original message. The budget applies
+    /// only to the encoders in the fitted plan, so a target-encoded column is
+    /// not checked against `hash_buckets`.
     ///
     /// The budget is baked into the assembled encoder when [`fit`](Fit::fit)
     /// runs. Changing it after a successful fit clears the fitted plan, so
@@ -712,10 +713,16 @@ impl AutoPipeline {
         } else {
             planned.clone()
         };
+        // The detector is used only to classify columns, which does not depend
+        // on its bucket count or budget. The assembled encoders enforce
+        // `hash_buckets` and `max_output_cells` on the outputs the plan
+        // actually produces, so a target-encoded column is not rejected over a
+        // hasher it never uses. Fitting the detector's encoders allocates no
+        // output.
         let mut detector = AutoTypeDetector::new()
             .cat_threshold(config.cat_threshold)
-            .hash_buckets(config.hash_buckets)
-            .max_output_cells(self.max_output_cells);
+            .hash_buckets(1)
+            .max_output_cells(usize::MAX);
         detector.fit(detection_frame)?;
         let detected: HashMap<String, ColumnType> = detector
             .column_types()
@@ -1442,7 +1449,7 @@ mod tests {
             .max_output_cells(11)
             .fit(x.clone())
             .unwrap_err();
-        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert!(
             err.to_string().contains("max_output_cells budget of 11"),
             "{err}"
@@ -1451,6 +1458,31 @@ mod tests {
         let mut exact = AutoPipeline::new(config).max_output_cells(12);
         exact.fit(x.clone()).unwrap();
         assert_eq!(exact.transform(x).unwrap().width(), 3);
+    }
+
+    /// #621: a target-encoded column is not checked against a hasher budget,
+    /// because the plan builds no hasher for it.
+    #[test]
+    fn target_encoded_column_ignores_the_hasher_budget() {
+        // 4 distinct values over cat_threshold(2) with a binary target are
+        // target-encoded: 4 rows x 1 column, though 4 x 3 buckets = 12 > 11.
+        let x = frame(vec![
+            str_column("user", &["a", "b", "c", "d"]),
+            Column::new("y".into(), &[0i64, 1, 0, 1]),
+        ]);
+        let config = AutoPipelineConfig::default()
+            .target("y")
+            .cat_threshold(2)
+            .hash_buckets(3);
+        let mut pipeline = AutoPipeline::new(config.clone()).max_output_cells(11);
+        pipeline.fit(x.clone()).unwrap();
+        let out = pipeline.transform(x.clone()).unwrap();
+        assert_eq!(out.get_column_names(), ["user"]);
+
+        // A bucket count too large to allocate is not checked either.
+        let mut huge = AutoPipeline::new(config.hash_buckets(usize::MAX)).max_output_cells(11);
+        huge.fit(x.clone()).unwrap();
+        assert_eq!(huge.transform(x).unwrap().get_column_names(), ["user"]);
     }
 
     /// #404: the pipeline forwards its one-hot budget to the automatic encoder,
