@@ -135,10 +135,11 @@ impl RollingAggregator {
 /// The deque holds the indices of the window's non-`NaN` values whose value
 /// can still become the extreme, best first, so each row is pushed and
 /// popped at most once. The result matches folding the window with
-/// `f64::min` or `f64::max`: `NaN` is skipped, a window of only `NaN` yields
-/// `NaN`, and a window holding a null yields null. The fold may return
-/// either zero when a window holds both `0.0` and `-0.0` as its extreme, so
-/// such a window falls back to the fold itself and keeps its exact sign.
+/// `f64::min` or `f64::max`: `NaN` is skipped and a window holding a null
+/// yields null. Two kinds of window fall back to the fold itself, so their
+/// bits match exactly: a window of only `NaN` (the fold returns one of them,
+/// with its sign and payload), and a window whose extreme is a zero when it
+/// holds both `0.0` and `-0.0` (the fold may return either).
 fn rolling_extreme(
     vals: &[Option<f64>],
     w: usize,
@@ -192,15 +193,17 @@ fn rolling_extreme(
             out.push(None);
             continue;
         }
-        let extreme = match deque.front() {
-            // Every value in the window is NaN.
-            None => f64::NAN,
-            Some(&j) => vals[j].unwrap_or(f64::NAN),
-        };
-        if extreme == 0.0 && negative_zeros > 0 && positive_zeros > 0 {
-            out.push(vals[start..=i].iter().flatten().copied().reduce(fold));
-        } else {
-            out.push(Some(extreme));
+        let window = &vals[start..=i];
+        match deque.front().and_then(|&j| vals[j]) {
+            // Two signed zeros tie as the extreme, and the fold decides which
+            // one it returns.
+            Some(extreme) if extreme == 0.0 && negative_zeros > 0 && positive_zeros > 0 => {
+                out.push(window.iter().flatten().copied().reduce(fold));
+            }
+            Some(extreme) => out.push(Some(extreme)),
+            // Every value is NaN: the fold returns one of them, keeping its
+            // sign and payload.
+            None => out.push(window.iter().flatten().copied().reduce(fold)),
         }
     }
     out
@@ -335,7 +338,17 @@ mod tests {
         fn prop_matches_whole_window_fold(
             vals in proptest::collection::vec(
                 proptest::prop_oneof![
-                    proptest::sample::select(vec![0.0, -0.0, 1.0, -1.0, 2.5, f64::NAN]).prop_map(Some),
+                    proptest::sample::select(vec![
+                        0.0,
+                        -0.0,
+                        1.0,
+                        -1.0,
+                        2.5,
+                        f64::NAN,
+                        -f64::NAN,
+                        f64::from_bits(0x7FF8_0000_0000_00AB),
+                    ])
+                    .prop_map(Some),
                     (-4i8..4).prop_map(|v| Some(f64::from(v))),
                     proptest::strategy::Just(None),
                 ],
