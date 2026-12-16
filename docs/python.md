@@ -37,9 +37,6 @@ x86_64 and aarch64), macOS (arm64 and x86_64) and Windows (x64). On other
 platforms pip builds from the source distribution, which needs a Rust
 toolchain (1.91 or newer) and a C compiler.
 
-> No release has been published to PyPI yet. Until one is, install from a
-> checkout as described in [Building and testing locally](#building-and-testing-locally).
-
 ## Quick start
 
 ```python
