@@ -234,8 +234,6 @@ fn known_gap(case: &str, frame: &str) -> bool {
         ("RatioFeatures", "any_magnitude" | "wild") => true,
         // Known gap: Difference(PctChange) divides a huge change by a tiny previous value and overflows to ±inf.
         ("Difference(PctChange)", "any_magnitude" | "wild") => true,
-        // Known gap: RobustScaler divides an outlier near 1e308 by a tiny IQR and overflows to ±inf.
-        ("RobustScaler", "any_magnitude" | "wild") => true,
         // Known gap: Rolling(Sum), Expanding(Sum) and Difference(Diff) of values near f64::MAX overflow to ±inf.
         ("Rolling(Sum)" | "Expanding(Sum)" | "Difference(Diff)", "any_magnitude" | "wild") => true,
         _ => false,

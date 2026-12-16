@@ -235,6 +235,60 @@ fn replace_column(
     Ok(())
 }
 
+/// Like [`replace_f64_column`], but refuses to turn finite input into `±inf`.
+///
+/// Scalers use this in `transform`: a finite value divided by a small fitted
+/// scale can pass `f64::MAX` and come back as `±inf`. Rather than return that
+/// silently, this returns `Error::InvalidInput` naming the column and the
+/// first offending value, and leaves `df` unchanged. Non-finite input (NaN,
+/// `±inf`) still passes through as before, and so does a NaN result (for
+/// example from parameters fitted on `±inf` input, which is the input policy's
+/// concern rather than an overflow); nulls stay null.
+pub fn replace_f64_column_finite<F>(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    f: F,
+) -> Result<()>
+where
+    F: Fn(f64) -> f64,
+{
+    let s = df
+        .column(name)
+        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
+    let ca = s.f64().map_err(|_| {
+        Error::InvalidInput(format!(
+            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
+            s.dtype()
+        ))
+    })?;
+    let mapped = ca
+        .iter()
+        .map(|opt| match opt {
+            Some(v) => {
+                let r = f(v);
+                if v.is_finite() && r.is_infinite() {
+                    Err(Error::InvalidInput(format!(
+                        "{who}.{op}: column '{name}': finite value {v:e} becomes {r} \
+                         when scaled with the fitted parameters (the result is outside \
+                         the f64 range)"
+                    )))
+                } else {
+                    Ok(Some(r))
+                }
+            }
+            None => Ok(None),
+        })
+        .collect::<Result<ChunkedArray<Float64Type>>>()?;
+    df.replace(name, mapped.into_series().into()).map_err(|e| {
+        Error::Computation(format!(
+            "{who}.{op}: failed to replace column '{name}'. {e}"
+        ))
+    })?;
+    Ok(())
+}
+
 /// Apply a per-element optional f64 transform to a single named column of `df`,
 /// replacing the column in place.
 ///

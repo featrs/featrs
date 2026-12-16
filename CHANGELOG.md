@@ -70,6 +70,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Error::InvalidInput`, like the one-hot budget error, instead of
   `Error::Computation`.
 
+### Fixed
+
+- `StandardScaler`, `MinMaxScaler`, `RobustScaler` and `MaxAbsScaler`
+  `transform` return `Error::InvalidInput` naming the column when a finite
+  value would come out as `±inf`, instead of returning `inf`. This happened
+  with `RobustScaler::fit_transform` on a tight cluster plus one extreme
+  outlier, and with the other scalers on unseen data far outside a tiny fitted
+  scale. Non-finite input still passes through unchanged (#557).
+
 ## [0.7.0] - 2026-12-14
 
 **Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)
