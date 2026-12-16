@@ -374,14 +374,14 @@ mod tests {
                             return None;
                         }
                         let values = w.iter().flatten().copied();
-                        Some(match function {
+                        let value: f64 = match function {
                             RollingFn::Mean => window_mean(w),
                             RollingFn::Std => window_std_dev(w),
                             RollingFn::Sum => values.sum(),
                             RollingFn::Min => values.reduce(f64::min).unwrap(),
                             RollingFn::Max => values.reduce(f64::max).unwrap(),
-                        })
-                        .map(f64::to_bits)
+                        };
+                        Some(value.to_bits())
                     })
                     .collect();
                 proptest::prop_assert_eq!(got, expected, "function {}", name);
