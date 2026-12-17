@@ -275,6 +275,145 @@ pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
     Ok(result.into_series())
 }
 
+/// Return `Error::InvalidInput` when a generated term is not finite at a row
+/// where every factor it was computed from is finite: the power or product
+/// overflowed `f64` (#554).
+///
+/// `term` is the computed column and `factors` the input columns it came
+/// from; `who` names the transformer and `term_name` the generated column.
+/// The common case costs one branch-free pass over the term's value buffer.
+/// When that pass finds a non-finite value, rows are ruled out on the raw
+/// value buffers, chunk by chunk, and only a candidate row is checked
+/// against the validity masks, so NaN or inf input that the term carries
+/// through stays cheap.
+/// Nulls, and non-finite input that the term carries through, are left as
+/// they are.
+pub(crate) fn check_term_finite(
+    term: &Series,
+    factors: &[&Series],
+    who: &str,
+    term_name: &str,
+) -> Result<()> {
+    let ca = term.f64().map_err(|e| {
+        Error::Computation(format!(
+            "{who}: expected an f64 term for '{term_name}'. {e}"
+        ))
+    })?;
+    // A value is not finite when its exponent bits are all ones; adding one
+    // to that exponent carries into the sign bit. Integer-only, so it
+    // vectorizes on every target.
+    const EXP: u64 = 0x7ff0_0000_0000_0000;
+    let any_non_finite = ca.downcast_iter().any(|arr| {
+        let carry = arr
+            .values()
+            .as_slice()
+            .iter()
+            .fold(0u64, |acc, v| acc | ((v.to_bits() & EXP) + (1 << 52)));
+        carry >> 63 != 0
+    });
+    if !any_non_finite {
+        return Ok(());
+    }
+    let factor_cas = factors
+        .iter()
+        .map(|f| {
+            f.f64().map_err(|e| {
+                Error::Computation(format!(
+                    "{who}: expected f64 series for column '{}'. {e}",
+                    f.name()
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let hit = first_overflow_row(ca, &factor_cas);
+    let Some(row) = hit else { return Ok(()) };
+    let value = ca.get(row).unwrap_or(f64::NAN);
+    let mut named: Vec<String> = Vec::with_capacity(factors.len());
+    for (f, fca) in factors.iter().zip(&factor_cas) {
+        let entry = format!("'{}' = {:e}", f.name(), fca.get(row).unwrap_or(f64::NAN));
+        if !named.contains(&entry) {
+            named.push(entry);
+        }
+    }
+    Err(Error::InvalidInput(format!(
+        "{who}.transform: term '{term_name}' overflows at row {row}: \
+         finite input ({}) gives {value}, which is outside the f64 range. \
+         Scale the input columns down before generating features.",
+        named.join(", ")
+    )))
+}
+
+/// The first row where `term` is not finite while every factor is finite,
+/// with the term and all factors non-null.
+///
+/// Walks the arrays in segments where no chunk boundary falls, so each
+/// segment compares plain value slices; a row is checked against the
+/// validity masks only when its raw values already match. Chunk boundaries
+/// may differ between the term and the factors (a frame concatenated
+/// without rechunking).
+fn first_overflow_row(
+    term: &ChunkedArray<Float64Type>,
+    factors: &[&ChunkedArray<Float64Type>],
+) -> Option<usize> {
+    struct Cursor<'a> {
+        chunks: Vec<&'a [f64]>,
+        chunk: usize,
+        offset: usize,
+    }
+    impl<'a> Cursor<'a> {
+        fn new(ca: &'a ChunkedArray<Float64Type>) -> Self {
+            let chunks = ca.downcast_iter().map(|a| a.values().as_slice()).collect();
+            Cursor {
+                chunks,
+                chunk: 0,
+                offset: 0,
+            }
+        }
+        /// The rest of the current chunk, skipping empty chunks.
+        fn rest(&mut self) -> &'a [f64] {
+            while self.chunk < self.chunks.len() && self.offset == self.chunks[self.chunk].len() {
+                self.chunk += 1;
+                self.offset = 0;
+            }
+            self.chunks
+                .get(self.chunk)
+                .map_or(&[], |c| &c[self.offset..])
+        }
+    }
+    if factors.iter().any(|f| f.len() != term.len()) {
+        return None;
+    }
+    let mut cursors: Vec<Cursor> = std::iter::once(term)
+        .chain(factors.iter().copied())
+        .map(Cursor::new)
+        .collect();
+    let mut slices: Vec<&[f64]> = Vec::with_capacity(cursors.len());
+    let mut row = 0;
+    while row < term.len() {
+        slices.clear();
+        slices.extend(cursors.iter_mut().map(Cursor::rest));
+        let seg = slices.iter().map(|s| s.len()).min().unwrap_or(0);
+        if seg == 0 {
+            return None;
+        }
+        let (t, fs) = slices.split_first()?;
+        let found = (0..seg).find(|&i| {
+            !t[i].is_finite()
+                && fs.iter().all(|f| f[i].is_finite())
+                && term.get(row + i).is_some()
+                && factors.iter().all(|f| f.get(row + i).is_some())
+        });
+        if let Some(i) = found {
+            return Some(row + i);
+        }
+        for c in &mut cursors {
+            c.offset += seg;
+        }
+        row += seg;
+    }
+    None
+}
+
 /// Element-wise product of two `f64` series.
 ///
 /// `who` names the calling transformer for error context. The returned

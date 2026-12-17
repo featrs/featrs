@@ -70,6 +70,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Error::InvalidInput`, like the one-hot budget error, instead of
   `Error::Computation`.
 
+### Fixed
+
+- `PolynomialFeatures` and `InteractionFeatures` `transform` return
+  `Error::InvalidInput` naming the generated term, its input columns and
+  their values when a power or product of finite inputs overflows `f64`,
+  instead of returning a column of `inf`. Products of values above about
+  `1.3e154` (degree 2) or `5.6e102` (degree 3) used to overflow silently.
+  Null, NaN and infinite input still pass through unchanged (#554).
+
 ## [0.7.0] - 2026-12-14
 
 **Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)
