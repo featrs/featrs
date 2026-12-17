@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of returning a column of `inf`. Products of values above about
   `1.3e154` (degree 2) or `5.6e102` (degree 3) used to overflow silently.
   Null, NaN and infinite input still pass through unchanged (#554).
+- `StandardScaler`, `MinMaxScaler`, `RobustScaler` and `MaxAbsScaler`
+  `transform` return `Error::InvalidInput` naming the column when a finite
+  value would come out as `±inf`, instead of returning `inf`. This happened
+  with `RobustScaler::fit_transform` on a tight cluster plus one extreme
+  outlier, and with the other scalers on unseen data far outside a tiny fitted
+  scale. Non-finite input still passes through unchanged (#557).
 
 ## [0.7.0] - 2026-12-14
 

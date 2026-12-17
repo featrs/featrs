@@ -235,6 +235,51 @@ fn replace_column(
     Ok(())
 }
 
+/// Like [`replace_f64_column`], but refuses to turn finite input into `±inf`.
+///
+/// Scalers use this in `transform`: a finite value divided by a small fitted
+/// scale can pass `f64::MAX` and come back as `±inf`. Rather than return that
+/// silently, this returns `Error::InvalidInput` naming the column and the
+/// first offending value, and leaves `df` unchanged. Non-finite input (NaN,
+/// `±inf`) still passes through as before, and so does a NaN result (for
+/// example from parameters fitted on `±inf` input, which is the input policy's
+/// concern rather than an overflow); nulls stay null.
+pub(crate) fn replace_f64_column_finite<F>(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    f: F,
+) -> Result<()>
+where
+    F: Fn(f64) -> f64,
+{
+    let ca = f64_column(df, name, who, op)?;
+    // Map the value buffers as `replace_f64_column` does (#628), then scan
+    // input and output slices together. Null slots hold arbitrary values, so
+    // a hit is confirmed against the validity bitmap before it is reported.
+    let mapped = ca.apply_values(&f);
+    for (input, output) in ca.downcast_iter().zip(mapped.downcast_iter()) {
+        let (vals, outs) = (input.values().as_slice(), output.values().as_slice());
+        let overflowed = |(v, r): (&f64, &f64)| r.is_infinite() && v.is_finite();
+        // Branchless over the output alone, so it vectorizes; an infinite
+        // output is rare and only then are the inputs and validity read.
+        if !outs.iter().fold(false, |acc, r| acc | r.is_infinite()) {
+            continue;
+        }
+        for (i, (v, r)) in vals.iter().zip(outs).enumerate() {
+            if overflowed((v, r)) && input.validity().is_none_or(|bits| bits.get_bit(i)) {
+                return Err(Error::InvalidInput(format!(
+                    "{who}.{op}: column '{name}': finite value {v:e} becomes {r} \
+                     when scaled with the fitted parameters (the result is outside \
+                     the f64 range)"
+                )));
+            }
+        }
+    }
+    replace_column(df, name, who, op, mapped)
+}
+
 /// Apply a per-element optional f64 transform to a single named column of `df`,
 /// replacing the column in place.
 ///

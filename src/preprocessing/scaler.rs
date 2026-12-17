@@ -19,7 +19,9 @@ use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
-use crate::util::{finite_f64_values, replace_f64_column, require_f64_columns};
+use crate::util::{
+    finite_f64_values, replace_f64_column, replace_f64_column_finite, require_f64_columns,
+};
 
 /// Standardize features by removing the mean and scaling to unit variance.
 ///
@@ -269,7 +271,7 @@ impl Transform<DataFrame> for StandardScaler {
         for p in params {
             let mean = p.mean;
             let std = p.std;
-            replace_f64_column(&mut out, &p.name, "StandardScaler", "transform", |v| {
+            replace_f64_column_finite(&mut out, &p.name, "StandardScaler", "transform", |v| {
                 (v - mean) / std
             })?;
         }
@@ -661,7 +663,7 @@ impl Transform<DataFrame> for MinMaxScaler {
             let min = p.min;
             let scale = p.scale;
             let r_min = p.r_min;
-            replace_f64_column(&mut out, &p.name, "MinMaxScaler", "transform", |v| {
+            replace_f64_column_finite(&mut out, &p.name, "MinMaxScaler", "transform", |v| {
                 (v - min) * scale + r_min
             })?;
         }
@@ -1182,7 +1184,7 @@ impl Transform<DataFrame> for RobustScaler {
         })? {
             let center = p.center;
             let scale = p.scale;
-            replace_f64_column(&mut out, &p.name, "RobustScaler", "transform", |v| {
+            replace_f64_column_finite(&mut out, &p.name, "RobustScaler", "transform", |v| {
                 (v - center) / scale
             })?;
         }
@@ -2193,5 +2195,139 @@ mod tests {
             .with_scaling(false);
         scaler.fit(df.clone()).unwrap();
         assert!(scaler.transform(df.clone()).unwrap().equals(&df));
+    }
+
+    fn one_col(vals: &[f64]) -> DataFrame {
+        DataFrame::new(
+            vals.len(),
+            vec![Column::from(Series::new("x".into(), vals))],
+        )
+        .unwrap()
+    }
+
+    fn assert_overflow_error(result: Result<DataFrame>, who: &str) {
+        match result {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains(who), "message names the scaler: {msg}");
+                assert!(msg.contains("'x'"), "message names the column: {msg}");
+            }
+            other => {
+                panic!("{who}: expected InvalidInput for finite input overflowing, got {other:?}")
+            }
+        }
+    }
+
+    /// Regression for #557: `RobustScaler` on its own training data. The
+    /// median and IQR ignore the outlier, so `1e305 / 2e-15` passes f64::MAX.
+    #[test]
+    fn test_robust_fit_transform_overflow_is_rejected() {
+        let df = one_col(&[0.0, 1e-15, 2e-15, 3e-15, 4e-15, 1e305]);
+        assert_overflow_error(
+            crate::traits::FitTransform::fit_transform(&mut RobustScaler::new(), df),
+            "RobustScaler",
+        );
+    }
+
+    /// Regression for #557: `StandardScaler`, `MinMaxScaler` and
+    /// `MaxAbsScaler` on unseen data far outside a tiny fitted scale.
+    #[test]
+    fn test_transform_overflow_on_unseen_data_is_rejected() {
+        let big = one_col(&[1e305]);
+
+        let mut standard = StandardScaler::new();
+        standard.fit(one_col(&[0.0, 1e-15, 2e-15])).unwrap();
+        assert_overflow_error(standard.transform(big.clone()), "StandardScaler");
+
+        let mut min_max = MinMaxScaler::new();
+        min_max.fit(one_col(&[0.0, 1e-15])).unwrap();
+        assert_overflow_error(min_max.transform(big.clone()), "MinMaxScaler");
+
+        let mut max_abs = crate::preprocessing::max_abs_scaler::MaxAbsScaler::new();
+        max_abs.fit(one_col(&[1e-15])).unwrap();
+        assert_overflow_error(max_abs.transform(big.clone()), "MaxAbsScaler");
+
+        // The negative direction overflows to -inf and is refused the same way.
+        assert_overflow_error(standard.transform(one_col(&[-1e305])), "StandardScaler");
+    }
+
+    /// `MinMaxScaler` can overflow in `v - min` alone, before the scale is
+    /// applied, when the input sits at the far end of the f64 range.
+    #[test]
+    fn test_min_max_subtraction_overflow_is_rejected() {
+        let mut min_max = MinMaxScaler::new();
+        min_max.fit(one_col(&[-1e308, -9e307])).unwrap();
+        assert_overflow_error(min_max.transform(one_col(&[1e308])), "MinMaxScaler");
+    }
+
+    /// Null slots hold arbitrary values in the buffer: an overflow is found
+    /// with a null in the column, and a null never reports one by itself.
+    #[test]
+    fn test_overflow_check_with_nulls() {
+        let mut robust = RobustScaler::new();
+        robust
+            .fit(one_col(&[0.0, 1e-15, 2e-15, 3e-15, 4e-15]))
+            .unwrap();
+        let with_null = |vals: &[Option<f64>]| {
+            DataFrame::new(
+                vals.len(),
+                vec![Column::from(Series::new("x".into(), vals))],
+            )
+            .unwrap()
+        };
+        assert_overflow_error(
+            robust.transform(with_null(&[None, Some(1e305), None])),
+            "RobustScaler",
+        );
+        // A null whose buffer slot holds a value that would overflow.
+        let masked: Float64Chunked = ChunkedArray::from_vec_validity(
+            "x".into(),
+            vec![1e305, 1e-15, 1e305],
+            with_null(&[None, Some(0.0), None])
+                .column("x")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .downcast_iter()
+                .next()
+                .unwrap()
+                .validity()
+                .cloned(),
+        );
+        let out = robust
+            .transform(DataFrame::new(3, vec![masked.into_series().into()]).unwrap())
+            .unwrap();
+        let vals: Vec<Option<f64>> = out.column("x").unwrap().f64().unwrap().iter().collect();
+        assert_eq!(vals[0], None);
+        assert!(vals[1].is_some_and(f64::is_finite));
+        assert_eq!(vals[2], None);
+    }
+
+    /// Large but representable results, and non-finite input, are unchanged:
+    /// only finite input that becomes non-finite is refused.
+    #[test]
+    fn test_transform_keeps_large_finite_results_and_non_finite_input() {
+        let mut robust = RobustScaler::new();
+        robust
+            .fit(one_col(&[0.0, 1e-15, 2e-15, 3e-15, 4e-15]))
+            .unwrap();
+        let out = robust
+            .transform(one_col(&[
+                1e290,
+                f64::INFINITY,
+                f64::NAN,
+                f64::NEG_INFINITY,
+            ]))
+            .unwrap();
+        let vals: Vec<f64> = out
+            .column("x")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+        assert!(vals[0].is_finite() && vals[0] > 1e300, "got {}", vals[0]);
+        assert_eq!(vals[1], f64::INFINITY);
+        assert!(vals[2].is_nan());
+        assert_eq!(vals[3], f64::NEG_INFINITY);
     }
 }
