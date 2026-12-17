@@ -566,21 +566,22 @@ fn describe(input: &DataFrame, outcome: &Outcome) -> String {
 /// column with genuine spread at ~1e-300 (`tiny`, the F-01 class).
 ///
 /// Scalers reject a degenerate column with `Computation` rather than warning
-/// and passing it through (the F-01 warn-vs-error question). `StandardScaler`,
-/// `MinMaxScaler`, `RobustScaler` and `PowerTransformer` also reject `tiny`
-/// as degenerate, because their spread either underflows to zero or falls
-/// below an absolute `f64::EPSILON` guard. Changing either is a policy
-/// decision: update this table in the same change.
+/// and passing it through (the F-01 warn-vs-error question). `MinMaxScaler`
+/// and `RobustScaler` test constancy exactly and scale `tiny` (#558).
+/// `StandardScaler` still rejects it because its variance underflows to zero,
+/// and `PowerTransformer` because the transform itself rounds `tiny` to a
+/// constant column. Changing either is a policy decision: update this table
+/// in the same change.
 const PINNED: &str = "\
 StandardScaler | zerorange | fit error Computation
 StandardScaler | allnull | fit error Computation
 StandardScaler | tiny | fit error Computation
 MinMaxScaler | zerorange | fit error Computation
 MinMaxScaler | allnull | fit error Computation
-MinMaxScaler | tiny | fit error Computation
+MinMaxScaler | tiny | ok, a varies
 RobustScaler | zerorange | fit error Computation
 RobustScaler | allnull | fit error Computation
-RobustScaler | tiny | fit error Computation
+RobustScaler | tiny | ok, a varies
 MaxAbsScaler | zerorange | ok, a = 1
 MaxAbsScaler | allnull | fit error Computation
 MaxAbsScaler | tiny | ok, a varies
