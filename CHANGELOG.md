@@ -7,7 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
+  fitted state of every leaf transformer. The `Auto*` transformers, pipeline
+  and automation types, and an in-progress `FitPartial` batch fit are not
+  serialized. Serialized fitted state is only guaranteed to load with the
+  same featrs version.
+- Python bindings in `bindings/python` (PyPI package `featrs`, not yet
+  published). They are built with PyO3 and maturin as a separate,
+  unpublished workspace crate and expose every transformer with
+  scikit-learn's estimator API. Polars input reaches Rust without a copy,
+  pandas and NumPy input is converted, and the GIL is released. Fitted
+  transformers can be pickled. See `docs/python.md`. The Rust crate's API is
+  unchanged.
+
 ### Changed (breaking)
+
+- `Lagger`, `Difference`, `CyclicalEncoder` and `RollingAggregator` return
+  `Error::InvalidInput` from `fit`, `transform` and `feature_names_out` when a
+  generated name (such as `x_lag_1`) already exists, instead of silently
+  overwriting that column (#219). This includes a column configured twice and
+  a frame that already went through the same transformer.
+- `ExpandingAggregator` does the same (#592). It used to replace an input
+  column named like a generated one (such as `x_expanding_mean`), as its
+  documentation described; `fit`, `transform` and `feature_names_out` now
+  return `Error::InvalidInput` instead.
 
 - `PolynomialFeatures::builder()` now defaults to `include_bias(true)`, as its
   documentation, `PolynomialFeatures::new` and `Default` already said
@@ -15,6 +40,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `builder().degree(n).build()` now emits a `bias` column and rejects an input
   column named `bias` at `fit`. Call `.include_bias(false)` to keep the
   previous output.
+- `ColumnTransformer` keeps a transformer's error variant instead of
+  reporting every `fit` and `transform` failure as `Error::Computation`
+  (#223). Errors from `AutoImputer`, `AutoScaler` and `AutoPipeline` that
+  start in a delegated transformer change with it: for example, a
+  non-finite `AutoImputer` fill and the `AutoPipeline` one-hot
+  `max_output_cells` budget now return `Error::InvalidInput`. Callers that
+  matched `Error::Computation` for those errors need to match the delegate's
+  variant.
+- `LabelEncoder` and `OrdinalEncoder` reject a category that was not seen
+  during `fit` with `Error::InvalidInput` instead of encoding it as null,
+  matching `OneHotEncoder` (#231, #197). Both take
+  `.handle_unknown(HandleUnknown::Ignore)` to keep the null. `LabelEncoder`
+  also requires its input to be exactly the fitted column, by name, in
+  `transform` and `feature_names_out`. It used to encode whatever column came
+  first, and panicked on a frame with no columns (#193).
+- `VarianceThreshold` now keeps a feature only when its variance is strictly
+  greater than the threshold, as scikit-learn does (#279). The default
+  `threshold = 0.0` therefore removes constant columns (and a column with one
+  finite value) instead of keeping every column, and a variance exactly equal
+  to a positive threshold is dropped. A non-constant column whose variance
+  underflows to `0.0` is still kept at the default threshold. When no feature
+  passes, `fit` and `finalize_fit` return `Error::InvalidInput` as before, so
+  the default threshold now errors on a frame of constant columns.
+- `AutoPipeline::fit` applies `max_output_cells` only to the encoders in the
+  fitted plan (#621). A high-cardinality column that is target-encoded is no
+  longer rejected over the rows x `hash_buckets` of a hasher the plan does not
+  use. When the plan does hash, the hasher's budget error at `fit` now returns
+  `Error::InvalidInput`, like the one-hot budget error, instead of
+  `Error::Computation`.
+
+### Fixed
+
+- `PolynomialFeatures` and `InteractionFeatures` `transform` return
+  `Error::InvalidInput` naming the generated term, its input columns and
+  their values when a power or product of finite inputs overflows `f64`,
+  instead of returning a column of `inf`. Products of values above about
+  `1.3e154` (degree 2) or `5.6e102` (degree 3) used to overflow silently.
+  Null, NaN and infinite input still pass through unchanged (#554).
+- `StandardScaler`, `MinMaxScaler`, `RobustScaler` and `MaxAbsScaler`
+  `transform` return `Error::InvalidInput` naming the column when a finite
+  value would come out as `±inf`, instead of returning `inf`. This happened
+  with `RobustScaler::fit_transform` on a tight cluster plus one extreme
+  outlier, and with the other scalers on unseen data far outside a tiny fitted
+  scale. Non-finite input still passes through unchanged (#557).
+- `StandardScaler`, `MinMaxScaler` and `RobustScaler` now treat a column as
+  constant only when it is constant, not when its spread is below an absolute
+  `f64::EPSILON`. A column on a small scale, such as `[1e-17, 2e-17, 3e-17,
+  4e-17]`, used to be rejected as constant by all three. `MinMaxScaler` and
+  `RobustScaler` now scale it. `StandardScaler` scales it as long as its
+  variance doesn't underflow to zero, so a spread near `1e-300` is still
+  rejected. A truly constant column still gets the same error, and
+  `StandardScaler::fit` now also rejects one far from zero (for example every
+  value `1e9 + 0.1`), which it used to let through with a rounding-sized
+  standard deviation (#558).
+- `MinMaxScaler` keeps the column span and the feature-range width apart
+  instead of storing their ratio, which could round past `f64::MAX` or
+  underflow to zero with both finite. `[0.0, 3.0]` with `feature_range((0.0,
+  f64::MAX))` used to fail `transform` on its own training maximum, and
+  `[0.0, 2.0]` with `feature_range((0.0, f64::from_bits(1)))` mapped both
+  values to `0.0` and divided by zero in `inverse_transform`. For columns
+  with finite extrema, the training min and max now map to the range
+  endpoints exactly and back, and every finite training value lands inside
+  the range. A tiny span with a wide range, such as `[0.0, 1e-15]` with
+  `(0.0, 1e308)`, is no longer rejected at fit; unseen values that really
+  scale past `f64::MAX` are still refused by `transform` (#563).
 
 ## [0.7.0] - 2026-12-14
 

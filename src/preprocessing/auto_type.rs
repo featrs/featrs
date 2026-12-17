@@ -217,23 +217,45 @@ impl AutoTypeDetector {
 
     /// Set the maximum unique values for a string column to be treated
     /// as categorical (one-hot). Default: 20.
+    ///
+    /// The threshold decides the fitted plan, so changing it after a
+    /// successful fit clears that plan and requires a fresh fit.
     pub fn cat_threshold(mut self, value: usize) -> Self {
-        self.cat_threshold = value;
+        if self.cat_threshold != value {
+            self.cat_threshold = value;
+            self.reset_fit();
+        }
         self
     }
 
     /// Set the number of hash buckets for high-cardinality columns. Default: 100.
+    ///
+    /// The bucket count is baked into the fitted hasher, so changing it after
+    /// a successful fit clears the plan and requires a fresh fit.
     pub fn hash_buckets(mut self, value: usize) -> Self {
-        self.hash_buckets = value;
+        if self.hash_buckets != value {
+            self.hash_buckets = value;
+            self.reset_fit();
+        }
         self
     }
 
-    /// Set the one-hot output-cell budget for each categorical column.
+    /// Discard the plan and encoders learned by the previous fit.
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.column_types = None;
+        self.encoders = None;
+    }
+
+    /// Set the output-cell budget for each categorical or hashed column.
     ///
     /// The internal [`OneHotEncoder`] rejects an output of more than `value`
     /// cells (rows times one-hot columns) with [`Error::InvalidInput`] before
-    /// allocating it. [`AutoTypeDetector::transform`] keeps that variant and
-    /// adds the column name to the encoder's message. Default:
+    /// allocating it; [`AutoTypeDetector::transform`] keeps that variant and
+    /// adds the column name to the encoder's message. The internal
+    /// [`FeatureHasher`] gets the same budget for rows times hash buckets and
+    /// checks it at fit too; [`Fit::fit`] reports that as
+    /// [`Error::Computation`] with the column name. Default:
     /// [`DEFAULT_MAX_OUTPUT_CELLS`].
     ///
     /// The budget is read when [`Fit::fit`] builds the internal encoders.
@@ -242,9 +264,7 @@ impl AutoTypeDetector {
     pub fn max_output_cells(mut self, value: usize) -> Self {
         if self.max_output_cells != value {
             self.max_output_cells = value;
-            self.fitted = false;
-            self.column_types = None;
-            self.encoders = None;
+            self.reset_fit();
         }
         self
     }
@@ -257,9 +277,13 @@ impl AutoTypeDetector {
     /// frame order. A threshold of `0.0` classifies every string column with at
     /// least one non-empty value as `Numeric`; the value is only checked in
     /// [`Fit::fit`], which rejects `NaN` and anything outside `0.0..=1.0` with
-    /// [`Error::InvalidInput`].
+    /// [`Error::InvalidInput`]. Changing it after a successful fit clears the
+    /// fitted plan and requires a fresh fit.
     pub fn numeric_string_threshold(mut self, value: f64) -> Self {
-        self.numeric_string_threshold = value;
+        if self.numeric_string_threshold.to_bits() != value.to_bits() {
+            self.numeric_string_threshold = value;
+            self.reset_fit();
+        }
         self
     }
 
@@ -281,9 +305,7 @@ impl Fit<DataFrame> for AutoTypeDetector {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         // Reset first so a failed fit cannot leave a stale plan usable by a
         // later transform.
-        self.fitted = false;
-        self.column_types = None;
-        self.encoders = None;
+        self.reset_fit();
 
         if self.numeric_string_threshold.is_nan()
             || !(0.0..=1.0).contains(&self.numeric_string_threshold)
@@ -364,7 +386,8 @@ impl Fit<DataFrame> for AutoTypeDetector {
                         .clone()
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
-                    let mut fh = FeatureHasher::new(&[name.as_str()], self.hash_buckets);
+                    let mut fh = FeatureHasher::new(&[name.as_str()], self.hash_buckets)
+                        .max_output_cells(self.max_output_cells);
                     fh.fit(subset.clone()).map_err(|e| {
                         Error::Computation(format!(
                             "AutoType.fit: hashing failed on '{}': {}",
@@ -406,9 +429,12 @@ impl Transform<DataFrame> for AutoTypeDetector {
         for (name, ctype) in types {
             match ctype {
                 ColumnType::Numeric => {
-                    if let Ok(col) = x.column(name.as_str()) {
-                        out_cols.push(col.clone());
-                    }
+                    let col = x.column(name.as_str()).map_err(|_| {
+                        Error::InvalidInput(format!(
+                            "AutoTypeDetector.transform: input column '{name}' not found."
+                        ))
+                    })?;
+                    out_cols.push(col.clone());
                 }
                 ColumnType::Categorical | ColumnType::HighCardinality => {
                     // Sub-transformers were fitted during `fit`; reuse them so
@@ -423,10 +449,11 @@ impl Transform<DataFrame> for AutoTypeDetector {
                                 name
                             ))
                         })?;
-                    let subset = x
-                        .clone()
-                        .select([name.as_str()])
-                        .map_err(|e| Error::Computation(e.to_string()))?;
+                    let subset = x.clone().select([name.as_str()]).map_err(|_| {
+                        Error::InvalidInput(format!(
+                            "AutoTypeDetector.transform: input column '{name}' not found."
+                        ))
+                    })?;
                     let out = enc.transform(subset).map_err(|e| {
                         let context = |msg: String| {
                             format!("AutoTypeDetector.transform: '{name}' failed: {msg}")
@@ -475,9 +502,12 @@ impl FeatureNamesOut for AutoTypeDetector {
         for (name, ctype) in types {
             match ctype {
                 ColumnType::Numeric => {
-                    if input_columns.contains(name) {
-                        out.push(name.clone());
+                    if !input_columns.contains(name) {
+                        return Err(Error::InvalidInput(format!(
+                            "AutoTypeDetector.feature_names_out: input column '{name}' not found."
+                        )));
                     }
+                    out.push(name.clone());
                 }
                 ColumnType::Categorical | ColumnType::HighCardinality => {
                     if !input_columns.contains(name) {
@@ -514,6 +544,59 @@ mod tests {
         DataFrame::new(3, vec![num, cat, high]).unwrap()
     }
 
+    /// #198: a fitted numeric column missing at transform is an error, not
+    /// silently dropped, in `transform` and `feature_names_out` alike.
+    #[test]
+    fn test_missing_numeric_column_is_rejected() {
+        let mut atd = AutoTypeDetector::new().cat_threshold(5);
+        let df = make_test_df();
+        atd.fit(df.clone()).unwrap();
+        let without_num = df.drop("num").unwrap();
+        match atd.transform(without_num).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(msg.contains("'num' not found"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let without_cat = df.drop("cat").unwrap();
+        match atd.transform(without_cat).unwrap_err() {
+            Error::InvalidInput(msg) => assert!(msg.contains("'cat' not found"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let names = ["cat".to_string(), "high".to_string()];
+        assert!(matches!(
+            atd.feature_names_out(&names),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    /// #267: every setter that shapes the fitted plan clears it when the
+    /// value changes; setting the current value keeps the fit.
+    #[test]
+    fn test_plan_setters_after_fit_require_refit() {
+        let df = make_test_df();
+        let setters: [fn(AutoTypeDetector) -> AutoTypeDetector; 3] = [
+            |d| d.cat_threshold(2),
+            |d| d.hash_buckets(4),
+            |d| d.numeric_string_threshold(0.5),
+        ];
+        for set in setters {
+            let mut atd = AutoTypeDetector::new();
+            atd.fit(df.clone()).unwrap();
+            let atd = set(atd);
+            assert!(matches!(
+                atd.transform(df.clone()),
+                Err(Error::NotFitted(_))
+            ));
+        }
+
+        let mut atd = AutoTypeDetector::new();
+        atd.fit(df.clone()).unwrap();
+        let atd = atd
+            .cat_threshold(20)
+            .hash_buckets(100)
+            .numeric_string_threshold(0.95);
+        assert!(atd.transform(df).is_ok());
+    }
+
     #[test]
     fn test_auto_type_detect_and_transform() {
         let mut atd = AutoTypeDetector::new().cat_threshold(5).hash_buckets(8);
@@ -535,6 +618,25 @@ mod tests {
         let out = atd.transform(df).unwrap();
         assert!(out.width() >= 1);
         assert_eq!(out.height(), 3);
+    }
+
+    /// #613: the detector forwards its budget to the feature hasher it builds.
+    #[test]
+    fn test_max_output_cells_budget_is_forwarded_to_the_feature_hasher() {
+        // 4 distinct values over cat_threshold(2) are hashed into 3
+        // buckets: 4 rows x 3 buckets = 12 cells, checked at fit.
+        let df = string_df("s", &["a", "b", "c", "d"]);
+        let detector = || AutoTypeDetector::new().cat_threshold(2).hash_buckets(3);
+        let err = detector().max_output_cells(11).fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::Computation(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("max_output_cells budget of 11"),
+            "{err}"
+        );
+
+        let mut exact = detector().max_output_cells(12);
+        exact.fit(df.clone()).unwrap();
+        assert_eq!(exact.transform(df).unwrap().width(), 3);
     }
 
     /// #404: the detector forwards its one-hot budget to the encoder it

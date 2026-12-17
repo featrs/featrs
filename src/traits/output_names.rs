@@ -35,6 +35,7 @@
 //! ```
 
 use crate::traits::{Error, Result};
+use std::collections::HashSet;
 
 /// A fitted transformer that can describe the columns its `transform` emits.
 ///
@@ -139,32 +140,37 @@ pub(crate) fn ensure_required_present(
     required: &[String],
     who: &str,
 ) -> Result<()> {
-    for name in required {
-        if !input_columns.contains(name) {
-            return Err(Error::InvalidInput(format!(
-                "{who}.feature_names_out: column '{name}' not found in the input columns."
-            )));
+    let missing = match required {
+        [] => None,
+        [name] => (!input_columns.contains(name)).then_some(name),
+        _ => {
+            let present: HashSet<_> = input_columns.iter().map(String::as_str).collect();
+            required
+                .iter()
+                .find(|name| !present.contains(name.as_str()))
         }
+    };
+    if let Some(name) = missing {
+        return Err(Error::InvalidInput(format!(
+            "{who}.feature_names_out: column '{name}' not found in the input columns."
+        )));
     }
     Ok(())
 }
 
-/// Reject generated names that collide with an input column or with an
-/// earlier generated name.
+/// Append generated names in order, rejecting collisions with any input
+/// column or earlier generated name.
 ///
 /// Mirrors the collision guard in `transform` for generators that return
 /// [`Error::InvalidInput`] instead of overwriting: a schema prediction for
-/// a frame that `transform` would reject is an error, not a schema. Call
-/// this before [`with_generated_names`]; after it passes, the append cannot
-/// collide.
-pub(crate) fn ensure_generated_fresh(
+/// a frame that `transform` would reject is an error, not a schema.
+pub(crate) fn with_fresh_generated_names(
     input_columns: &[String],
-    generated: &[String],
+    generated: Vec<String>,
     who: &str,
-) -> Result<()> {
-    let mut seen: std::collections::HashSet<&str> =
-        input_columns.iter().map(|s| s.as_str()).collect();
-    for name in generated {
+) -> Result<Vec<String>> {
+    let mut seen: HashSet<_> = input_columns.iter().map(String::as_str).collect();
+    for name in &generated {
         if !seen.insert(name.as_str()) {
             return Err(Error::InvalidInput(format!(
                 "{who}.feature_names_out: generated column '{name}' collides with an input \
@@ -172,30 +178,15 @@ pub(crate) fn ensure_generated_fresh(
             )));
         }
     }
-    Ok(())
-}
-
-/// Append generated names the way `DataFrame::with_column` applies them: a
-/// generated name that already exists keeps its position and is not repeated.
-///
-/// This mirrors transformers that append with `with_column`; for those a
-/// colliding name replaces the input column rather than creating a duplicate.
-pub(crate) fn with_generated_names(
-    input_columns: &[String],
-    generated: impl IntoIterator<Item = String>,
-) -> Vec<String> {
+    drop(seen);
     let mut names = input_columns.to_vec();
-    for name in generated {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+    names.extend(generated);
+    Ok(names)
 }
 
 /// Reject duplicate names before a composition layer reports a schema.
 pub(crate) fn ensure_unique_names(names: &[String], who: &str) -> Result<()> {
-    let mut seen = std::collections::HashSet::with_capacity(names.len());
+    let mut seen = HashSet::with_capacity(names.len());
     for name in names {
         if !seen.insert(name.as_str()) {
             return Err(Error::InvalidInput(format!(
@@ -218,13 +209,6 @@ mod tests {
     }
 
     #[test]
-    fn with_generated_names_replaces_existing_names() {
-        let input = vec!["a".to_string(), "b".to_string()];
-        let names = with_generated_names(&input, ["a_lag_1".to_string(), "b".to_string()]);
-        assert_eq!(names, vec!["a", "b", "a_lag_1"]);
-    }
-
-    #[test]
     fn subset_names_rejects_missing_selected() {
         let learned = vec!["a".to_string()];
         let err = subset_names(true, "Test", Some(&learned), &["b".to_string()]).unwrap_err();
@@ -240,18 +224,20 @@ mod tests {
     }
 
     #[test]
-    fn ensure_generated_fresh_rejects_input_and_internal_collisions() {
+    fn with_fresh_generated_names_rejects_input_and_internal_collisions() {
         let input = vec!["a".to_string()];
         assert!(matches!(
-            ensure_generated_fresh(&input, &["a_lag_1".to_string(), "a".to_string()], "Test"),
+            with_fresh_generated_names(&input, vec!["x".to_string(), "a".to_string()], "Test"),
             Err(Error::InvalidInput(_))
         ));
         assert!(matches!(
-            ensure_generated_fresh(&input, &["x".to_string(), "x".to_string()], "Test"),
+            with_fresh_generated_names(&input, vec!["x".to_string(), "x".to_string()], "Test"),
             Err(Error::InvalidInput(_))
         ));
-        assert!(
-            ensure_generated_fresh(&input, &["x".to_string(), "y".to_string()], "Test").is_ok()
+        assert_eq!(
+            with_fresh_generated_names(&input, vec!["x".to_string(), "y".to_string()], "Test")
+                .unwrap(),
+            ["a", "x", "y"]
         );
     }
 

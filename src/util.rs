@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use polars::prelude::{
-    ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
+    ChunkApply, ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
 };
 
 use crate::traits::{Error, Result};
@@ -190,7 +190,94 @@ pub fn replace_f64_column<F>(
 where
     F: Fn(f64) -> f64,
 {
-    replace_f64_column_opt(df, name, who, op, move |v| Some(f(v)))
+    let ca = f64_column(df, name, who, op)?;
+    // `f` never yields a null, so map the value buffers and reuse the input's
+    // validity instead of rebuilding a nullable array element by element.
+    // Null slots hold arbitrary values that `f` also sees, but their results
+    // stay masked, and every caller's `f` is plain arithmetic that cannot
+    // panic.
+    let mapped = ca.apply_values(&f);
+    replace_column(df, name, who, op, mapped)
+}
+
+/// The named `Float64` column of `df`, with the shared not-found and dtype
+/// errors of [`replace_f64_column`] and [`replace_f64_column_opt`].
+fn f64_column<'a>(
+    df: &'a DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+) -> Result<&'a ChunkedArray<Float64Type>> {
+    let s = df
+        .column(name)
+        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
+    s.f64().map_err(|_| {
+        Error::InvalidInput(format!(
+            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
+            s.dtype()
+        ))
+    })
+}
+
+/// Replace the named column of `df` with `mapped`.
+fn replace_column(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    mapped: ChunkedArray<Float64Type>,
+) -> Result<()> {
+    df.replace(name, mapped.into_series().into()).map_err(|e| {
+        Error::Computation(format!(
+            "{who}.{op}: failed to replace column '{name}'. {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Like [`replace_f64_column`], but refuses to turn finite input into `±inf`.
+///
+/// Scalers use this in `transform`: a finite value divided by a small fitted
+/// scale can pass `f64::MAX` and come back as `±inf`. Rather than return that
+/// silently, this returns `Error::InvalidInput` naming the column and the
+/// first offending value, and leaves `df` unchanged. Non-finite input (NaN,
+/// `±inf`) still passes through as before, and so does a NaN result (for
+/// example from parameters fitted on `±inf` input, which is the input policy's
+/// concern rather than an overflow); nulls stay null.
+pub(crate) fn replace_f64_column_finite<F>(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    f: F,
+) -> Result<()>
+where
+    F: Fn(f64) -> f64,
+{
+    let ca = f64_column(df, name, who, op)?;
+    // Map the value buffers as `replace_f64_column` does (#628), then scan
+    // input and output slices together. Null slots hold arbitrary values, so
+    // a hit is confirmed against the validity bitmap before it is reported.
+    let mapped = ca.apply_values(&f);
+    for (input, output) in ca.downcast_iter().zip(mapped.downcast_iter()) {
+        let (vals, outs) = (input.values().as_slice(), output.values().as_slice());
+        let overflowed = |(v, r): (&f64, &f64)| r.is_infinite() && v.is_finite();
+        // Branchless over the output alone, so it vectorizes; an infinite
+        // output is rare and only then are the inputs and validity read.
+        if !outs.iter().fold(false, |acc, r| acc | r.is_infinite()) {
+            continue;
+        }
+        for (i, (v, r)) in vals.iter().zip(outs).enumerate() {
+            if overflowed((v, r)) && input.validity().is_none_or(|bits| bits.get_bit(i)) {
+                return Err(Error::InvalidInput(format!(
+                    "{who}.{op}: column '{name}': finite value {v:e} becomes {r} \
+                     when scaled with the fitted parameters (the result is outside \
+                     the f64 range)"
+                )));
+            }
+        }
+    }
+    replace_column(df, name, who, op, mapped)
 }
 
 /// Apply a per-element optional f64 transform to a single named column of `df`,
@@ -211,22 +298,9 @@ pub fn replace_f64_column_opt<F>(
 where
     F: Fn(f64) -> Option<f64>,
 {
-    let s = df
-        .column(name)
-        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
-    let ca = s.f64().map_err(|_| {
-        Error::InvalidInput(format!(
-            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
-            s.dtype()
-        ))
-    })?;
+    let ca = f64_column(df, name, who, op)?;
     let mapped: ChunkedArray<Float64Type> = ca.iter().map(|opt| opt.and_then(&f)).collect();
-    df.replace(name, mapped.into_series().into()).map_err(|e| {
-        Error::Computation(format!(
-            "{who}.{op}: failed to replace column '{name}'. {e}"
-        ))
-    })?;
-    Ok(())
+    replace_column(df, name, who, op, mapped)
 }
 
 /// Raise every non-null `f64` element of `s` to the integer power `exp`.
@@ -244,6 +318,145 @@ pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
     let result: ChunkedArray<Float64Type> =
         ca.iter().map(|opt| opt.map(|v| v.powf(exp_f64))).collect();
     Ok(result.into_series())
+}
+
+/// Return `Error::InvalidInput` when a generated term is not finite at a row
+/// where every factor it was computed from is finite: the power or product
+/// overflowed `f64` (#554).
+///
+/// `term` is the computed column and `factors` the input columns it came
+/// from; `who` names the transformer and `term_name` the generated column.
+/// The common case costs one branch-free pass over the term's value buffer.
+/// When that pass finds a non-finite value, rows are ruled out on the raw
+/// value buffers, chunk by chunk, and only a candidate row is checked
+/// against the validity masks, so NaN or inf input that the term carries
+/// through stays cheap.
+/// Nulls, and non-finite input that the term carries through, are left as
+/// they are.
+pub(crate) fn check_term_finite(
+    term: &Series,
+    factors: &[&Series],
+    who: &str,
+    term_name: &str,
+) -> Result<()> {
+    let ca = term.f64().map_err(|e| {
+        Error::Computation(format!(
+            "{who}: expected an f64 term for '{term_name}'. {e}"
+        ))
+    })?;
+    // A value is not finite when its exponent bits are all ones; adding one
+    // to that exponent carries into the sign bit. Integer-only, so it
+    // vectorizes on every target.
+    const EXP: u64 = 0x7ff0_0000_0000_0000;
+    let any_non_finite = ca.downcast_iter().any(|arr| {
+        let carry = arr
+            .values()
+            .as_slice()
+            .iter()
+            .fold(0u64, |acc, v| acc | ((v.to_bits() & EXP) + (1 << 52)));
+        carry >> 63 != 0
+    });
+    if !any_non_finite {
+        return Ok(());
+    }
+    let factor_cas = factors
+        .iter()
+        .map(|f| {
+            f.f64().map_err(|e| {
+                Error::Computation(format!(
+                    "{who}: expected f64 series for column '{}'. {e}",
+                    f.name()
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let hit = first_overflow_row(ca, &factor_cas);
+    let Some(row) = hit else { return Ok(()) };
+    let value = ca.get(row).unwrap_or(f64::NAN);
+    let mut named: Vec<String> = Vec::with_capacity(factors.len());
+    for (f, fca) in factors.iter().zip(&factor_cas) {
+        let entry = format!("'{}' = {:e}", f.name(), fca.get(row).unwrap_or(f64::NAN));
+        if !named.contains(&entry) {
+            named.push(entry);
+        }
+    }
+    Err(Error::InvalidInput(format!(
+        "{who}.transform: term '{term_name}' overflows at row {row}: \
+         finite input ({}) gives {value}, which is outside the f64 range. \
+         Scale the input columns down before generating features.",
+        named.join(", ")
+    )))
+}
+
+/// The first row where `term` is not finite while every factor is finite,
+/// with the term and all factors non-null.
+///
+/// Walks the arrays in segments where no chunk boundary falls, so each
+/// segment compares plain value slices; a row is checked against the
+/// validity masks only when its raw values already match. Chunk boundaries
+/// may differ between the term and the factors (a frame concatenated
+/// without rechunking).
+fn first_overflow_row(
+    term: &ChunkedArray<Float64Type>,
+    factors: &[&ChunkedArray<Float64Type>],
+) -> Option<usize> {
+    struct Cursor<'a> {
+        chunks: Vec<&'a [f64]>,
+        chunk: usize,
+        offset: usize,
+    }
+    impl<'a> Cursor<'a> {
+        fn new(ca: &'a ChunkedArray<Float64Type>) -> Self {
+            let chunks = ca.downcast_iter().map(|a| a.values().as_slice()).collect();
+            Cursor {
+                chunks,
+                chunk: 0,
+                offset: 0,
+            }
+        }
+        /// The rest of the current chunk, skipping empty chunks.
+        fn rest(&mut self) -> &'a [f64] {
+            while self.chunk < self.chunks.len() && self.offset == self.chunks[self.chunk].len() {
+                self.chunk += 1;
+                self.offset = 0;
+            }
+            self.chunks
+                .get(self.chunk)
+                .map_or(&[], |c| &c[self.offset..])
+        }
+    }
+    if factors.iter().any(|f| f.len() != term.len()) {
+        return None;
+    }
+    let mut cursors: Vec<Cursor> = std::iter::once(term)
+        .chain(factors.iter().copied())
+        .map(Cursor::new)
+        .collect();
+    let mut slices: Vec<&[f64]> = Vec::with_capacity(cursors.len());
+    let mut row = 0;
+    while row < term.len() {
+        slices.clear();
+        slices.extend(cursors.iter_mut().map(Cursor::rest));
+        let seg = slices.iter().map(|s| s.len()).min().unwrap_or(0);
+        if seg == 0 {
+            return None;
+        }
+        let (t, fs) = slices.split_first()?;
+        let found = (0..seg).find(|&i| {
+            !t[i].is_finite()
+                && fs.iter().all(|f| f[i].is_finite())
+                && term.get(row + i).is_some()
+                && factors.iter().all(|f| f.get(row + i).is_some())
+        });
+        if let Some(i) = found {
+            return Some(row + i);
+        }
+        for c in &mut cursors {
+            c.offset += seg;
+        }
+        row += seg;
+    }
+    None
 }
 
 /// Element-wise product of two `f64` series.

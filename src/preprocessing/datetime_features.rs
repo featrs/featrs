@@ -8,7 +8,7 @@
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
@@ -24,6 +24,7 @@ use std::ops::Not;
 /// which is `1 = Monday … 7 = Sunday`). [`IsWeekend`](DatetimeComponent::IsWeekend)
 /// is `1.0` for Saturday/Sunday and `0.0` otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DatetimeComponent {
     /// Calendar year (e.g. `2024`).
     Year,
@@ -130,6 +131,7 @@ impl DatetimeComponent {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DatetimeFeatures {
     fitted: bool,
     /// Resolved at fit time: either the explicit configuration from
@@ -470,8 +472,7 @@ impl FeatureNamesOut for DatetimeFeatures {
             .into_iter()
             .map(|(_, name, _)| name)
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "DatetimeFeatures")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "DatetimeFeatures")
     }
 }
 

@@ -43,9 +43,14 @@ use polars::prelude::*;
 /// assert_eq!(selected.width(), 1);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SelectPercentile {
     fitted: bool,
     percentile: f32,
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "crate::feature_selection::select_kbest::score_fn_serde")
+    )]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
     scores: Option<Vec<(String, f64)>>,
@@ -295,6 +300,20 @@ mod tests {
         };
         assert_refit(|selector| selector.percentile(100.0), 4);
         assert_refit(|selector| selector.score_func(Box::new(FRegression)), 2);
+    }
+
+    /// #269: the default FClassif scorer rejects a NaN label instead of
+    /// panicking inside `fit`.
+    #[test]
+    fn test_nan_target_is_rejected() {
+        let y = Column::from(Series::new(
+            "target".into(),
+            &[0.0f64, 0.0, 0.0, 1.0, 1.0, f64::NAN],
+        ));
+        let y = DataFrame::new(6, vec![y]).unwrap();
+        let mut sel = SelectPercentile::new();
+        let err = sel.fit(make_features(), y).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
     }
 
     #[test]

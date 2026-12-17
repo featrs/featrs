@@ -52,7 +52,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
@@ -63,6 +63,7 @@ use polars::prelude::*;
 /// this encoder was specified from, so an unknown country code is
 /// unrepresentable — there is no runtime "invalid country" check to make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HolidayCountry {
     /// United States: the eleven federal holidays.
     US,
@@ -158,6 +159,7 @@ pub enum HolidayCountry {
 /// generated name that matches an input column (or another generated name)
 /// makes both `fit` and `transform` return [`Error::InvalidInput`].
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HolidayEncoder {
     /// Whether `fit` completed; `transform` refuses to run when `false`.
     fitted: bool,
@@ -784,8 +786,7 @@ impl FeatureNamesOut for HolidayEncoder {
             .iter()
             .map(|col| format!("{col}_is_holiday"))
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "HolidayEncoder")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "HolidayEncoder")
     }
 }
 

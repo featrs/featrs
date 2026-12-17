@@ -12,30 +12,42 @@
 //! vocabulary updated in place and both budgets checked before a key is
 //! allocated, the same rows stop at the 1,000,001st distinct term.
 //!
-//! The allocator is global to this test binary, so every test takes
-//! [`MEASURING`] for its whole body: an input a test builds is as much a
-//! foreign allocation as another test's `fit` would be.
+//! Allocation counters are thread-local, so work on polars/rayon worker
+//! threads and the harness's output-capture thread cannot leak into a
+//! measurement: only `fit` on the measuring thread is counted. [`MEASURING`]
+//! still serialises the measured tests against one another.
 
 use featrs::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer;
 use featrs::traits::Fit;
 use featrs::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_TERM_BYTES, DEFAULT_MAX_TERMS};
 use polars::prelude::*;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
 /// Global allocator that counts allocation requests and tracks live bytes.
 struct Tracking;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Per-thread counters. Const initialisation keeps the first access
+    /// allocation-free, which matters inside a global allocator.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
 
 fn record(bytes: usize) {
-    ALLOCATIONS.fetch_add(1, Relaxed);
-    let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
-    PEAK.fetch_max(live, Relaxed);
+    ALLOCATIONS.with(|n| n.set(n.get() + 1));
+    LIVE.with(|live| {
+        let now = live.get() + bytes;
+        live.set(now);
+        PEAK.with(|peak| {
+            if now > peak.get() {
+                peak.set(now);
+            }
+        });
+    });
 }
 
 unsafe impl GlobalAlloc for Tracking {
@@ -48,7 +60,9 @@ unsafe impl GlobalAlloc for Tracking {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Relaxed);
+        // Saturating: a value freed here may have been allocated on another
+        // thread (and thus charged to that thread's LIVE counter).
+        LIVE.with(|live| live.set(live.get().saturating_sub(layout.size())));
         unsafe { System.dealloc(ptr, layout) };
     }
 
@@ -56,7 +70,7 @@ unsafe impl GlobalAlloc for Tracking {
         let out = unsafe { System.realloc(ptr, layout, new_size) };
         if !out.is_null() {
             record(new_size);
-            LIVE.fetch_sub(layout.size(), Relaxed);
+            LIVE.with(|live| live.set(live.get().saturating_sub(layout.size())));
         }
         out
     }
@@ -87,13 +101,13 @@ struct Window {
 
 /// Run `fit` and report everything it allocated.
 fn measure(fit: impl FnOnce()) -> Window {
-    let start = LIVE.load(Relaxed);
-    ALLOCATIONS.store(0, Relaxed);
-    PEAK.store(start, Relaxed);
+    let start = LIVE.with(|live| live.get());
+    ALLOCATIONS.with(|n| n.set(0));
+    PEAK.with(|peak| peak.set(start));
     fit();
     Window {
-        allocations: ALLOCATIONS.load(Relaxed),
-        peak_bytes: PEAK.load(Relaxed).saturating_sub(start),
+        allocations: ALLOCATIONS.with(|n| n.get()),
+        peak_bytes: PEAK.with(|peak| peak.get()).saturating_sub(start),
     }
 }
 
@@ -272,6 +286,53 @@ fn test_fit_refuses_row_past_max_term_bytes_without_the_row_map() {
     assert!(
         window.peak_bytes <= 8 * 1024,
         "fit peaked at {} bytes for a 1 KiB key budget",
+        window.peak_bytes
+    );
+}
+
+/// Regression for #619: a large allocation made by a foreign thread while the
+/// window is open must not be charged to `fit`. With process-wide counters the
+/// 256 KiB buffer below landed in the peak and tripped the 8 KiB budget on
+/// Windows, whenever the harness or a polars/rayon worker allocated mid-fit.
+#[test]
+fn test_foreign_thread_allocations_are_excluded() {
+    let _guard = measuring();
+    let text: String = (0u32..256)
+        .map(|i| char::from_u32(0xE000 + i).expect("private use area"))
+        .collect();
+    let df = one_row(&text);
+    let mut v = CharacterNGramVectorizer::new()
+        .column("text")
+        .ngram_range(1, 1)
+        .max_term_bytes(1024);
+
+    let (allocated_tx, allocated_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let window = measure(|| {
+        let foreign = std::thread::spawn(move || {
+            // Deliberately far above the 8 KiB peak budget.
+            let hog = vec![0u8; 256 * 1024];
+            allocated_tx.send(()).expect("allocation signalled");
+            release_rx.recv().expect("release signal");
+            drop(hog);
+        });
+        // Hold the foreign buffer for the whole measured window.
+        allocated_rx.recv().expect("foreign thread allocated");
+        let err = v.fit(df).expect_err("256 keys cannot fit in 1 KiB");
+        assert!(err.to_string().contains("budget of 1024"), "{err}");
+        release_tx.send(()).expect("release foreign thread");
+        foreign.join().expect("foreign thread joined");
+    });
+
+    assert!(
+        window.allocations < 64,
+        "fit allocated {} times for a 1 KiB key budget",
+        window.allocations
+    );
+    assert!(
+        window.peak_bytes <= 8 * 1024,
+        "a foreign thread's 256 KiB allocation leaked into the measured peak: {} bytes",
         window.peak_bytes
     );
 }

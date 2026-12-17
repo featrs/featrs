@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::TimeUnit as PolarsTimeUnit;
@@ -25,6 +25,7 @@ const NANOS_PER_DAY: f64 = 86_400_000_000_000.0;
 
 /// The unit in which elapsed time is expressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimeUnit {
     /// Elapsed time in seconds.
     Seconds,
@@ -74,6 +75,7 @@ impl TimeUnit {
 /// column. [`Min`](ReferenceTime::Min) and [`Max`](ReferenceTime::Max) learn
 /// the per-column reference from the fit-time data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ReferenceTime {
     /// A user-supplied reference timestamp, as microseconds since the Unix epoch.
     Fixed(i64),
@@ -85,6 +87,7 @@ pub enum ReferenceTime {
 
 /// The per-column learned reference, in canonical physical units.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum ReferenceValue {
     /// Days since the Unix epoch (`Date` columns).
     Days(i64),
@@ -153,6 +156,7 @@ enum ReferenceValue {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimeSince {
     fitted: bool,
     /// Resolved at fit time: either the explicit configuration from
@@ -494,8 +498,7 @@ impl FeatureNamesOut for TimeSince {
             .iter()
             .map(|col| format!("{col}_since_{}", self.unit.suffix()))
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "TimeSince")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "TimeSince")
     }
 }
 
