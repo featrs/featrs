@@ -8,7 +8,8 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_term_count, require_f64_columns, series_mul, series_pow,
+    DEFAULT_MAX_TERMS, check_term_count, check_term_finite, require_f64_columns, series_mul,
+    series_pow,
 };
 use polars::prelude::*;
 use std::collections::HashSet;
@@ -51,6 +52,7 @@ use std::collections::HashSet;
 /// assert_eq!(result.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PolynomialFeatures {
     fitted: bool,
     degree: usize,
@@ -330,6 +332,7 @@ impl PolynomialFeatures {
 /// Provides a more ergonomic way to configure polynomial feature generation.
 /// Every setting except `degree` defaults to the value
 /// [`PolynomialFeatures::new`] uses.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PolynomialFeaturesBuilder {
     degree: Option<usize>,
     interaction_only: bool,
@@ -542,6 +545,8 @@ impl Transform<DataFrame> for PolynomialFeatures {
         let emit = |power: &[usize]| {
             let mut has_terms = false;
             let mut series_vec: Option<Series> = None;
+            // The input columns this term multiplies, for the overflow check.
+            let mut factors: Vec<Series> = Vec::new();
 
             for (j, &p) in power.iter().enumerate() {
                 if p == 0 {
@@ -560,6 +565,7 @@ impl Transform<DataFrame> for PolynomialFeatures {
                     })?
                     .as_materialized_series()
                     .clone();
+                factors.push(orig_series.clone());
 
                 if !has_terms {
                     series_vec = Some(if p > 1 {
@@ -585,6 +591,12 @@ impl Transform<DataFrame> for PolynomialFeatures {
             }
 
             if let (Some(s), Some(col_name)) = (series_vec, Self::term_name(power, input_columns)) {
+                // A degree-1 term is the input column itself; anything
+                // higher was computed and can overflow.
+                if power.iter().sum::<usize>() > 1 {
+                    let factor_refs: Vec<&Series> = factors.iter().collect();
+                    check_term_finite(&s, &factor_refs, "PolynomialFeatures", &col_name)?;
+                }
                 let mut renamed = s.clone();
                 renamed.rename(col_name.as_str().into());
                 columns.push(Column::from(renamed));
@@ -1354,5 +1366,148 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn ab(a: &[Option<f64>], b: &[Option<f64>]) -> DataFrame {
+        DataFrame::new(
+            a.len(),
+            vec![
+                Column::from(Series::new("a".into(), a)),
+                Column::from(Series::new("b".into(), b)),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn overflow_message(result: Result<DataFrame>) -> String {
+        match result {
+            Err(Error::InvalidInput(msg)) => msg,
+            other => panic!("expected InvalidInput for an overflowing term, got {other:?}"),
+        }
+    }
+
+    /// Regression for #554: the issue's frame. Every square and the cross
+    /// term overflow; the error names the first one and its input column.
+    #[test]
+    fn test_overflowing_square_is_rejected() {
+        let df = ab(&[Some(2e154), Some(3e154)], &[Some(2e154), Some(3e154)]);
+        let mut poly = PolynomialFeatures::new(2).unwrap();
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("PolynomialFeatures"), "{msg}");
+        assert!(msg.contains("term 'b^' overflows at row 0"), "{msg}");
+        assert!(
+            msg.contains("('b' = 2e154)"),
+            "names the column once: {msg}"
+        );
+    }
+
+    /// NaN, inf and null input before the overflow pass through; the error
+    /// names the first row whose finite input overflows (#554 review).
+    #[test]
+    fn test_overflow_row_after_non_finite_input() {
+        let df = ab(
+            &[
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                None,
+                Some(1.0),
+                Some(2e154),
+                Some(f64::NAN),
+            ],
+            &[Some(1.0); 6],
+        );
+        let mut poly = PolynomialFeatures::new(2).unwrap();
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^' overflows at row 4"), "{msg}");
+        assert!(msg.contains("('a' = 2e154)"), "{msg}");
+    }
+
+    /// Without the bias column the same term and row are reported.
+    #[test]
+    fn test_overflow_without_bias_is_rejected() {
+        let df = ab(&[Some(1.0), Some(2e154)], &[Some(1.0), Some(1.0)]);
+        let mut poly = PolynomialFeatures::new(2).unwrap().include_bias(false);
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^' overflows at row 1"), "{msg}");
+        assert!(msg.contains("('a' = 2e154)"), "{msg}");
+    }
+
+    /// A multi-chunk frame reports the row index across chunks.
+    #[test]
+    fn test_overflow_row_in_second_chunk() {
+        let mut df = ab(&[Some(1.0), Some(f64::NAN)], &[Some(1.0), Some(1.0)]);
+        df.vstack_mut(&ab(
+            &[Some(f64::INFINITY), Some(3e154)],
+            &[Some(1.0), Some(1.0)],
+        ))
+        .unwrap();
+        assert!(df.column("a").unwrap().as_materialized_series().n_chunks() > 1);
+        let mut poly = PolynomialFeatures::new(2).unwrap();
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^' overflows at row 3"), "{msg}");
+        assert!(msg.contains("('a' = 3e154)"), "{msg}");
+    }
+
+    /// Only the cross term overflows: `a` is large and `b` is moderate, so
+    /// `a^2` alone would fit when `a` is not squared.
+    #[test]
+    fn test_overflowing_cross_term_is_rejected() {
+        let df = ab(&[Some(1e300)], &[Some(1e10)]);
+        let mut poly = PolynomialFeatures::new(2).unwrap().interaction_only(true);
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("'a' = 1e300"), "{msg}");
+        assert!(msg.contains("'b' = 1e10"), "{msg}");
+        // The negative direction overflows to -inf and is refused too.
+        let neg = ab(&[Some(-1e300)], &[Some(1e10)]);
+        overflow_message(poly.transform(neg));
+    }
+
+    /// Degree 3 overflows sooner: three factors near 1e103 pass f64::MAX.
+    #[test]
+    fn test_degree_three_overflow_is_rejected() {
+        let col = |n: &str| Column::from(Series::new(n.into(), &[1e103_f64]));
+        let df = DataFrame::new(1, vec![col("a"), col("b"), col("c")]).unwrap();
+        let mut poly = PolynomialFeatures::new(3).unwrap().interaction_only(true);
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        for name in ["'a' = 1e103", "'b' = 1e103", "'c' = 1e103"] {
+            assert!(msg.contains(name), "{msg}");
+        }
+    }
+
+    /// Large results that fit, nulls, and NaN or infinite input are left
+    /// alone: only finite factors with a non-finite term are refused.
+    #[test]
+    fn test_finite_results_and_non_finite_input_pass_through() {
+        let df = ab(
+            &[Some(1e150), None, Some(f64::NAN), Some(f64::INFINITY)],
+            &[Some(1e150), Some(1e300), Some(1e300), Some(2.0)],
+        );
+        let mut poly = PolynomialFeatures::new(2).unwrap();
+        poly.fit(df.clone()).unwrap();
+        // Row 1 has a null `a` next to a `b` whose square overflows, so it
+        // must be refused for `b^2` but not because of the null.
+        let msg = overflow_message(poly.transform(df.clone()));
+        assert!(msg.contains("'b' = 1e300"), "{msg}");
+        assert!(msg.contains("row 1"), "{msg}");
+
+        let ok = ab(
+            &[Some(1e150), None, Some(f64::NAN), Some(f64::INFINITY)],
+            &[Some(1e150), Some(1.0), Some(1.0), Some(2.0)],
+        );
+        let out = poly.transform(ok).unwrap();
+        let a2: Vec<Option<f64>> = out.column("a^").unwrap().f64().unwrap().iter().collect();
+        assert!(
+            a2[0].is_some_and(|v| v.is_finite() && v > 9.9e299),
+            "{a2:?}"
+        );
+        assert_eq!(a2[1], None);
+        assert!(a2[2].unwrap().is_nan());
+        assert_eq!(a2[3], Some(f64::INFINITY));
     }
 }

@@ -184,25 +184,6 @@ pub(crate) fn with_fresh_generated_names(
     Ok(names)
 }
 
-/// Append generated names the way `DataFrame::with_column` applies them: a
-/// generated name that already exists keeps its position and is not repeated.
-///
-/// This mirrors transformers that append with `with_column`; for those a
-/// colliding name replaces the input column rather than creating a duplicate.
-pub(crate) fn with_generated_names(
-    input_columns: &[String],
-    generated: impl IntoIterator<Item = String>,
-) -> Vec<String> {
-    let mut seen: HashSet<_> = input_columns.iter().cloned().collect();
-    let mut names = input_columns.to_vec();
-    names.extend(
-        generated
-            .into_iter()
-            .filter(|name| seen.insert(name.clone())),
-    );
-    names
-}
-
 /// Reject duplicate names before a composition layer reports a schema.
 pub(crate) fn ensure_unique_names(names: &[String], who: &str) -> Result<()> {
     let mut seen = HashSet::with_capacity(names.len());
@@ -225,13 +206,6 @@ mod tests {
     fn identity_names_rejects_unfitted() {
         let err = identity_names(false, "Test", &["a".to_string()]).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)));
-    }
-
-    #[test]
-    fn with_generated_names_replaces_existing_names() {
-        let input = vec!["a".to_string(), "b".to_string()];
-        let names = with_generated_names(&input, ["x", "b", "y", "x"].map(str::to_owned));
-        assert_eq!(names, vec!["a", "b", "x", "y"]);
     }
 
     #[test]

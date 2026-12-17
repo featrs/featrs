@@ -143,6 +143,7 @@ impl HashSeeds {
 /// assert_eq!(hashed.width(), 1024);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FeatureHasher {
     fitted: bool,
     columns: Vec<String>,

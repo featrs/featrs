@@ -20,6 +20,67 @@ pub trait ScoreFunction: Send + Sync {
     /// Scores may be positive infinity when a feature separates the target
     /// perfectly. Equal scores retain their input-column order in [`SelectKBest`].
     fn score(&self, x: &DataFrame, y: &Column) -> Result<Vec<(String, f64)>>;
+
+    /// The stable name this scorer is serialized under, or `None` if it
+    /// cannot be serialized.
+    ///
+    /// With the `serde` feature, [`SelectKBest`] and
+    /// [`SelectPercentile`](crate::feature_selection::SelectPercentile) store
+    /// their score function by this name. The built-in scorers return
+    /// `"f_classif"` ([`FClassif`]) and `"f_regression"` ([`FRegression`]);
+    /// only those names deserialize. A custom scorer keeps the default `None`,
+    /// and serializing a selector that holds one returns an error.
+    fn serde_name(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// [`ScoreFunction::serde_name`] of [`FClassif`].
+const F_CLASSIF_NAME: &str = "f_classif";
+
+/// [`ScoreFunction::serde_name`] of [`FRegression`].
+const F_REGRESSION_NAME: &str = "f_regression";
+
+/// Serialize a boxed [`ScoreFunction`] by its
+/// [`serde_name`](ScoreFunction::serde_name), and deserialize a built-in
+/// scorer from that name.
+#[cfg(feature = "serde")]
+pub(crate) mod score_fn_serde {
+    use super::{F_CLASSIF_NAME, F_REGRESSION_NAME, FClassif, FRegression, ScoreFunction};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Write the scorer's name, or fail for a scorer without one.
+    // `serde(with)` passes a reference to the field itself.
+    #[allow(clippy::borrowed_box)]
+    pub(crate) fn serialize<S: Serializer>(
+        score_fn: &Box<dyn ScoreFunction>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match score_fn.serde_name() {
+            Some(name) => serializer.serialize_str(name),
+            None => Err(serde::ser::Error::custom(
+                "cannot serialize a custom ScoreFunction: only the built-in \
+                 FClassif and FRegression scorers are serializable. Override \
+                 ScoreFunction::serde_name only for a scorer this crate can \
+                 rebuild, or refit the selector after loading.",
+            )),
+        }
+    }
+
+    /// Rebuild a built-in scorer from its name.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Box<dyn ScoreFunction>, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        match name.as_str() {
+            F_CLASSIF_NAME => Ok(Box::new(FClassif::new())),
+            F_REGRESSION_NAME => Ok(Box::new(FRegression::new())),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[F_CLASSIF_NAME, F_REGRESSION_NAME],
+            )),
+        }
+    }
 }
 
 /// ANOVA F-value scoring function.
@@ -63,6 +124,10 @@ impl Default for FClassif {
 }
 
 impl ScoreFunction for FClassif {
+    fn serde_name(&self) -> Option<&'static str> {
+        Some(F_CLASSIF_NAME)
+    }
+
     fn score(&self, x: &DataFrame, y: &Column) -> Result<Vec<(String, f64)>> {
         let y_ca = y.as_materialized_series().f64().map_err(|_| {
             Error::InvalidInput(format!(
@@ -270,6 +335,10 @@ impl Default for FRegression {
 }
 
 impl ScoreFunction for FRegression {
+    fn serde_name(&self) -> Option<&'static str> {
+        Some(F_REGRESSION_NAME)
+    }
+
     fn score(&self, x: &DataFrame, y: &Column) -> Result<Vec<(String, f64)>> {
         let y_ca = y.as_materialized_series().f64().map_err(|_| {
             Error::InvalidInput(format!(
@@ -426,9 +495,11 @@ impl ScoreFunction for FRegression {
 /// assert_eq!(selected.width(), 1);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SelectKBest {
     fitted: bool,
     k: usize,
+    #[cfg_attr(feature = "serde", serde(with = "score_fn_serde"))]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
     scores: Option<Vec<(String, f64)>>,

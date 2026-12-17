@@ -14,7 +14,7 @@
 
 use crate::traits::FeatureNamesOut;
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::collect_fit_frame;
+use crate::traits::lazy::{collect_fit_frame, literal_column};
 use crate::traits::output_names::identity_names;
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -50,6 +50,7 @@ use polars::prelude::*;
 /// assert_eq!(binarized.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Binarizer {
     fitted: bool,
     threshold: f64,
@@ -213,7 +214,7 @@ impl TransformLazy for Binarizer {
 
         let threshold = self.threshold;
         for name in &col_names {
-            let value = col(name.as_str());
+            let value = literal_column(name);
             let binarized = when(value.clone().is_null())
                 .then(lit(NULL))
                 .otherwise(

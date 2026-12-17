@@ -32,6 +32,7 @@ use crate::util::{replace_f64_column, require_f64_columns};
 
 /// The power transformation method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PowerMethod {
     /// Yeo-Johnson: works on positive and negative values.
     YeoJohnson,
@@ -46,6 +47,7 @@ const LAMBDA_MAX: f64 = 5.0;
 /// precision needs for lambda in `[-5, 5]`.
 const GOLDEN_ITERS: usize = 100;
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct PowerParam {
     name: String,
     lambda: f64,
@@ -76,6 +78,7 @@ struct PowerParam {
 /// assert_eq!(result.height(), 5);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PowerTransformer {
     fitted: bool,
     method: PowerMethod,

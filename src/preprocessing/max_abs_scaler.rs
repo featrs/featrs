@@ -12,7 +12,7 @@ use crate::traits::inverse::{HasInverse, InverseTransform};
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{replace_f64_column, replace_f64_column_finite, require_f64_columns};
 
 /// Scale features by their maximum absolute value into `[-1, 1]`.
 ///
@@ -48,11 +48,13 @@ use crate::util::{replace_f64_column, require_f64_columns};
 /// assert_eq!(scaled.height(), 2);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MaxAbsScaler {
     fitted: bool,
     max_abs: Option<Vec<f64>>,
     column_names: Option<Vec<String>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PerColumnOnlineStatistics>,
 }
 
@@ -224,7 +226,7 @@ impl Transform<DataFrame> for MaxAbsScaler {
 
         let mut out = x.clone();
         for (name, scale) in names.iter().zip(max_abs) {
-            replace_f64_column(&mut out, name, "MaxAbsScaler", "transform", |v| {
+            replace_f64_column_finite(&mut out, name, "MaxAbsScaler", "transform", |v| {
                 if *scale == 0.0 {
                     // All-zero column at fit time: division by zero is
                     // undefined, so the value is passed through unchanged.

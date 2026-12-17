@@ -1,0 +1,105 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "featrs"
+description = "Polars-native feature engineering transformers with a scikit-learn compatible API, powered by Rust"
+readme = "README.md"
+license = "MIT"
+# Not "LICENSE": the sdist puts the workspace root (with its own LICENSE) at
+# its top level, and maturin refuses to add two files at one path.
+license-files = ["LICENSE.txt"]
+authors = [{ name = "Aditya Vikram Mahendru" }]
+requires-python = ">=3.11"
+dynamic = ["version"]
+keywords = ["feature-engineering", "machine-learning", "preprocessing", "polars", "scikit-learn"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+# polars is the native data model; numpy backs ndarray input/output.
+# polars 1.28 is the first release with the series export pyo3-polars uses.
+dependencies = ["polars>=1.28", "numpy>=1.26"]
+
+[project.optional-dependencies]
+pandas = ["pandas>=2.1", "pyarrow>=15"]
+sklearn = ["scikit-learn>=1.6"]
+all = ["featrs[pandas,sklearn]"]
+
+[project.urls]
+Homepage = "https://github.com/featrs/featrs"
+Documentation = "https://github.com/featrs/featrs/blob/main/docs/python.md"
+Repository = "https://github.com/featrs/featrs"
+Issues = "https://github.com/featrs/featrs/issues"
+Changelog = "https://github.com/featrs/featrs/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+test = [
+    "pytest>=8",
+    "hypothesis>=6.100",
+    "pandas>=2.1",
+    "pyarrow>=15",
+    "scikit-learn>=1.6",
+    "scipy>=1.11",
+]
+# Pinned: a new ruff or mypy release can change lint results without a code change.
+lint = ["ruff==0.17.7", "mypy==2.4.1"]
+bench = ["psutil>=5.9", "pandas>=2.1", "pyarrow>=15", "scikit-learn>=1.6"]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    { include-group = "bench" },
+    "maturin>=1.9,<2",
+]
+
+[tool.maturin]
+python-source = "python"
+module-name = "featrs._featrs"
+features = ["pyo3/extension-module"]
+# Keep wheels small: strip symbols from release builds.
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "slow: long-running tests (sklearn estimator checks, large property runs)",
+]
+filterwarnings = ["error::featrs.exceptions.FeatrsWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "PT", "NPY", "PYI"]
+ignore = ["N803", "N806"]  # sklearn convention: capital X
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["python/featrs"]
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["pandas.*", "sklearn.*", "scipy.*", "pyarrow.*", "psutil.*"]
+ignore_missing_imports = true
+
+[tool.ruff.lint.isort]
+known-first-party = ["featrs"]
+known-local-folder = ["cases", "conftest"]

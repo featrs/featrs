@@ -20,6 +20,7 @@ use crate::util::{replace_f64_column, require_f64_columns};
 
 /// The rule used to derive per-column clipping bounds at [`fit`](Fit::fit).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ClipMethod {
     /// Tukey's fences: values outside `[Q1 - k·IQR, Q3 + k·IQR]` are
     /// clipped, where `IQR = Q3 - Q1` is the interquartile range of the
@@ -57,6 +58,7 @@ pub enum ClipMethod {
 }
 
 /// Per-column clipping bounds learned at [`fit`](Fit::fit) time.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct ClipParam {
     name: String,
     lo: f64,
@@ -133,12 +135,14 @@ struct ClipParam {
 /// assert_eq!(clipped.height(), 5);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OutlierClipper {
     fitted: bool,
     columns: Option<Vec<String>>,
     method: ClipMethod,
     bounds: Option<Vec<ClipParam>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PerColumnOnlineStatistics>,
 }
 
