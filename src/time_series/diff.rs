@@ -32,6 +32,7 @@ use super::{column_names, ensure_new_column, push_generated};
 /// assert_eq!(diffed.height(), 4);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Difference {
     fitted: bool,
     columns: Vec<String>,

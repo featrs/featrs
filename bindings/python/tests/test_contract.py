@@ -1,0 +1,223 @@
+"""The estimator contract, checked for every registered transformer.
+
+Each transformer family registers example inputs in ``cases_<family>.py``;
+every test here runs once per case.
+"""
+
+from __future__ import annotations
+
+import copy
+import pickle
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+from sklearn.base import clone
+
+import featrs
+from featrs.exceptions import NotFittedError, SerializationError
+
+from cases import Case, all_cases
+from conftest import assert_frame_close
+
+CASES = all_cases()
+
+
+def _fit(case: Case):
+    est = case.make()
+    est.fit(case.X, case.y)
+    return est
+
+
+@pytest.fixture(params=CASES, ids=[c.id for c in CASES])
+def case(request: pytest.FixtureRequest) -> Case:
+    return request.param
+
+
+def test_every_public_transformer_has_a_case() -> None:
+    covered = {type(c.make()).__name__ for c in CASES}
+    public = {
+        name
+        for name in featrs.__all__
+        if isinstance(getattr(featrs, name), type)
+        and issubclass(getattr(featrs, name), featrs.FeatrsTransformer)
+        and getattr(featrs, name) is not featrs.FeatrsTransformer
+    }
+    assert public - covered == set()
+
+
+def test_fit_returns_self(case: Case) -> None:
+    est = case.make()
+    assert est.fit(case.X, case.y) is est
+
+
+def test_fit_transform_matches_fit_then_transform(case: Case) -> None:
+    if not case.transform_matches_fit_transform:
+        pytest.skip("transformer treats training rows specially in fit_transform")
+    a = case.make().fit_transform(case.X, case.y)
+    b = _fit(case).transform(case.X)
+    assert_frame_close(a, b)
+
+
+def test_output_columns_match_feature_names_out(case: Case) -> None:
+    est = _fit(case)
+    out = est.transform(case.X)
+    assert list(est.get_feature_names_out()) == out.columns
+    assert est.n_features_in_ == case.X.width
+    assert list(est.feature_names_in_) == case.X.columns
+
+
+def test_unfitted_transform_raises(case: Case) -> None:
+    est = case.make()
+    with pytest.raises(NotFittedError):
+        est.transform(case.X)
+    with pytest.raises(NotFittedError):
+        est.get_feature_names_out()
+    # sklearn's contract: also a ValueError and an AttributeError.
+    assert issubclass(NotFittedError, ValueError)
+    assert issubclass(NotFittedError, AttributeError)
+
+
+def test_clone_and_params(case: Case) -> None:
+    est = case.make()
+    params = est.get_params()
+    cloned = clone(est)
+    assert type(cloned) is type(est)
+    assert cloned.get_params().keys() == params.keys()
+    for k, v in params.items():
+        assert cloned.get_params()[k] == v
+    # set_params round trip
+    assert est.set_params(**params) is est
+    with pytest.raises(ValueError, match="Invalid parameter"):
+        est.set_params(not_a_parameter=1)
+    assert type(est).__name__ in repr(est)
+
+
+def test_clone_of_fitted_is_unfitted(case: Case) -> None:
+    est = _fit(case)
+    cloned = clone(est)
+    with pytest.raises(NotFittedError):
+        cloned.transform(case.X)
+
+
+def test_pickle_round_trip(case: Case) -> None:
+    unfitted = pickle.loads(pickle.dumps(case.make()))
+    assert unfitted.get_params().keys() == case.make().get_params().keys()
+
+    est = _fit(case)
+    if not case.picklable:
+        with pytest.raises(SerializationError):
+            pickle.dumps(est)
+        return
+    expected = est.transform(case.X)
+    for protocol in (2, pickle.HIGHEST_PROTOCOL):
+        restored = pickle.loads(pickle.dumps(est, protocol=protocol))
+        assert_frame_close(restored.transform(case.X), expected, rtol=0, atol=0)
+        assert list(restored.get_feature_names_out()) == list(est.get_feature_names_out())
+    assert_frame_close(copy.deepcopy(est).transform(case.X), expected, rtol=0, atol=0)
+
+
+def test_corrupt_pickle_payload_raises(case: Case) -> None:
+    if not case.picklable:
+        pytest.skip("not picklable")
+    est = _fit(case)
+    state = est.__getstate__()
+    state["_core_bytes"] = state["_core_bytes"][:12] + b"\x00garbage"
+    restored = type(est).__new__(type(est))
+    with pytest.raises(SerializationError):
+        restored.__setstate__(state)
+
+
+def test_pandas_round_trip(case: Case) -> None:
+    est = _fit(case)
+    expected = est.transform(case.X)
+    pdf = case.X.to_pandas()
+    pdf.index = pd.RangeIndex(100, 100 + len(pdf))
+    out = est.transform(pdf)
+    assert isinstance(out, pd.DataFrame)
+    assert list(out.columns) == expected.columns
+    assert out.index.equals(pdf.index) or len(out) != len(pdf)
+    assert_frame_close(pl.from_pandas(out.reset_index(drop=True)), expected, rtol=1e-12)
+
+
+def test_set_output(case: Case) -> None:
+    est = _fit(case)
+    expected = est.transform(case.X)
+    assert isinstance(est.set_output(transform="pandas").transform(case.X), pd.DataFrame)
+    arr = est.set_output(transform="numpy").transform(case.X)
+    assert isinstance(arr, np.ndarray)
+    assert arr.shape == expected.shape
+    assert isinstance(est.set_output(transform="polars").transform(case.X), pl.DataFrame)
+    assert isinstance(est.set_output(transform="default").transform(case.X), pl.DataFrame)
+    with pytest.raises(ValueError, match="transform must be one of"):
+        est.set_output(transform="arrow")
+
+
+def test_numpy_input(case: Case) -> None:
+    if not case.numpy_ok:
+        pytest.skip("needs non-numeric columns")
+    arr = case.X.to_numpy()
+    est = case.make()
+    est.fit(arr, case.y)
+    out = est.transform(arr)
+    assert isinstance(out, np.ndarray)
+    assert not hasattr(est, "feature_names_in_")
+    assert est.n_features_in_ == arr.shape[1]
+    assert out.shape[1] == len(est.get_feature_names_out())
+    with pytest.raises(ValueError, match="features"):
+        est.transform(arr[:, :-1] if arr.shape[1] > 1 else np.hstack([arr, arr]))
+
+
+def test_refit_replaces_state(case: Case) -> None:
+    est = _fit(case)
+    first = est.transform(case.X)
+    est.fit(case.X, case.y)
+    assert_frame_close(est.transform(case.X), first, rtol=0, atol=0)
+
+
+def test_concurrent_transform(case: Case) -> None:
+    est = _fit(case)
+    expected = est.transform(case.X)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: est.transform(case.X), range(32)))
+    for r in results:
+        assert_frame_close(r, expected, rtol=0, atol=0)
+
+
+def test_concurrent_fit_on_separate_instances(case: Case) -> None:
+    expected = _fit(case).transform(case.X)
+
+    def run(_: int) -> pl.DataFrame:
+        return case.make().fit_transform(case.X, case.y)
+
+    if not case.transform_matches_fit_transform:
+        expected = case.make().fit_transform(case.X, case.y)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for r in pool.map(run, range(16)):
+            assert_frame_close(r, expected, rtol=0, atol=0)
+
+
+def test_input_is_not_mutated(case: Case) -> None:
+    X = case.X.clone()
+    est = case.make()
+    est.fit_transform(X, case.y)
+    est.transform(X)
+    assert_frame_close(X, case.X, rtol=0, atol=0)
+
+
+@pytest.mark.slow
+# featrs implements the estimator contract itself so scikit-learn stays an
+# optional dependency; check_estimator warns about that, which is expected.
+@pytest.mark.filterwarnings("ignore:Estimator .* does not inherit from:UserWarning")
+def test_sklearn_check_estimator(case: Case) -> None:
+    if case.skip_check_estimator:
+        pytest.skip(case.skip_check_estimator)
+    from sklearn.utils.estimator_checks import check_estimator
+
+    check_estimator(
+        case.make(),
+        expected_failed_checks=case.expected_failed_checks,
+        on_skip=None,
+    )

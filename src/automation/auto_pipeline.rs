@@ -396,8 +396,8 @@ impl AutoPipelineConfig {
 /// available through [`prepared_pipeline`](AutoPipeline::prepared_pipeline).
 ///
 /// `AutoPipeline` owns the assembled [`Pipeline`], so the pipeline is refitted
-/// as a unit and its steps keep their configuration across re-fits. The one-hot
-/// output budget set by [`max_output_cells`](AutoPipeline::max_output_cells) is
+/// as a unit and its steps keep their configuration across re-fits. The
+/// encoders' output budget set by [`max_output_cells`](AutoPipeline::max_output_cells) is
 /// kept across re-fits too; changing it after `fit` clears the fitted plan and
 /// requires a re-fit, because the budget is baked into the assembled encoder.
 pub struct AutoPipeline {
@@ -425,12 +425,16 @@ impl AutoPipeline {
         }
     }
 
-    /// Set the one-hot output-cell budget (default
+    /// Set the output-cell budget of the internal encoders (default
     /// [`DEFAULT_MAX_OUTPUT_CELLS`]).
     ///
     /// The internal [`OneHotEncoder`] rejects an output of more than `n` cells
-    /// (rows times one-hot columns) before allocating it. The pipeline reports
-    /// this encoder error as [`Error::InvalidInput`] with the original message.
+    /// (rows times one-hot columns) at transform, before allocating it, and the
+    /// internal [`FeatureHasher`] rejects more than `n` cells (rows times hash
+    /// buckets) at fit as well as at transform. Both errors are reported as
+    /// [`Error::InvalidInput`] with the original message. The budget applies
+    /// only to the encoders in the fitted plan, so a target-encoded column is
+    /// not checked against `hash_buckets`.
     ///
     /// The budget is baked into the assembled encoder when [`fit`](Fit::fit)
     /// runs. Changing it after a successful fit clears the fitted plan, so
@@ -709,10 +713,16 @@ impl AutoPipeline {
         } else {
             planned.clone()
         };
+        // The detector is used only to classify columns, which does not depend
+        // on its bucket count or budget. The assembled encoders enforce
+        // `hash_buckets` and `max_output_cells` on the outputs the plan
+        // actually produces, so a target-encoded column is not rejected over a
+        // hasher it never uses. Fitting the detector's encoders allocates no
+        // output.
         let mut detector = AutoTypeDetector::new()
             .cat_threshold(config.cat_threshold)
-            .hash_buckets(config.hash_buckets)
-            .max_output_cells(self.max_output_cells);
+            .hash_buckets(1)
+            .max_output_cells(usize::MAX);
         detector.fit(detection_frame)?;
         let detected: HashMap<String, ColumnType> = detector
             .column_types()
@@ -837,7 +847,10 @@ impl AutoPipeline {
             let refs = column_refs(&high_cardinality);
             entries.push((
                 "high_cardinality".to_string(),
-                Box::new(FeatureHasher::new(&refs, config.hash_buckets)),
+                Box::new(
+                    FeatureHasher::new(&refs, config.hash_buckets)
+                        .max_output_cells(self.max_output_cells),
+                ),
                 high_cardinality,
             ));
         }
@@ -1000,7 +1013,27 @@ impl Fit<DataFrame> for AutoPipeline {
             .collect();
 
         let mut pipeline = self.assemble(&features, y.as_ref(), classification)?;
+        let feature_names: Vec<String> = self
+            .feature_schema
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         pipeline.fit(features)?;
+        // `Pipeline::fit` never transforms its last step, and the column
+        // transformer only rejects colliding output names (an input column
+        // named like a generated one, e.g. `color_red`) when it builds its
+        // output. Plan the names now, so a plan whose `transform` would always
+        // fail is rejected here.
+        if let Err(e) = pipeline.feature_names_out(&feature_names) {
+            self.feature_schema.clear();
+            return Err(match e {
+                Error::InvalidInput(msg) => Error::InvalidInput(format!(
+                    "AutoPipeline.fit: the fitted plan cannot produce its output: {msg} \
+                     Rename the input column that collides with a generated name."
+                )),
+                other => other,
+            });
+        }
         self.inner = Some(pipeline);
         self.fitted = true;
         Ok(())
@@ -1364,6 +1397,92 @@ mod tests {
             .map(|name| name.as_str())
             .collect();
         assert_eq!(names, vec!["city_a", "city_b"]);
+    }
+
+    /// #614: an input column named like a generated output column makes every
+    /// `transform` fail, so `fit` rejects the plan instead of succeeding.
+    #[test]
+    fn fit_rejects_a_plan_whose_output_names_collide() {
+        // One-hot output `color_red` next to an input column `color_red`.
+        let one_hot = frame(vec![
+            str_column("color", &["red", "blue", "red", "blue"]),
+            f64_column("color_red", &[0.5, 1.5, 2.5, 3.5]),
+        ]);
+        // Hashed output `hashed_0` next to an input column `hashed_0`.
+        let hashed = frame(vec![
+            str_column("user", &["a", "b", "c", "d"]),
+            f64_column("hashed_0", &[0.5, 1.5, 2.5, 3.5]),
+        ]);
+        let configs = [
+            AutoPipelineConfig::default(),
+            AutoPipelineConfig::default()
+                .cat_threshold(2)
+                .hash_buckets(3),
+        ];
+        for (x, config, name) in [
+            (one_hot, configs[0].clone(), "color_red"),
+            (hashed, configs[1].clone(), "hashed_0"),
+        ] {
+            let mut pipeline = AutoPipeline::new(config);
+            let err = pipeline.fit(x.clone()).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput(m) if m.contains(name)),
+                "{name}: {err:?}"
+            );
+            assert!(matches!(
+                pipeline.transform(x).unwrap_err(),
+                Error::NotFitted(_)
+            ));
+        }
+    }
+
+    /// #613: the pipeline forwards its budget to the automatic feature hasher.
+    #[test]
+    fn max_output_cells_budget_is_forwarded_to_the_feature_hasher() {
+        // 4 distinct values over cat_threshold(2) are hashed into 3
+        // buckets: 4 rows x 3 buckets = 12 cells, checked at fit.
+        let x = frame(vec![str_column("user", &["a", "b", "c", "d"])]);
+        let config = AutoPipelineConfig::default()
+            .cat_threshold(2)
+            .hash_buckets(3);
+        let err = AutoPipeline::new(config.clone())
+            .max_output_cells(11)
+            .fit(x.clone())
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("max_output_cells budget of 11"),
+            "{err}"
+        );
+
+        let mut exact = AutoPipeline::new(config).max_output_cells(12);
+        exact.fit(x.clone()).unwrap();
+        assert_eq!(exact.transform(x).unwrap().width(), 3);
+    }
+
+    /// #621: a target-encoded column is not checked against a hasher budget,
+    /// because the plan builds no hasher for it.
+    #[test]
+    fn target_encoded_column_ignores_the_hasher_budget() {
+        // 4 distinct values over cat_threshold(2) with a binary target are
+        // target-encoded: 4 rows x 1 column, though 4 x 3 buckets = 12 > 11.
+        let x = frame(vec![
+            str_column("user", &["a", "b", "c", "d"]),
+            Column::new("y".into(), &[0i64, 1, 0, 1]),
+        ]);
+        let config = AutoPipelineConfig::default()
+            .target("y")
+            .cat_threshold(2)
+            .hash_buckets(3);
+        let mut pipeline = AutoPipeline::new(config.clone()).max_output_cells(11);
+        pipeline.fit(x.clone()).unwrap();
+        let out = pipeline.transform(x.clone()).unwrap();
+        assert_eq!(out.get_column_names(), ["user"]);
+
+        // A bucket count too large to allocate is not checked either.
+        let mut huge = AutoPipeline::new(config.hash_buckets(usize::MAX)).max_output_cells(11);
+        huge.fit(x.clone()).unwrap();
+        assert_eq!(huge.transform(x).unwrap().get_column_names(), ["user"]);
     }
 
     /// #404: the pipeline forwards its one-hot budget to the automatic encoder,

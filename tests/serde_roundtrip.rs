@@ -1,0 +1,732 @@
+//! Every serde-enabled transformer survives a serialize/deserialize round trip.
+//!
+//! Each transformer is checked through the same helpers: an unfitted instance
+//! round-trips, still reports `NotFitted`, and fits to the same output as the
+//! original; a fitted instance round-trips and its `transform` output and
+//! `feature_names_out` match the original's exactly. Every value goes through
+//! two MessagePack encodings: `rmp_serde::to_vec`, which writes structs as
+//! positional arrays (not self-describing, so a field whose serialized form
+//! does not match its deserialized form fails), and `rmp_serde::to_vec_named`,
+//! the format the Python bindings pickle with.
+
+use featrs::prelude::*;
+use polars::prelude::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+fn roundtrip<T: Serialize + DeserializeOwned>(value: &T) -> T {
+    let named = rmp_serde::to_vec_named(value).expect("serialize (named) should succeed");
+    let _: T = rmp_serde::from_slice(&named).expect("deserialize (named) should succeed");
+    let bytes = rmp_serde::to_vec(value).expect("serialize should succeed");
+    rmp_serde::from_slice(&bytes).expect("deserialize should succeed")
+}
+
+fn names(df: &DataFrame) -> Vec<String> {
+    df.get_column_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn f64_col(name: &str, vals: &[f64]) -> Column {
+    Column::from(Series::new(name.into(), vals))
+}
+
+fn opt_f64_col(name: &str, vals: &[Option<f64>]) -> Column {
+    Column::from(Series::new(name.into(), vals))
+}
+
+fn str_col(name: &str, vals: &[&str]) -> Column {
+    Column::from(Series::new(name.into(), vals))
+}
+
+fn opt_str_col(name: &str, vals: &[Option<&str>]) -> Column {
+    Column::from(Series::new(name.into(), vals))
+}
+
+fn date_col(name: &str, vals: &[i32]) -> Column {
+    Series::new(name.into(), vals)
+        .cast(&DataType::Date)
+        .unwrap()
+        .into()
+}
+
+fn datetime_col(name: &str, vals: &[i64]) -> Column {
+    Series::new(name.into(), vals)
+        .cast(&DataType::Datetime(
+            polars::prelude::TimeUnit::Milliseconds,
+            None,
+        ))
+        .unwrap()
+        .into()
+}
+
+fn frame(height: usize, cols: Vec<Column>) -> DataFrame {
+    DataFrame::new(height, cols).unwrap()
+}
+
+fn numeric_df() -> DataFrame {
+    frame(
+        8,
+        vec![
+            f64_col("a", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 40.0]),
+            f64_col("b", &[2.0, 1.0, 4.0, 3.0, 6.0, 5.0, 8.0, 7.0]),
+            f64_col("c", &[1.0, 3.0, 2.0, 5.0, 4.0, 6.0, 0.5, 9.0]),
+        ],
+    )
+}
+
+fn missing_df() -> DataFrame {
+    frame(
+        5,
+        vec![
+            opt_f64_col("a", &[Some(1.0), None, Some(3.0), Some(4.0), Some(3.0)]),
+            opt_f64_col("b", &[Some(2.0), Some(3.0), None, Some(5.0), None]),
+        ],
+    )
+}
+
+fn categorical_df() -> DataFrame {
+    frame(
+        6,
+        vec![
+            f64_col("num", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            str_col("cat", &["red", "blue", "red", "green", "red", "blue"]),
+        ],
+    )
+}
+
+fn string_df() -> DataFrame {
+    frame(
+        4,
+        vec![
+            str_col("cat", &["red", "blue", "red", "green"]),
+            str_col("kind", &["x", "y", "x", "y"]),
+        ],
+    )
+}
+
+fn date_df() -> DataFrame {
+    frame(
+        4,
+        vec![
+            // 2024-01-01 (a US holiday) through 2024-01-04.
+            date_col("date", &[19_723, 19_724, 19_725, 19_726]),
+            f64_col("num", &[1.0, 2.0, 3.0, 4.0]),
+        ],
+    )
+}
+
+fn datetime_df() -> DataFrame {
+    frame(
+        3,
+        vec![datetime_col(
+            "ts",
+            &[1_700_000_000_000, 1_700_003_600_500, 1_700_090_000_250],
+        )],
+    )
+}
+
+fn text_df() -> DataFrame {
+    frame(
+        4,
+        vec![str_col(
+            "text",
+            &["the cat sat", "the dog sat", "a cat ran", "The Dog ran far"],
+        )],
+    )
+}
+
+fn y_binary() -> DataFrame {
+    frame(6, vec![f64_col("y", &[0.0, 1.0, 0.0, 1.0, 1.0, 0.0])])
+}
+
+fn y_numeric_classes() -> DataFrame {
+    frame(
+        8,
+        vec![f64_col("y", &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])],
+    )
+}
+
+fn y_regression() -> DataFrame {
+    frame(
+        8,
+        vec![f64_col("y", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 39.0])],
+    )
+}
+
+fn assert_frames_identical(expected: &DataFrame, actual: &DataFrame) {
+    assert_eq!(expected.schema(), actual.schema(), "schemas differ");
+    assert!(
+        expected.equals_missing(actual),
+        "frames differ:\n{expected}\n{actual}"
+    );
+}
+
+/// Round-trip an unfitted and a fitted `t`, checking that each restored copy
+/// behaves exactly like its original.
+fn check<T>(t: T, df: DataFrame)
+where
+    T: Fit<DataFrame, Output = ()>
+        + Transform<DataFrame, Output = DataFrame>
+        + FeatureNamesOut
+        + Serialize
+        + DeserializeOwned,
+{
+    let input = names(&df);
+
+    let mut unfitted = roundtrip(&t);
+    assert!(
+        matches!(unfitted.transform(df.clone()), Err(Error::NotFitted(_))),
+        "a restored unfitted transformer must report NotFitted"
+    );
+    unfitted
+        .fit(df.clone())
+        .expect("restored unfitted fit should succeed");
+
+    let mut fitted = t;
+    fitted.fit(df.clone()).expect("fit should succeed");
+    let expected = fitted.transform(df.clone()).expect("transform");
+
+    // The restored parameters fit to the same result as the originals.
+    assert_frames_identical(&expected, &unfitted.transform(df.clone()).unwrap());
+
+    let restored = roundtrip(&fitted);
+    assert_frames_identical(&expected, &restored.transform(df.clone()).unwrap());
+    assert_eq!(
+        fitted.feature_names_out(&input).unwrap(),
+        restored.feature_names_out(&input).unwrap()
+    );
+}
+
+/// [`check`] for a transformer fitted against a target.
+fn check_supervised<T>(t: T, df: DataFrame, y: DataFrame)
+where
+    T: FitSupervised<DataFrame, DataFrame>
+        + Transform<DataFrame, Output = DataFrame>
+        + FeatureNamesOut
+        + Serialize
+        + DeserializeOwned,
+{
+    let input = names(&df);
+
+    let mut unfitted = roundtrip(&t);
+    assert!(
+        matches!(unfitted.transform(df.clone()), Err(Error::NotFitted(_))),
+        "a restored unfitted transformer must report NotFitted"
+    );
+    unfitted
+        .fit(df.clone(), y.clone())
+        .expect("restored unfitted fit should succeed");
+
+    let mut fitted = t;
+    fitted.fit(df.clone(), y).expect("fit should succeed");
+    let expected = fitted.transform(df.clone()).expect("transform");
+
+    assert_frames_identical(&expected, &unfitted.transform(df.clone()).unwrap());
+
+    let restored = roundtrip(&fitted);
+    assert_frames_identical(&expected, &restored.transform(df.clone()).unwrap());
+    assert_eq!(
+        fitted.feature_names_out(&input).unwrap(),
+        restored.feature_names_out(&input).unwrap()
+    );
+}
+
+#[test]
+fn scalers_roundtrip() {
+    check(StandardScaler::new(), numeric_df());
+    check(
+        StandardScaler::new().with_mean(false).with_std(true),
+        numeric_df(),
+    );
+    check(MinMaxScaler::new().feature_range((-1.0, 2.0)), numeric_df());
+    check(RobustScaler::new(), numeric_df());
+    check(RobustScaler::new().with_centering(false), numeric_df());
+    check(MaxAbsScaler::new(), numeric_df());
+    check(Normalizer::l1(), numeric_df());
+    check(Normalizer::l2(), numeric_df());
+    check(Normalizer::max(), numeric_df());
+}
+
+#[test]
+fn elementwise_transforms_roundtrip() {
+    check(Binarizer::new(3.5), numeric_df());
+    check(PowerTransformer::new(), numeric_df());
+    check(
+        PowerTransformer::new()
+            .method(PowerMethod::BoxCox)
+            .standardize(false),
+        numeric_df(),
+    );
+    check(QuantileTransformer::new().n_quantiles(5), numeric_df());
+    check(
+        QuantileTransformer::new()
+            .n_quantiles(5)
+            .output_distribution(OutputDistribution::Normal),
+        numeric_df(),
+    );
+    check(OutlierClipper::new(), numeric_df());
+    check(
+        OutlierClipper::new()
+            .columns(&["a"])
+            .method(ClipMethod::ZScore { k: 1.5 }),
+        numeric_df(),
+    );
+    check(
+        OutlierClipper::new().method(ClipMethod::MAD { k: 2.0 }),
+        numeric_df(),
+    );
+    check(Winsorizer::new().quantiles(0.1, 0.9), numeric_df());
+    check(LogTransformer::new(), numeric_df());
+    check(
+        LogTransformer::new()
+            .columns(&["b"])
+            .method(LogMethod::LogBase(3.0)),
+        numeric_df(),
+    );
+    check(LogTransformer::new().method(LogMethod::Log1p), numeric_df());
+}
+
+#[test]
+fn imputers_roundtrip() {
+    check(SimpleImputer::mean(), missing_df());
+    check(SimpleImputer::median(), missing_df());
+    check(SimpleImputer::most_frequent(), missing_df());
+    check(SimpleImputer::constant(-7.5), missing_df());
+    check(MissingIndicator::new(&["a"]), missing_df());
+    check(MissingIndicator::all(), missing_df());
+}
+
+#[test]
+fn string_transforms_roundtrip() {
+    let messy = frame(
+        4,
+        vec![
+            opt_str_col(
+                "text",
+                &[
+                    Some("  Hello   WORLD  "),
+                    None,
+                    Some("id-42\tand  id-7"),
+                    Some("plain"),
+                ],
+            ),
+            f64_col("num", &[1.0, 2.0, 3.0, 4.0]),
+        ],
+    );
+    check(
+        StringCleaner::new()
+            .columns(&["text"])
+            .trim()
+            .collapse_internal_ws()
+            .case_style(CaseStyle::Title)
+            .replace(r"id-(\d+)", "<$1>")
+            .replace(r"(?P<w>World)", "[$w]"),
+        messy.clone(),
+    );
+    check(
+        StringCleaner::new()
+            .columns(&["text"])
+            .case_style(CaseStyle::Camel),
+        messy,
+    );
+    check(
+        RareCategoryGrouper::new()
+            .columns(&["cat"])
+            .threshold(Threshold::MinCount(2))
+            .other_label("rare"),
+        categorical_df(),
+    );
+    check(
+        RareCategoryGrouper::new()
+            .columns(&["cat"])
+            .threshold(Threshold::MinFrequency(0.3))
+            .treat_null_as_rare(true),
+        categorical_df(),
+    );
+}
+
+#[test]
+fn encoders_roundtrip() {
+    check(OneHotEncoder::new(), string_df());
+    check(
+        OneHotEncoder::new()
+            .drop_first(true)
+            .handle_unknown(HandleUnknown::Ignore),
+        string_df(),
+    );
+    check(
+        LabelEncoder::new(),
+        frame(4, vec![str_col("cat", &["b", "a", "c", "a"])]),
+    );
+    check(OrdinalEncoder::new(), string_df());
+    check(
+        OrdinalEncoder::new().handle_unknown(HandleUnknown::Ignore),
+        string_df(),
+    );
+    check(CountEncoder::new(), categorical_df());
+    check(FrequencyEncoder::new(), categorical_df());
+    check(BinaryEncoder::new(), categorical_df());
+    check(FeatureHasher::new(&["cat"], 4), categorical_df());
+    check(
+        FeatureHasher::new(&["cat", "kind"], 8).field_aware(true),
+        string_df(),
+    );
+    check(HolidayEncoder::new(), date_df());
+    check(
+        HolidayEncoder::new()
+            .columns(&["date"])
+            .country(HolidayCountry::GB),
+        date_df(),
+    );
+
+    check_supervised(TargetEncoder::new(), categorical_df(), y_binary());
+    check_supervised(
+        TargetEncoder::new().alpha(2.0),
+        categorical_df(),
+        y_binary(),
+    );
+    check_supervised(LeaveOneOutEncoder::new(), categorical_df(), y_binary());
+    check_supervised(
+        LeaveOneOutEncoder::new().alpha(1.5),
+        categorical_df(),
+        y_binary(),
+    );
+}
+
+#[test]
+fn feature_generators_roundtrip() {
+    check(InteractionFeatures::new(), numeric_df());
+    check(
+        InteractionFeatures::builder()
+            .columns(&["a", "b"])
+            .include_self_products(true)
+            .build(),
+        numeric_df(),
+    );
+    check(RatioFeatures::new(), numeric_df());
+    check(
+        RatioFeatures::new()
+            .columns(&["a", "c"])
+            .include_reciprocal(true)
+            .epsilon(1e-3),
+        numeric_df(),
+    );
+    check(
+        PolynomialFeatures::new(2).unwrap().include_bias(true),
+        numeric_df(),
+    );
+    check(
+        PolynomialFeatures::new(3).unwrap().interaction_only(true),
+        numeric_df(),
+    );
+    check(KBinsDiscretizer::new().n_bins(3), numeric_df());
+    check(
+        KBinsDiscretizer::new()
+            .n_bins(3)
+            .strategy(BinStrategy::Quantile)
+            .encode(EncodeMode::OneHot),
+        numeric_df(),
+    );
+    check(
+        KBinsDiscretizer::new()
+            .n_bins(2)
+            .strategy(BinStrategy::KMeans)
+            .encode(EncodeMode::OneHotDropFirst),
+        numeric_df(),
+    );
+}
+
+#[test]
+fn datetime_transforms_roundtrip() {
+    check(DatetimeFeatures::new(), date_df());
+    check(
+        DatetimeFeatures::new().columns(&["ts"]).components(&[
+            DatetimeComponent::Hour,
+            DatetimeComponent::Weekday,
+            DatetimeComponent::IsWeekend,
+        ]),
+        datetime_df(),
+    );
+    check(TimeSince::new(), date_df());
+    check(
+        TimeSince::new()
+            .unit(featrs::preprocessing::time_since::TimeUnit::Hours)
+            .reference(ReferenceTime::Max),
+        datetime_df(),
+    );
+    check(
+        TimeSince::new()
+            .unit(featrs::preprocessing::time_since::TimeUnit::Seconds)
+            .reference(ReferenceTime::Fixed(1_699_000_000_000_000_000)),
+        datetime_df(),
+    );
+}
+
+#[test]
+fn text_vectorizers_roundtrip() {
+    check(CountVectorizer::new().column("text"), text_df());
+    check(
+        CountVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex(r"[a-z]+".into()))
+            .ngram_range(1, 2)
+            .stop_words(vec!["the".into()])
+            .lowercase(true),
+        text_df(),
+    );
+    check(TFIDFVectorizer::new().column("text"), text_df());
+    check(
+        TFIDFVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex(r"\w+".into()))
+            .tf_weighting(TfWeighting::LogTf)
+            .idf_weighting(IDFWeighting::Probabilistic)
+            .norm(NormMethod::L1)
+            .sublinear_tf(true),
+        text_df(),
+    );
+    check(CharacterNGramVectorizer::new().column("text"), text_df());
+    check(
+        CharacterNGramVectorizer::new()
+            .column("text")
+            .analyzer(Analyzer::CharWb)
+            .ngram_range(2, 3)
+            .max_features(10),
+        text_df(),
+    );
+}
+
+#[test]
+fn column_removers_roundtrip() {
+    let df = frame(
+        4,
+        vec![
+            f64_col("constant", &[1.0, 1.0, 1.0, 1.0]),
+            f64_col("varying", &[1.0, 2.0, 3.0, 4.0]),
+            f64_col("copy", &[1.0, 2.0, 3.0, 4.0]),
+        ],
+    );
+    check(ConstantColumnRemover::new(), df.clone());
+    check(ConstantColumnRemover::new().ignore_nulls(true), df.clone());
+    check(DuplicateColumnRemover::new(), df.clone());
+    check(DuplicateColumnRemover::new().consider_nulls(true), df);
+}
+
+#[test]
+fn time_series_roundtrip() {
+    check(Lagger::new(&["a"], &[1, 2]), numeric_df());
+    check(
+        RollingAggregator::new(&["a"], 2, RollingFn::Mean),
+        numeric_df(),
+    );
+    check(
+        RollingAggregator::new(&["a", "b"], 3, RollingFn::Std),
+        numeric_df(),
+    );
+    check(
+        ExpandingAggregator::new(&["a"], ExpandingFn::Max),
+        numeric_df(),
+    );
+    check(
+        ExponentiallyWeightedMovingAverage::new(&["a"], EWMASmoothing::Alpha(0.5)),
+        numeric_df(),
+    );
+    check(
+        ExponentiallyWeightedMovingAverage::new(&["a", "b"], EWMASmoothing::HalfLife(2.0))
+            .statistic(EWMAStatistic::Std)
+            .adjust(false)
+            .min_periods(2)
+            .ignore_na(true),
+        numeric_df(),
+    );
+    check(Difference::diff(&["a"], 1), numeric_df());
+    check(Difference::pct_change(&["a", "b"], 2), numeric_df());
+    check(CyclicalEncoder::new(&["a"], 24), numeric_df());
+    check(
+        CyclicalEncoder::with_periods(&[("a", 12), ("b", 7)]),
+        numeric_df(),
+    );
+}
+
+#[test]
+fn feature_selectors_roundtrip() {
+    check(VarianceThreshold::new(0.5), numeric_df());
+    check(CorrelationThreshold::new().threshold(0.5), numeric_df());
+    check(
+        CorrelationThreshold::new()
+            .threshold(0.5)
+            .method(CorrelationMethod::Spearman),
+        numeric_df(),
+    );
+    check_supervised(
+        SelectKBest::new(1, Box::new(FRegression::new())),
+        numeric_df(),
+        y_regression(),
+    );
+    check_supervised(
+        SelectKBest::new(2, Box::new(FClassif::new())),
+        numeric_df(),
+        y_numeric_classes(),
+    );
+    check_supervised(
+        SelectPercentile::new()
+            .percentile(50.0)
+            .score_func(Box::new(FRegression::new())),
+        numeric_df(),
+        y_regression(),
+    );
+    check_supervised(
+        SelectPercentile::new().percentile(40.0),
+        numeric_df(),
+        y_numeric_classes(),
+    );
+    check_supervised(
+        MutualInformationSelector::new()
+            .k(1)
+            .task(MITask::Regression)
+            .n_neighbors(2),
+        numeric_df(),
+        y_regression(),
+    );
+    check_supervised(
+        MutualInformationSelector::new().k(2),
+        numeric_df(),
+        y_numeric_classes(),
+    );
+}
+
+/// A score function the crate cannot rebuild by name.
+struct CustomScore;
+
+impl featrs::feature_selection::select_kbest::ScoreFunction for CustomScore {
+    fn score(&self, x: &DataFrame, _y: &Column) -> Result<Vec<(String, f64)>> {
+        Ok(names(x).into_iter().map(|n| (n, 1.0)).collect())
+    }
+}
+
+#[test]
+fn custom_score_function_fails_to_serialize() {
+    let mut selector = SelectKBest::new(1, Box::new(CustomScore));
+    let error = rmp_serde::to_vec(&selector).expect_err("custom scorer must not serialize");
+    assert!(
+        error.to_string().contains("custom ScoreFunction"),
+        "unexpected error: {error}"
+    );
+
+    selector.fit(numeric_df(), y_regression()).unwrap();
+    assert!(rmp_serde::to_vec(&selector).is_err());
+
+    let percentile = SelectPercentile::new().score_func(Box::new(CustomScore));
+    assert!(rmp_serde::to_vec(&percentile).is_err());
+}
+
+#[test]
+fn leave_one_out_encoder_keeps_training_rows_after_roundtrip() {
+    let x = frame(
+        4,
+        vec![
+            str_col("cat", &["a", "a", "a", "b"]),
+            // A passthrough column of another dtype must survive too.
+            Series::new("id".into(), &[10_i32, 20, 30, 40]).into(),
+        ],
+    );
+    let y = frame(4, vec![f64_col("y", &[0.0, 10.0, 20.0, 5.0])]);
+
+    let mut encoder = LeaveOneOutEncoder::new();
+    encoder.fit(x.clone(), y).unwrap();
+    let restored = roundtrip(&encoder);
+
+    // Training rows still get leave-one-out encodings: each "a" row is the
+    // mean of the two other "a" targets, and the singleton "b" falls back to
+    // the mean of the other rows' targets.
+    let encoded = restored.transform(x.clone()).unwrap();
+    let values: Vec<f64> = encoded
+        .column("cat")
+        .unwrap()
+        .f64()
+        .unwrap()
+        .iter()
+        .flatten()
+        .collect();
+    assert_eq!(values, vec![15.0, 10.0, 5.0, 10.0]);
+    assert_eq!(encoded.column("id").unwrap().dtype(), &DataType::Int32);
+    assert_frames_identical(&encoder.transform(x.clone()).unwrap(), &encoded);
+
+    // A column reorder of the training frame is still recognised.
+    let reordered = x.select(["id", "cat"]).unwrap();
+    assert_frames_identical(
+        &encoder.transform(reordered.clone()).unwrap(),
+        &restored.transform(reordered).unwrap(),
+    );
+
+    // Any other frame is still rejected, and unseen data still uses the
+    // full-sample means.
+    let unseen = frame(
+        2,
+        vec![
+            str_col("cat", &["a", "zzz"]),
+            Series::new("id".into(), &[10_i32, 20]).into(),
+        ],
+    );
+    assert!(matches!(
+        restored.transform(unseen.clone()),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_frames_identical(
+        &encoder.transform_unseen(unseen.clone()).unwrap(),
+        &restored.transform_unseen(unseen).unwrap(),
+    );
+}
+
+#[test]
+fn in_progress_batched_fit_is_not_serialized() {
+    let df = numeric_df();
+    let mut scaler = StandardScaler::new();
+    // Start a batched fit; its running statistics are not serialized.
+    scaler.partial_fit(df.slice(0, 4)).unwrap();
+
+    let mut restored = roundtrip(&scaler);
+    // The restored copy has no batches, so finalizing fails instead of using
+    // half of a batched fit, and it is not fitted.
+    assert!(restored.finalize_fit().is_err());
+    assert!(matches!(
+        restored.transform(df.clone()),
+        Err(Error::NotFitted(_))
+    ));
+
+    // The original keeps its batches and finishes as usual.
+    scaler.partial_fit(df.slice(4, 4)).unwrap();
+    scaler.finalize_fit().unwrap();
+
+    // A fresh batched fit on the restored copy matches it.
+    restored.partial_fit(df.slice(0, 4)).unwrap();
+    restored.partial_fit(df.slice(4, 4)).unwrap();
+    restored.finalize_fit().unwrap();
+    assert_frames_identical(
+        &scaler.transform(df.clone()).unwrap(),
+        &restored.transform(df.clone()).unwrap(),
+    );
+
+    // Finalized fitted state round-trips.
+    assert_frames_identical(
+        &scaler.transform(df.clone()).unwrap(),
+        &roundtrip(&scaler).transform(df).unwrap(),
+    );
+}
+
+#[test]
+fn builders_roundtrip() {
+    let poly = PolynomialFeatures::builder()
+        .degree(3)
+        .interaction_only(true)
+        .max_terms(100);
+    let restored = roundtrip(&poly);
+    check(restored.build().unwrap(), numeric_df());
+
+    let interactions = InteractionFeatures::builder()
+        .columns(&["b", "c"])
+        .include_self_products(true);
+    check(roundtrip(&interactions).build(), numeric_df());
+}

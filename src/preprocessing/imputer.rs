@@ -19,6 +19,7 @@ use std::collections::HashMap;
 
 /// Strategy for computing imputation values.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Strategy {
     /// Replace missing values with the column mean.
     Mean,
@@ -141,11 +142,13 @@ pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
 /// assert_eq!(filled.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SimpleImputer {
     fitted: bool,
     strategy: Strategy,
     fill_values: Option<HashMap<String, f64>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PartialFit>,
 }
 

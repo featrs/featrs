@@ -43,9 +43,14 @@ use polars::prelude::*;
 /// assert_eq!(selected.width(), 1);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SelectPercentile {
     fitted: bool,
     percentile: f32,
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "crate::feature_selection::select_kbest::score_fn_serde")
+    )]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
     scores: Option<Vec<(String, f64)>>,

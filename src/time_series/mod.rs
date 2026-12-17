@@ -56,6 +56,7 @@ pub(crate) fn column_names(x: &DataFrame) -> Vec<String> {
 mod tests {
     use super::cyclical::CyclicalEncoder;
     use super::diff::Difference;
+    use super::expanding::{ExpandingAggregator, ExpandingFn};
     use super::lag::Lagger;
     use super::rolling::{RollingAggregator, RollingFn};
     use crate::traits::{Error, FeatureNamesOut, Fit, Transform};
@@ -108,6 +109,10 @@ mod tests {
         assert_collision(Difference::new(&["x"], 1, false), "x_diff_1");
         assert_collision(CyclicalEncoder::new(&["x"], 24), "x_sin");
         assert_collision(CyclicalEncoder::new(&["x"], 24), "x_cos");
+        assert_collision(
+            ExpandingAggregator::new(&["x"], ExpandingFn::Mean),
+            "x_expanding_mean",
+        );
         assert_collision(
             RollingAggregator::new(&["x"], 2, RollingFn::Mean),
             "x_mean_2",

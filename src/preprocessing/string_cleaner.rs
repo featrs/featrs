@@ -14,6 +14,7 @@ use crate::traits::{Error, Fit, Result, Transform};
 
 /// Case normalization applied to each non-null string.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CaseStyle {
     /// Preserve the original casing.
     #[default]
@@ -33,6 +34,7 @@ pub enum CaseStyle {
 
 /// A regular-expression replacement applied by [`StringCleaner`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StringReplacement {
     /// Rust `regex` pattern to match.
     pub pattern: String,
@@ -73,6 +75,12 @@ struct CompiledReplacement {
 /// assert_eq!(cleaned.column("text")?.str()?.get(0), Some("hello world"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// With the `serde` feature the cleaner serializes its settings and patterns
+/// but not the compiled regexes; deserializing a fitted cleaner recompiles
+/// them, so it cleans exactly as the original did.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "StringCleanerState"))]
 pub struct StringCleaner {
     fitted: bool,
     columns: Vec<String>,
@@ -80,8 +88,46 @@ pub struct StringCleaner {
     collapse_internal_ws: bool,
     case_style: CaseStyle,
     replacements: Vec<StringReplacement>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     collapse_ws_regex: Option<Regex>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     compiled_replacements: Vec<CompiledReplacement>,
+}
+
+/// The serialized fields of a [`StringCleaner`]: everything but the compiled
+/// regexes, which [`TryFrom`] rebuilds for a fitted cleaner.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "StringCleaner")]
+struct StringCleanerState {
+    fitted: bool,
+    columns: Vec<String>,
+    trim: bool,
+    collapse_internal_ws: bool,
+    case_style: CaseStyle,
+    replacements: Vec<StringReplacement>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<StringCleanerState> for StringCleaner {
+    type Error = Error;
+
+    fn try_from(state: StringCleanerState) -> Result<Self> {
+        let mut cleaner = Self {
+            fitted: state.fitted,
+            columns: state.columns,
+            trim: state.trim,
+            collapse_internal_ws: state.collapse_internal_ws,
+            case_style: state.case_style,
+            replacements: state.replacements,
+            collapse_ws_regex: None,
+            compiled_replacements: Vec::new(),
+        };
+        if cleaner.fitted {
+            cleaner.compile()?;
+        }
+        Ok(cleaner)
+    }
 }
 
 impl StringCleaner {
@@ -159,6 +205,40 @@ impl StringCleaner {
         self.fitted = false;
         self.collapse_ws_regex = None;
         self.compiled_replacements.clear();
+    }
+
+    /// Compile the whitespace regex and every replacement pattern, validating
+    /// each replacement's capture references. `fit` calls this, and so does
+    /// deserializing a fitted cleaner, which stores only the patterns.
+    fn compile(&mut self) -> Result<()> {
+        self.collapse_ws_regex = if self.collapse_internal_ws {
+            Some(Regex::new(r"\s+").map_err(|error| {
+                Error::Computation(format!(
+                    "StringCleaner.fit could not compile its whitespace regex. {error}"
+                ))
+            })?)
+        } else {
+            None
+        };
+
+        let mut compiled = Vec::with_capacity(self.replacements.len());
+        for replacement in &self.replacements {
+            let regex = Regex::new(&replacement.pattern).map_err(|error| {
+                Error::InvalidInput(format!(
+                    "StringCleaner.fit: invalid regex pattern '{}': {}. \
+                     Remove this pattern or replace it with a valid Rust regex.",
+                    replacement.pattern, error
+                ))
+            })?;
+            validate_replacement(&regex, &replacement.pattern, &replacement.replacement)?;
+            compiled.push(CompiledReplacement {
+                regex,
+                replacement: replacement.replacement.clone(),
+            });
+        }
+
+        self.compiled_replacements = compiled;
+        Ok(())
     }
 
     fn clean_value(&self, value: &str) -> String {
@@ -340,31 +420,7 @@ impl Fit<DataFrame> for StringCleaner {
             }
         }
 
-        if self.collapse_internal_ws {
-            self.collapse_ws_regex = Some(Regex::new(r"\s+").map_err(|error| {
-                Error::Computation(format!(
-                    "StringCleaner.fit could not compile its whitespace regex. {error}"
-                ))
-            })?);
-        }
-
-        let mut compiled = Vec::with_capacity(self.replacements.len());
-        for replacement in &self.replacements {
-            let regex = Regex::new(&replacement.pattern).map_err(|error| {
-                Error::InvalidInput(format!(
-                    "StringCleaner.fit: invalid regex pattern '{}': {}. \
-                     Remove this pattern or replace it with a valid Rust regex.",
-                    replacement.pattern, error
-                ))
-            })?;
-            validate_replacement(&regex, &replacement.pattern, &replacement.replacement)?;
-            compiled.push(CompiledReplacement {
-                regex,
-                replacement: replacement.replacement.clone(),
-            });
-        }
-
-        self.compiled_replacements = compiled;
+        self.compile()?;
         self.fitted = true;
         Ok(())
     }
