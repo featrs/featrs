@@ -880,6 +880,28 @@ mod tests {
         }
     }
 
+    /// A self product names its one column once (#554 review).
+    #[test]
+    fn test_self_product_overflow_names_column_once() {
+        let a = Column::from(Series::new("a".into(), &[1.0_f64, 2e154]));
+        let df = DataFrame::new(2, vec![a]).unwrap();
+        let mut xf = InteractionFeatures::builder()
+            .columns(&["a"])
+            .include_self_products(true)
+            .build();
+        xf.fit(df.clone()).unwrap();
+        match xf.transform(df) {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains("term 'a_x_a' overflows at row 1"), "{msg}");
+                assert!(
+                    msg.contains("finite input ('a' = 2e154) gives inf"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
     /// Infinite or NaN input still multiplies through as before.
     #[test]
     fn test_interaction_non_finite_input_passes_through() {

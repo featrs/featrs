@@ -281,10 +281,12 @@ pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
 ///
 /// `term` is the computed column and `factors` the input columns it came
 /// from; `who` names the transformer and `term_name` the generated column.
-/// The common case costs one branch-free pass over the term's value buffer;
-/// rows are compared with their factors only when that pass finds a
-/// non-finite value. Nulls, and non-finite input that the term carries
-/// through, are left as they are.
+/// The common case costs one branch-free pass over the term's value buffer.
+/// When that pass finds a non-finite value, rows are ruled out on the raw
+/// value buffers and only a candidate row is checked against the validity
+/// masks, so NaN or inf input that the term carries through stays cheap.
+/// Nulls, and non-finite input that the term carries through, are left as
+/// they are.
 pub(crate) fn check_term_finite(
     term: &Series,
     factors: &[&Series],
@@ -296,11 +298,17 @@ pub(crate) fn check_term_finite(
             "{who}: expected an f64 term for '{term_name}'. {e}"
         ))
     })?;
+    // A value is not finite when its exponent bits are all ones; adding one
+    // to that exponent carries into the sign bit. Integer-only, so it
+    // vectorizes on every target.
+    const EXP: u64 = 0x7ff0_0000_0000_0000;
     let any_non_finite = ca.downcast_iter().any(|arr| {
-        arr.values()
+        let carry = arr
+            .values()
             .as_slice()
             .iter()
-            .fold(false, |acc, v| acc | !v.is_finite())
+            .fold(0u64, |acc, v| acc | ((v.to_bits() & EXP) + (1 << 52)));
+        carry >> 63 != 0
     });
     if !any_non_finite {
         return Ok(());
@@ -316,28 +324,54 @@ pub(crate) fn check_term_finite(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    for (row, value) in ca.iter().enumerate() {
-        let Some(value) = value else { continue };
-        if value.is_finite() {
-            continue;
-        }
-        let inputs: Option<Vec<f64>> = factor_cas.iter().map(|f| f.get(row)).collect();
-        let Some(inputs) = inputs else { continue };
-        if inputs.iter().all(|v| v.is_finite()) {
-            let named: Vec<String> = factors
-                .iter()
-                .zip(&inputs)
-                .map(|(f, v)| format!("'{}' = {v:e}", f.name()))
-                .collect();
-            return Err(Error::InvalidInput(format!(
-                "{who}.transform: term '{term_name}' overflows at row {row}: \
-                 finite input ({}) gives {value}, which is outside the f64 range. \
-                 Scale the input columns down before generating features.",
-                named.join(", ")
-            )));
+    let hit = match single_chunk_slices(ca, &factor_cas) {
+        Some((t, fs)) => (0..t.len()).find(|&i| {
+            !t[i].is_finite()
+                && fs.iter().all(|f| f[i].is_finite())
+                && ca.get(i).is_some()
+                && factor_cas.iter().all(|f| f.get(i).is_some())
+        }),
+        None => (0..ca.len()).find(|&i| {
+            ca.get(i).is_some_and(|v| !v.is_finite())
+                && factor_cas
+                    .iter()
+                    .all(|f| f.get(i).is_some_and(f64::is_finite))
+        }),
+    };
+    let Some(row) = hit else { return Ok(()) };
+    let value = ca.get(row).unwrap_or(f64::NAN);
+    let mut named: Vec<String> = Vec::with_capacity(factors.len());
+    for (f, fca) in factors.iter().zip(&factor_cas) {
+        let entry = format!("'{}' = {:e}", f.name(), fca.get(row).unwrap_or(f64::NAN));
+        if !named.contains(&entry) {
+            named.push(entry);
         }
     }
-    Ok(())
+    Err(Error::InvalidInput(format!(
+        "{who}.transform: term '{term_name}' overflows at row {row}: \
+         finite input ({}) gives {value}, which is outside the f64 range. \
+         Scale the input columns down before generating features.",
+        named.join(", ")
+    )))
+}
+
+/// The value buffers of `term` and every factor when each is a single chunk
+/// of the same length; `None` sends the caller to the per-row lookup.
+fn single_chunk_slices<'a>(
+    term: &'a ChunkedArray<Float64Type>,
+    factors: &[&'a ChunkedArray<Float64Type>],
+) -> Option<(&'a [f64], Vec<&'a [f64]>)> {
+    fn one(ca: &ChunkedArray<Float64Type>) -> Option<&[f64]> {
+        let mut chunks = ca.downcast_iter();
+        let arr = chunks.next()?;
+        chunks.next().is_none().then(|| arr.values().as_slice())
+    }
+    let t = one(term)?;
+    let fs = factors
+        .iter()
+        .map(|f| one(f).filter(|s| s.len() == t.len()))
+        .collect::<Option<Vec<_>>>()?;
+    Some((t, fs))
 }
 
 /// Element-wise product of two `f64` series.

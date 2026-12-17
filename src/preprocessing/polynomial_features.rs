@@ -1395,8 +1395,51 @@ mod tests {
         poly.fit(df.clone()).unwrap();
         let msg = overflow_message(poly.transform(df));
         assert!(msg.contains("PolynomialFeatures"), "{msg}");
-        assert!(msg.contains("term '"), "names the term: {msg}");
-        assert!(msg.contains("= 2e154"), "names the column and value: {msg}");
+        assert!(msg.contains("term 'b^' overflows at row 0"), "{msg}");
+        assert!(
+            msg.contains("('b' = 2e154)"),
+            "names the column once: {msg}"
+        );
+    }
+
+    /// NaN, inf and null input before the overflow pass through; the error
+    /// names the first row whose finite input overflows (#554 review).
+    #[test]
+    fn test_overflow_row_after_non_finite_input() {
+        let df = ab(
+            &[
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                None,
+                Some(1.0),
+                Some(2e154),
+                Some(f64::NAN),
+            ],
+            &[Some(1.0); 6],
+        );
+        let mut poly = PolynomialFeatures::new(2).unwrap();
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^' overflows at row 4"), "{msg}");
+        assert!(msg.contains("('a' = 2e154)"), "{msg}");
+    }
+
+    /// A multi-chunk frame takes the per-row path and reports the row index
+    /// across chunks.
+    #[test]
+    fn test_overflow_row_in_second_chunk() {
+        let mut df = ab(&[Some(1.0), Some(f64::NAN)], &[Some(1.0), Some(1.0)]);
+        df.vstack_mut(&ab(
+            &[Some(f64::INFINITY), Some(3e154)],
+            &[Some(1.0), Some(1.0)],
+        ))
+        .unwrap();
+        assert!(df.column("a").unwrap().as_materialized_series().n_chunks() > 1);
+        let mut poly = PolynomialFeatures::new(2).unwrap();
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^' overflows at row 3"), "{msg}");
+        assert!(msg.contains("('a' = 3e154)"), "{msg}");
     }
 
     /// Only the cross term overflows: `a` is large and `b` is moderate, so
