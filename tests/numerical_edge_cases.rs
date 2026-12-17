@@ -224,18 +224,12 @@ fn catalog() -> Vec<Case> {
 /// plus `f64::MAX`, when the generated cells happen to be finite).
 fn known_gap(case: &str, frame: &str) -> bool {
     match (case, frame) {
-        // Known gap: PolynomialFeatures squares and products of |x| above ~1.3e154 overflow to ±inf.
-        ("PolynomialFeatures", "huge" | "any_magnitude" | "wild") => true,
-        // Known gap: InteractionFeatures products of |x| above ~1.3e154 overflow to ±inf.
-        ("InteractionFeatures", "huge" | "any_magnitude" | "wild") => true,
         // Known gap: EWMA(Var) of values ~1e300 overflows to +inf.
         ("EWMA(Var)", "huge" | "any_magnitude" | "wild") => true,
         // Known gap: RatioFeatures divides a huge numerator by a tiny denominator and overflows to ±inf.
         ("RatioFeatures", "any_magnitude" | "wild") => true,
         // Known gap: Difference(PctChange) divides a huge change by a tiny previous value and overflows to ±inf.
         ("Difference(PctChange)", "any_magnitude" | "wild") => true,
-        // Known gap: RobustScaler divides an outlier near 1e308 by a tiny IQR and overflows to ±inf.
-        ("RobustScaler", "any_magnitude" | "wild") => true,
         // Known gap: Rolling(Sum), Expanding(Sum) and Difference(Diff) of values near f64::MAX overflow to ±inf.
         ("Rolling(Sum)" | "Expanding(Sum)" | "Difference(Diff)", "any_magnitude" | "wild") => true,
         _ => false,
