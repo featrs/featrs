@@ -119,6 +119,7 @@ use std::collections::HashMap;
 /// assert_eq!(vals, vec![10.0, 0.0]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LeaveOneOutEncoder {
     fitted: bool,
     /// Smoothing strength. `0.0` disables smoothing (default).
@@ -139,6 +140,7 @@ pub struct LeaveOneOutEncoder {
     /// leave-one-out `Float64` encodings.
     training_loo: Option<DataFrame>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PartialFit>,
 }
 
