@@ -488,11 +488,12 @@ struct MinMaxPartial {
 /// are finite (#563).
 ///
 /// `transform` normalises by the span first and applies the range width
-/// second, and `inverse_transform` does the opposite. On the training data
-/// the position `t = (v - min) / span` is in `[0, 1]`, exactly `0` at `min`
-/// and exactly `1` at `max`, and [`Lerp`] keeps the result inside
-/// `[r_min, r_max]`: the column extrema map to the range endpoints and back
-/// exactly, and every training value stays finite.
+/// second, and `inverse_transform` does the opposite. For a column with finite
+/// extrema, the position `t = (v - min) / span` on finite training values is
+/// in `[0, 1]`, exactly `0` at `min` and exactly `1` at `max`, and [`Lerp`]
+/// keeps the result inside `[r_min, r_max]`: the column extrema map to the
+/// range endpoints and back exactly, and every finite training value stays
+/// finite.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct MinMaxParam {
     name: String,
@@ -933,9 +934,9 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
     /// range width first, then apply the training span, `t * (max - min) +
     /// min`.
     ///
-    /// The fitted range endpoints map back to the training min and max
-    /// exactly. Values outside the fitted range extrapolate past the original
-    /// training min/max instead of being clipped.
+    /// For columns with finite extrema, the fitted range endpoints map back to
+    /// the training min and max exactly. Values outside the fitted range
+    /// extrapolate past the original training min/max instead of being clipped.
     fn inverse_transform(&self, x: DataFrame) -> Result<DataFrame> {
         let params = self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
