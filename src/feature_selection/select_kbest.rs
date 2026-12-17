@@ -574,7 +574,19 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
             ));
         }
 
-        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Ties keep the input-column order, whichever order the scorer
+        // returned its pairs in; -0.0 and 0.0 are the same score.
+        let mut positions = std::collections::HashMap::with_capacity(x.width());
+        for (i, name) in x.get_column_names().iter().enumerate() {
+            positions.entry(name.as_str()).or_insert(i);
+        }
+        let position_of = |name: &str| positions.get(name).copied().unwrap_or(usize::MAX);
+        let normalized = |v: f64| if v == 0.0 { 0.0 } else { v };
+        scores.sort_by(|a, b| {
+            normalized(b.1)
+                .total_cmp(&normalized(a.1))
+                .then_with(|| position_of(&a.0).cmp(&position_of(&b.0)))
+        });
 
         let k = self.k.min(scores.len());
         let selected: Vec<String> = scores.iter().take(k).map(|(n, _)| n.clone()).collect();
