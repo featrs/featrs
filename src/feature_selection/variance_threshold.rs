@@ -48,11 +48,13 @@ use polars::prelude::*;
 /// assert_eq!(filtered.width(), 1);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct VarianceThreshold {
     fitted: bool,
     threshold: f64,
     selected_columns: Option<Vec<String>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PerColumnOnlineStatistics>,
 }
 

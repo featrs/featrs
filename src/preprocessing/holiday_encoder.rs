@@ -63,6 +63,7 @@ use polars::prelude::*;
 /// this encoder was specified from, so an unknown country code is
 /// unrepresentable — there is no runtime "invalid country" check to make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HolidayCountry {
     /// United States: the eleven federal holidays.
     US,
@@ -158,6 +159,7 @@ pub enum HolidayCountry {
 /// generated name that matches an input column (or another generated name)
 /// makes both `fit` and `transform` return [`Error::InvalidInput`].
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HolidayEncoder {
     /// Whether `fit` completed; `transform` refuses to run when `false`.
     fitted: bool,

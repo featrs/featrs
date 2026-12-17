@@ -44,6 +44,7 @@ use polars::prelude::*;
 /// assert_eq!(marked.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MissingIndicator {
     fitted: bool,
     columns: Vec<String>,

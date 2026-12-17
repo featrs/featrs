@@ -24,6 +24,7 @@ use std::ops::Not;
 /// which is `1 = Monday … 7 = Sunday`). [`IsWeekend`](DatetimeComponent::IsWeekend)
 /// is `1.0` for Saturday/Sunday and `0.0` otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DatetimeComponent {
     /// Calendar year (e.g. `2024`).
     Year,
@@ -130,6 +131,7 @@ impl DatetimeComponent {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DatetimeFeatures {
     fitted: bool,
     /// Resolved at fit time: either the explicit configuration from

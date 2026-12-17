@@ -52,6 +52,31 @@ cargo bench -- --baseline main
 Keep new benchmarks at or below the existing sizes. A suite that needs minutes
 belongs behind `FEATRS_BENCH_PROFILE=full`.
 
+For a performance change, follow [docs/performance.md](docs/performance.md):
+outputs must stay bit-identical, and the guide shows how to prove that and
+lists the hot paths that are still open.
+
+## Python bindings
+
+The Python package lives in `bindings/python` (a Cargo workspace member that
+plain `cargo` commands at the root skip). Build and test it with maturin:
+
+```bash
+cd bindings/python
+uv venv .venv
+uv pip install --python .venv/bin/python maturin pytest hypothesis \
+    polars numpy pandas pyarrow scikit-learn scipy ruff mypy psutil
+.venv/bin/maturin develop
+.venv/bin/python -m pytest
+.venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/mypy
+```
+
+A new core transformer should also get a Python class. The steps are in
+[docs/python.md](docs/python.md#adding-a-transformer-to-the-bindings). The
+contract tests fail until every public class has a test case. Python wheels
+are released separately from the crate, from `py-v*` tags (see
+[Versioning](docs/python.md#versioning)).
+
 ## PR process
 
 1. Branch from `main`: `git checkout -b feat/my-feature`

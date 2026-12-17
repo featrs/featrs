@@ -19,6 +19,7 @@ use std::collections::HashMap;
 
 /// Strategy for computing imputation values.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Strategy {
     /// Replace missing values with the column mean.
     Mean,
@@ -41,6 +42,69 @@ impl Strategy {
             Strategy::Constant(_) => "Constant",
         }
     }
+}
+
+/// A Neumaier-compensated running sum.
+///
+/// A plain row-order sum loses small values when they are added next to
+/// large ones: `1e16 + 1.0 - 1e16` rounds to `0.0` (issue #498). The
+/// correction keeps the rounding error, so the small value survives. `fit`
+/// and the batched fit both add their values through this type in row
+/// order, so they give the same mean bit for bit.
+#[derive(Debug, Clone, Copy)]
+struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    /// An empty sum. It starts at `-0.0`, as the sum of an iterator of `f64`
+    /// does, so that a column of `-0.0` keeps its sign.
+    const fn new() -> Self {
+        Self {
+            sum: -0.0,
+            correction: 0.0,
+        }
+    }
+
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    /// The mean of the `count` values added so far.
+    ///
+    /// An infinite or `NaN` sum is returned as is, as a plain sum would give
+    /// it, and a zero correction leaves the sign of a `-0.0` sum alone.
+    /// `sum + correction` can overflow even when the mean is finite (sum `M`
+    /// and correction `3t` for `[M, -M, M, t, t, t]` with `M = f64::MAX`), so
+    /// an overflowing total divides each part by the count before adding.
+    fn mean(&self, count: f64) -> f64 {
+        let Self { sum, correction } = *self;
+        if !sum.is_finite() || correction == 0.0 {
+            return sum / count;
+        }
+        let total = sum + correction;
+        if total.is_infinite() {
+            sum / count + correction / count
+        } else {
+            total / count
+        }
+    }
+}
+
+/// Mean of a nonempty slice using Neumaier-compensated summation.
+fn compensated_mean(values: &[f64]) -> f64 {
+    let mut sum = CompensatedSum::new();
+    for &value in values {
+        sum.add(value);
+    }
+    sum.mean(values.len() as f64)
 }
 
 /// Compute the median of a nonempty, sorted slice.
@@ -78,11 +142,13 @@ pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
 /// assert_eq!(filled.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SimpleImputer {
     fitted: bool,
     strategy: Strategy,
     fill_values: Option<HashMap<String, f64>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PartialFit>,
 }
 
@@ -105,9 +171,9 @@ struct ColumnStats {
 enum ValueStats {
     /// `Constant` needs no statistic.
     None,
-    /// The running sum and count of the non-`NaN` values, added in row order
-    /// as `fit` adds them.
-    Mean { sum: f64, count: u64 },
+    /// The compensated running sum and count of the non-`NaN` values, added
+    /// in row order as `fit` adds them.
+    Mean { sum: CompensatedSum, count: u64 },
     /// The count of each value, keyed on the bits of the value with both
     /// zeros mapped to `+0.0`, and whether a `+0.0` was seen.
     MostFrequent {
@@ -128,10 +194,8 @@ impl ValueStats {
     fn new(strategy: Strategy) -> Self {
         match strategy {
             Strategy::Constant(_) => Self::None,
-            // The sum of an iterator of `f64` starts at `-0.0`, so that a
-            // column of `-0.0` keeps its sign as `fit`'s sum does.
             Strategy::Mean => Self::Mean {
-                sum: -0.0,
+                sum: CompensatedSum::new(),
                 count: 0,
             },
             Strategy::MostFrequent => Self::MostFrequent {
@@ -156,7 +220,7 @@ impl ValueStats {
         match self {
             Self::None => {}
             Self::Mean { sum, count } => {
-                *sum += v;
+                sum.add(v);
                 *count += 1;
             }
             Self::MostFrequent {
@@ -327,7 +391,7 @@ impl Fit<DataFrame> for SimpleImputer {
                     if all_vals.is_empty() {
                         return Err(self.all_missing_error(&name, "mean"));
                     }
-                    let mean = all_vals.iter().sum::<f64>() / all_vals.len() as f64;
+                    let mean = compensated_mean(&all_vals);
                     self.finite_fill(&name, "mean", mean)?
                 }
                 Strategy::Median => {
@@ -377,7 +441,7 @@ impl SimpleImputer {
                 if *count == 0 {
                     return Err(self.all_missing_error(name, "mean"));
                 }
-                self.finite_fill(name, "mean", sum / *count as f64)?
+                self.finite_fill(name, "mean", sum.mean(*count as f64))?
             }
             ValueStats::MostFrequent {
                 counts,
@@ -428,8 +492,9 @@ impl SimpleImputer {
 /// on the concatenated batches, with the same checks.
 ///
 /// * `Constant` needs no statistic.
-/// * `Mean` keeps a running sum and count per column, in O(columns) memory.
-///   The sum adds the values in the order of the rows, as `fit` does, so
+/// * `Mean` keeps a compensated running sum and count per column, in
+///   O(columns) memory. The sum adds the values in the order of the rows, as
+///   `fit` does, so
 ///   batches fed in that order give the same fill bit for bit, and other
 ///   orders give it up to rounding.
 /// * `MostFrequent` keeps one count per distinct value of every column, keyed
@@ -964,6 +1029,66 @@ mod tests {
         assert_relative_eq!(got[1].unwrap(), 2.0, epsilon = 1e-9);
         assert_relative_eq!(got[2].unwrap(), 2.0, epsilon = 1e-9);
         assert_relative_eq!(got[3].unwrap(), 3.0);
+    }
+
+    #[test]
+    fn test_imputer_mean_cancellation_order_independent() {
+        // Regression for #498: the three values sum to one, but in row order
+        // `1e16 + 1.0` rounds back to `1e16`, so a plain sum yields 0.0 for
+        // the second order. The compensated mean must stay close to one
+        // third in either order and leave the observed values untouched.
+        for vals in [[1e16_f64, -1e16, 1.0], [1e16, 1.0, -1e16]] {
+            let x = Column::from(Series::new(
+                "x".into(),
+                &[Some(vals[0]), Some(vals[1]), Some(vals[2]), None],
+            ));
+            let df = DataFrame::new(4, vec![x]).unwrap();
+            let mut imp = SimpleImputer::mean();
+            imp.fit(df.clone()).unwrap();
+            let result = imp.transform(df).unwrap();
+            let got: Vec<Option<f64>> = result.column("x").unwrap().f64().unwrap().iter().collect();
+            assert_relative_eq!(got[3].unwrap(), 1.0 / 3.0, epsilon = 1e-15);
+            assert_eq!(&got[..3], &[Some(vals[0]), Some(vals[1]), Some(vals[2])]);
+        }
+    }
+
+    #[test]
+    fn test_imputer_mean_compensated_total_overflow_fits() {
+        // `M + 3t` overflows before division even though the mean is
+        // finite: the compensated sum is `M` and the correction is `3t`,
+        // so `sum + correction` is `inf` and fit would reject the column.
+        // The components must be divided by the count before combining.
+        let m = f64::MAX;
+        let t = 2.0_f64.powi(969);
+        let x = Column::from(Series::new(
+            "x".into(),
+            &[Some(m), Some(-m), Some(m), Some(t), Some(t), Some(t), None],
+        ));
+        let df = DataFrame::new(7, vec![x]).unwrap();
+        let mut imp = SimpleImputer::mean();
+        imp.fit(df.clone()).unwrap();
+        let result = imp.transform(df).unwrap();
+        let got: Vec<Option<f64>> = result.column("x").unwrap().f64().unwrap().iter().collect();
+        let fill = got[6].unwrap();
+        assert!(fill.is_finite(), "expected finite fill, got {fill}");
+        // True mean is (M + 3t) / 6; dividing the components first gives
+        // M / 6 + t / 2, within a few ulps of it.
+        assert_relative_eq!(fill, m / 6.0 + t / 2.0, max_relative = 1e-12);
+        assert_eq!(
+            &got[..6],
+            &[Some(m), Some(-m), Some(m), Some(t), Some(t), Some(t)]
+        );
+    }
+
+    #[test]
+    fn test_imputer_mean_of_negative_zero_keeps_its_sign() {
+        let x = Column::from(Series::new("x".into(), &[Some(-0.0_f64), Some(-0.0), None]));
+        let df = DataFrame::new(3, vec![x]).unwrap();
+        let mut imp = SimpleImputer::mean();
+        imp.fit(df.clone()).unwrap();
+        let result = imp.transform(df).unwrap();
+        let fill = result.column("x").unwrap().f64().unwrap().get(2).unwrap();
+        assert_eq!(fill.to_bits(), (-0.0_f64).to_bits(), "got {fill:?}");
     }
 
     #[test]
