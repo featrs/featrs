@@ -826,16 +826,23 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                     } else {
                         0
                     };
-                    for j in start..n_bins {
-                        let vals: Vec<f64> = ca
-                            .iter()
-                            .map(|opt| match opt {
-                                Some(v) if v.is_finite() && bin_index(&be.edges, v) == j => 1.0,
-                                _ => 0.0,
-                            })
-                            .collect();
+                    // Bin each row once and set its indicator, instead of
+                    // one binary search per row for every output bin.
+                    let mut indicators = vec![vec![0.0f64; ca.len()]; n_bins.saturating_sub(start)];
+                    for (i, value) in ca.iter().enumerate() {
+                        if let Some(v) = value
+                            && v.is_finite()
+                        {
+                            let j = bin_index(&be.edges, v);
+                            if j >= start {
+                                indicators[j - start][i] = 1.0;
+                            }
+                        }
+                    }
+                    for (j, values) in (start..n_bins).zip(indicators) {
                         let col_name = format!("{name}_bin_{j}");
-                        out_cols.push(Column::from(Series::new(col_name.as_str().into(), &vals)));
+                        out_cols
+                            .push(Float64Chunked::from_vec(col_name.into(), values).into_column());
                     }
                 }
 
@@ -887,6 +894,49 @@ impl FeatureNamesOut for KBinsDiscretizer {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    proptest::proptest! {
+        /// Each one-hot row sets exactly the indicator of the bin that
+        /// ordinal mode assigns, and no indicator for a null or a non-finite
+        /// value.
+        #[test]
+        fn prop_onehot_agrees_with_ordinal(
+            df in crate::property_test_support::any_dataframe(1usize..3, 2usize..40),
+            n_bins in 2usize..6,
+            drop_first in proptest::bool::ANY,
+        ) {
+            let mut ordinal = KBinsDiscretizer::new().n_bins(n_bins);
+            if ordinal.fit(df.clone()).is_err() {
+                return Ok(());
+            }
+            let mode = if drop_first { EncodeMode::OneHotDropFirst } else { EncodeMode::OneHot };
+            let mut onehot = KBinsDiscretizer::new().n_bins(n_bins).encode(mode);
+            let Ok(()) = onehot.fit(df.clone()) else {
+                return Ok(());
+            };
+            let ordinal_out = ordinal.transform(df.clone()).unwrap();
+            let onehot_out = onehot.transform(df.clone()).unwrap();
+            let start = usize::from(drop_first);
+            for name in df.get_column_names() {
+                let bins = ordinal_out.column(name).unwrap().f64().unwrap();
+                let indicators: Vec<(usize, Vec<Option<f64>>)> = onehot_out
+                    .columns()
+                    .iter()
+                    .filter_map(|c| {
+                        let j = c.name().strip_prefix(&format!("{name}_bin_"))?.parse().ok()?;
+                        Some((j, c.f64().unwrap().iter().collect()))
+                    })
+                    .collect();
+                proptest::prop_assert!(indicators.iter().all(|(j, _)| *j >= start));
+                for (i, bin) in bins.iter().enumerate() {
+                    for (j, values) in &indicators {
+                        let hot = bin.is_some_and(|b| b.is_finite() && b as usize == *j);
+                        proptest::prop_assert_eq!(values[i], Some(if hot { 1.0 } else { 0.0 }));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_uniform_edges_stay_ascending_when_the_scaled_span_overflows() {

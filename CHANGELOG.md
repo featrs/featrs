@@ -70,6 +70,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Error::InvalidInput`, like the one-hot budget error, instead of
   `Error::Computation`.
 
+### Fixed
+
+- `PolynomialFeatures` and `InteractionFeatures` `transform` return
+  `Error::InvalidInput` naming the generated term, its input columns and
+  their values when a power or product of finite inputs overflows `f64`,
+  instead of returning a column of `inf`. Products of values above about
+  `1.3e154` (degree 2) or `5.6e102` (degree 3) used to overflow silently.
+  Null, NaN and infinite input still pass through unchanged (#554).
+- `StandardScaler`, `MinMaxScaler`, `RobustScaler` and `MaxAbsScaler`
+  `transform` return `Error::InvalidInput` naming the column when a finite
+  value would come out as `±inf`, instead of returning `inf`. This happened
+  with `RobustScaler::fit_transform` on a tight cluster plus one extreme
+  outlier, and with the other scalers on unseen data far outside a tiny fitted
+  scale. Non-finite input still passes through unchanged (#557).
+- `StandardScaler`, `MinMaxScaler` and `RobustScaler` now treat a column as
+  constant only when it is constant, not when its spread is below an absolute
+  `f64::EPSILON`. A column on a small scale, such as `[1e-17, 2e-17, 3e-17,
+  4e-17]`, used to be rejected as constant by all three. `MinMaxScaler` and
+  `RobustScaler` now scale it. `StandardScaler` scales it as long as its
+  variance doesn't underflow to zero, so a spread near `1e-300` is still
+  rejected. A truly constant column still gets the same error, and
+  `StandardScaler::fit` now also rejects one far from zero (for example every
+  value `1e9 + 0.1`), which it used to let through with a rounding-sized
+  standard deviation (#558).
+- `MinMaxScaler` keeps the column span and the feature-range width apart
+  instead of storing their ratio, which could round past `f64::MAX` or
+  underflow to zero with both finite. `[0.0, 3.0]` with `feature_range((0.0,
+  f64::MAX))` used to fail `transform` on its own training maximum, and
+  `[0.0, 2.0]` with `feature_range((0.0, f64::from_bits(1)))` mapped both
+  values to `0.0` and divided by zero in `inverse_transform`. For columns
+  with finite extrema, the training min and max now map to the range
+  endpoints exactly and back, and every finite training value lands inside
+  the range. A tiny span with a wide range, such as `[0.0, 1e-15]` with
+  `(0.0, 1e308)`, is no longer rejected at fit; unseen values that really
+  scale past `f64::MAX` are still refused by `transform` (#563).
+
 ## [0.7.0] - 2026-12-14
 
 **Milestone:** [v0.7.0 - Performance Workstream (Phases 0-3) & Scale](https://github.com/featrs/featrs/milestone/4)

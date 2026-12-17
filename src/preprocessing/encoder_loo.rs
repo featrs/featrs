@@ -260,10 +260,18 @@ impl LeaveOneOutEncoder {
             .iter()
             .map(|(c, (mean, n))| {
                 // encoded = (n * mean + alpha * global_mean) / (n + alpha),
-                // expressed as a convex combination so it cannot overflow
-                // for finite inputs.
+                // expressed as a convex combination. The prior weight is
+                // computed directly (not as `1.0 - w`) so a tiny alpha is
+                // not rounded away when `w` rounds to 1.0.
                 let w = *n as f64 / (*n as f64 + self.alpha);
-                let encoded = w * mean + (1.0 - w) * global_mean;
+                let encoded = w * mean + (self.alpha / (*n as f64 + self.alpha)) * global_mean;
+                // When `n + alpha` rounds to `n` (e.g. n = 1, alpha =
+                // 1e-16) the two weights round to a sum slightly above 1,
+                // so the blend can round past f64::MAX even though both
+                // inputs are finite. The exact blend is a convex
+                // combination of the inputs, so bound it to their finite
+                // range instead of rejecting finite targets.
+                let encoded = encoded.clamp(mean.min(global_mean), mean.max(global_mean));
                 if encoded.is_finite() {
                     Ok((c.clone(), encoded))
                 } else {
@@ -599,15 +607,20 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                         // Smooth toward the prior via a convex combination (see
                         // the mapping above).
                         let w = n_excl as f64 / (n_excl as f64 + self.alpha);
-                        let loo = w * base + (1.0 - w) * prior;
-                        // The true leave-one-out mean of finite targets lies
-                        // within [-f64::MAX, f64::MAX]. A non-finite result
-                        // can only come from rounding past that bound, so
-                        // clamp it instead of collapsing the row to the prior.
+                        let loo = w * base + (self.alpha / (n_excl as f64 + self.alpha)) * prior;
+                        // The exact blend is a convex combination of `base`
+                        // and `prior`, so it lies between them. When
+                        // `n_excl + alpha` rounds to `n_excl` the rounded
+                        // weights sum to slightly more than 1, which can push
+                        // the result past the larger input (to infinity at
+                        // `f64::MAX`) even though both inputs are finite.
+                        // Bound it to the finite input range, as in the
+                        // full-sample mapping above, instead of rejecting or
+                        // collapsing the row to the prior.
                         if loo.is_nan() {
                             Some(prior)
                         } else {
-                            Some(loo.clamp(-f64::MAX, f64::MAX))
+                            Some(loo.clamp(base.min(prior), base.max(prior)))
                         }
                     } else {
                         Some(prior)

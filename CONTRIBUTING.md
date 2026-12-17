@@ -52,6 +52,10 @@ cargo bench -- --baseline main
 Keep new benchmarks at or below the existing sizes. A suite that needs minutes
 belongs behind `FEATRS_BENCH_PROFILE=full`.
 
+For a performance change, follow [docs/performance.md](docs/performance.md):
+outputs must stay bit-identical, and the guide shows how to prove that and
+lists the hot paths that are still open.
+
 ## Python bindings
 
 The Python package lives in `bindings/python` (a Cargo workspace member that

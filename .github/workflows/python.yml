@@ -2,12 +2,26 @@ name: Python
 
 # Lint, test and build wheels for the Python bindings in bindings/python.
 # Publishing is a separate, manually gated workflow (python-release.yml).
+#
+# Pull requests run the quick jobs: lint and the test suite on Linux. The
+# wheels for every platform, and the test suite against each of them, run on
+# pushes to main and release branches, on manual dispatch, and before every
+# release (python-release.yml calls this workflow). To get the full run on a
+# PR branch: gh workflow run python.yml --ref <branch>
 
 on:
   push:
     branches: [main, "release/**"]
   pull_request:
     branches: [main]
+    # The bindings compile the core crate, so a change to either can break
+    # them. Not a required check, so skipping it cannot block a merge.
+    paths:
+      - "src/**"
+      - "bindings/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/python.yml"
   workflow_dispatch:
   workflow_call:
 
@@ -24,7 +38,8 @@ concurrency:
 
 jobs:
   lint:
-    name: Python lint (ruff, mypy, clippy)
+    # rustfmt and clippy for the bindings run in ci.yml's Lint job.
+    name: Python lint (ruff, mypy)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -33,29 +48,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: python-lint
-
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           activate-environment: true
           enable-cache: false
           python-version: "3.11"
-
-      - name: rustfmt
-        run: cargo fmt --all --check
-
-      - name: Clippy (bindings)
-        run: cargo clippy -p featrs-python --all-targets -- -W clippy::cognitive_complexity -D warnings
 
       - name: Install lint tools
         run: uv pip install --group lint polars numpy
@@ -69,14 +67,15 @@ jobs:
         run: uv run --no-project mypy
 
   test:
-    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    # Linux only. macOS and Windows are tested through wheel-smoke, which
+    # runs the same suite against the built wheels.
+    name: Python ${{ matrix.python }} (ubuntu-latest)
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
         # Oldest supported and newest released CPython; see docs/python.md.
         python: ["3.11", "3.15"]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: bindings/python
@@ -92,7 +91,8 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: python-test-${{ matrix.os }}
+          key: python-test-ubuntu-latest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -129,6 +129,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: python-test-min
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -151,6 +152,8 @@ jobs:
 
   wheels:
     name: Wheel ${{ matrix.target }} (${{ matrix.os }})
+    # Not on pull requests; wheel-smoke needs this job, so it skips with it.
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -183,6 +186,7 @@ jobs:
 
   sdist:
     name: Source distribution
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
 
     steps:

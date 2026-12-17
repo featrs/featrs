@@ -149,9 +149,10 @@ struct OneHotCategory {
 /// The planned `(column, category)` one-hot pairs, in output order, honoring
 /// `drop_first`.
 ///
-/// This is the single source of truth for what `transform` emits: both the
-/// fit-time name-collision guard and the transform loop derive their planned
-/// columns from it, so they can never drift apart.
+/// This is the single source of truth for what `transform` emits: the
+/// fit-time name-collision guard derives its names from it, and `transform`
+/// sizes its output from it and asserts in debug builds that it emitted
+/// exactly these columns, so the two can never drift apart.
 fn planned_pairs(cats: &[OneHotCategory], drop_first: bool) -> Vec<(String, String)> {
     let start = if drop_first { 1 } else { 0 };
     cats.iter()
@@ -383,21 +384,48 @@ impl Transform<DataFrame> for OneHotEncoder {
             self.max_output_cells,
         )?;
 
-        let mut new_cols: Vec<Column> = Vec::new();
-        for (col, category) in &planned {
-            let ca = fitted_series(&x, col, &fitted_columns)?;
-
-            let mut vals = vec![0.0f64; n_rows];
-            for (i, opt) in ca.iter().enumerate() {
-                if let Some(v) = opt
-                    && v == *category
-                {
-                    vals[i] = 1.0;
+        // One pass per input column: each row finds its category by binary
+        // search in the sorted fitted categories and sets a single cell,
+        // instead of one full string-comparing pass per output column.
+        let mut new_cols: Vec<Column> = Vec::with_capacity(planned.len());
+        for cat in cats {
+            let kept = &cat.categories[start.min(cat.categories.len())..];
+            if kept.is_empty() {
+                continue;
+            }
+            let ca = fitted_series(&x, &cat.column, &fitted_columns)?;
+            let mut indicators = vec![vec![0.0f64; n_rows]; kept.len()];
+            // `fit` stores the categories sorted and unique. State that breaks
+            // this (a hand-edited deserialized model) keeps the old rule of
+            // setting every output whose category equals the value.
+            let sorted = cat.categories.windows(2).all(|pair| pair[0] < pair[1]);
+            for (i, value) in ca.iter().enumerate() {
+                let Some(v) = value else { continue };
+                if sorted {
+                    if let Ok(index) = cat.categories.binary_search_by(|c| c.as_str().cmp(v))
+                        && index >= start
+                    {
+                        indicators[index - start][i] = 1.0;
+                    }
+                } else {
+                    for (category, column) in kept.iter().zip(indicators.iter_mut()) {
+                        if category == v {
+                            column[i] = 1.0;
+                        }
+                    }
                 }
             }
-            let col_name = format!("{col}_{category}");
-            new_cols.push(Column::from(Series::new(col_name.as_str().into(), &vals)));
+            for (category, values) in kept.iter().zip(indicators) {
+                let col_name = format!("{}_{category}", cat.column);
+                new_cols.push(Float64Chunked::from_vec(col_name.into(), values).into_column());
+            }
         }
+        debug_assert!(
+            new_cols.iter().map(|c| c.name().to_string()).eq(planned
+                .iter()
+                .map(|(col, category)| format!("{col}_{category}"))),
+            "OneHotEncoder.transform must emit exactly the planned columns"
+        );
 
         DataFrame::new(n_rows, new_cols).map_err(|e| Error::Computation(e.to_string()))
     }
@@ -1574,6 +1602,33 @@ mod tests {
     }
 
     use super::*;
+
+    /// Fitted categories that are not sorted (only a hand-edited model can
+    /// hold them) still set the indicator of every matching output column.
+    #[test]
+    fn test_onehot_transform_with_unsorted_fitted_categories() {
+        let df = DataFrame::new(
+            4,
+            vec![Column::from(Series::new(
+                "x".into(),
+                &[Some("a"), Some("c"), None, Some("b")],
+            ))],
+        )
+        .unwrap();
+        let mut enc = OneHotEncoder::new().handle_unknown(HandleUnknown::Ignore);
+        enc.fit(df.clone()).unwrap();
+        enc.categories.as_mut().unwrap()[0].categories.reverse();
+
+        let out = enc.transform(df).unwrap();
+        let names: Vec<&str> = out.get_column_names().iter().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["x_c", "x_b", "x_a"]);
+        let column = |name: &str| -> Vec<Option<f64>> {
+            out.column(name).unwrap().f64().unwrap().iter().collect()
+        };
+        assert_eq!(column("x_c"), [Some(0.0), Some(1.0), Some(0.0), Some(0.0)]);
+        assert_eq!(column("x_b"), [Some(0.0), Some(0.0), Some(0.0), Some(1.0)]);
+        assert_eq!(column("x_a"), [Some(1.0), Some(0.0), Some(0.0), Some(0.0)]);
+    }
     use approx::assert_relative_eq;
 
     fn make_categorical_df() -> DataFrame {
