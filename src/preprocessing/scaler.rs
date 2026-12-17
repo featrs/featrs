@@ -482,13 +482,129 @@ struct MinMaxPartial {
     extrema: Vec<Option<(f64, f64)>>,
 }
 
+/// A fitted column: its extrema and the feature range the scaler was fitted
+/// with. The span and the range width are kept apart rather than folded into
+/// one `width / span` scale, which can overflow or underflow even when both
+/// are finite (#563).
+///
+/// `transform` normalises by the span first and applies the range width
+/// second, and `inverse_transform` does the opposite. On the training data
+/// the position `t = (v - min) / span` is in `[0, 1]`, exactly `0` at `min`
+/// and exactly `1` at `max`, and [`Lerp`] keeps the result inside
+/// `[r_min, r_max]`: the column extrema map to the range endpoints and back
+/// exactly, and every training value stays finite.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct MinMaxParam {
     name: String,
     min: f64,
-    scale: f64,
-    /// Minimum of the feature range the scaler was fitted with.
+    max: f64,
     r_min: f64,
+    r_max: f64,
+}
+
+impl MinMaxParam {
+    fn span(&self) -> f64 {
+        self.max - self.min
+    }
+
+    fn width(&self) -> f64 {
+        self.r_max - self.r_min
+    }
+
+    /// From a position in the column to the feature range.
+    fn to_range(&self) -> Lerp {
+        Lerp::new(self.r_min, self.r_max, self.width())
+    }
+
+    /// From a position in the feature range back to the column.
+    fn to_column(&self) -> Lerp {
+        Lerp::new(self.min, self.max, self.span())
+    }
+}
+
+/// `lo + t * (hi - lo)` for `lo < hi`, following C++'s `std::lerp` (P0811):
+/// exactly `lo` at `t = 0` and `hi` at `t = 1`, monotonic in `t`, and within
+/// `[lo, hi]` for `t` in `[0, 1]`, so the endpoints never round past each
+/// other or past `f64::MAX`. `±inf` and `NaN` in `t` come out as `±inf` and
+/// `NaN`.
+///
+/// The naive `lo + t * width` is none of these: with `lo = 1.5 * 2^971` and
+/// `hi = f64::MAX`, `width` rounds up by half an ulp and `lo + 1.0 * width`
+/// is `+inf`. The form is chosen once per column, and `with_lerp!` runs
+/// each one in its own branch-free loop:
+///
+/// - A range across zero uses `t * hi + (1 - t) * lo`. Both terms lie in
+///   `[lo, hi]` for `t` in `[0, 1]`, and share the result's sign outside it,
+///   so an extrapolated value overflows only when the result does.
+/// - A one-sided range is anchored at the endpoint nearer zero, as
+///   `lo + t * width` or `hi - (1 - t) * width`. When the far endpoint comes
+///   back exactly from the anchor and `width`, rounding is monotonic, so the
+///   properties above hold with no further work.
+/// - Otherwise the width rounded the far endpoint off, and `Pinned` pins
+///   the result to it at `t = 1` (or `0`) and where it lands on the wrong
+///   side of it.
+#[derive(Clone, Copy)]
+enum Lerp {
+    Across { lo: f64, hi: f64 },
+    FromLo { lo: f64, width: f64 },
+    FromHi { hi: f64, width: f64 },
+    Pinned { lo: f64, hi: f64, width: f64 },
+}
+
+impl Lerp {
+    /// `width` is `hi - lo` as the caller computed it.
+    fn new(lo: f64, hi: f64, width: f64) -> Self {
+        if lo < 0.0 && hi > 0.0 {
+            Self::Across { lo, hi }
+        } else if lo >= 0.0 && lo + width == hi {
+            Self::FromLo { lo, width }
+        } else if hi <= 0.0 && hi - width == lo {
+            Self::FromHi { hi, width }
+        } else {
+            Self::Pinned { lo, hi, width }
+        }
+    }
+
+    /// The `Pinned` form. Plain comparisons (no `f64::min` or `max`) leave a
+    /// `NaN` as it is: from `t`, or from parameters fitted on `±inf` input
+    /// (#183), which also land here.
+    fn pinned(lo: f64, hi: f64, width: f64, t: f64) -> f64 {
+        if lo >= 0.0 {
+            let x = lo + t * width;
+            let pin = (t == 1.0) | ((t < 1.0) & (x > hi)) | ((t > 1.0) & (x < hi));
+            if pin { hi } else { x }
+        } else {
+            let x = hi - (1.0 - t) * width;
+            let pin = (t == 0.0) | ((t > 0.0) & (x < lo)) | ((t < 0.0) & (x > lo));
+            if pin { lo } else { x }
+        }
+    }
+}
+
+/// Bind `$f` to the per-value function of the [`Lerp`] `$lerp` and evaluate
+/// `$body` with it, once per form, so the loop over a column's values has no
+/// branch on the form and vectorizes.
+macro_rules! with_lerp {
+    ($lerp:expr, $f:ident => $body:expr) => {
+        match $lerp {
+            Lerp::Across { lo, hi } => {
+                let $f = move |t: f64| t * hi + (1.0 - t) * lo;
+                $body
+            }
+            Lerp::FromLo { lo, width } => {
+                let $f = move |t: f64| lo + t * width;
+                $body
+            }
+            Lerp::FromHi { hi, width } => {
+                let $f = move |t: f64| hi - (1.0 - t) * width;
+                $body
+            }
+            Lerp::Pinned { lo, hi, width } => {
+                let $f = move |t: f64| Lerp::pinned(lo, hi, width, t);
+                $body
+            }
+        }
+    };
 }
 
 impl MinMaxScaler {
@@ -526,9 +642,8 @@ impl MinMaxScaler {
         let (r_min, r_max) = self.feature_range;
         // The NaN checks cover a range endpoint that is not a number, which no
         // comparison would reject. The width check rejects an infinite
-        // endpoint, and a finite pair whose difference overflows: dividing
-        // that infinite width by the input span would store an infinite scale
-        // and map the column minimum to NaN (#499).
+        // endpoint, and a finite pair whose difference overflows: scaling by
+        // that infinite width would map the column minimum to NaN (#499).
         let range_width = r_max - r_min;
         if r_min >= r_max || r_min.is_nan() || r_max.is_nan() || !range_width.is_finite() {
             return Err(Error::InvalidInput(format!(
@@ -547,7 +662,6 @@ impl MinMaxScaler {
     /// `finalize_fit` share it, so both apply the same checks.
     fn param_from_extrema(&self, name: &str, extrema: Option<(f64, f64)>) -> Result<MinMaxParam> {
         let (r_min, r_max) = self.feature_range;
-        let range_width = r_max - r_min;
         let (col_min, col_max) = match extrema {
             Some(extrema) => extrema,
             None => {
@@ -571,7 +685,8 @@ impl MinMaxScaler {
         }
 
         // Exact: a scale-free threshold cannot tell genuine spread at `1e-17`
-        // from rounding, and the overflow check below covers a tiny span.
+        // from rounding. Any nonzero span works with any valid range, because
+        // the span and the range width are applied one after the other (#563).
         if span == 0.0 {
             return Err(Error::Computation(format!(
                 "MinMaxScaler: column '{}' is constant (all values = {}). \
@@ -581,23 +696,12 @@ impl MinMaxScaler {
             )));
         }
 
-        let scale = range_width / span;
-        // A finite width over a tiny span can still overflow the scale
-        // (e.g. `1e308 / 1e-15`): storing it would map the column
-        // minimum to NaN, the same failure as an overflowing width.
-        if scale.is_infinite() {
-            return Err(Error::InvalidInput(format!(
-                "MinMaxScaler: column '{}' scale overflowed or is not finite \
-                 for feature_range ({}, {}). The feature range is too wide \
-                 for the column span to represent as an f64 scale.",
-                name, r_min, r_max
-            )));
-        }
         Ok(MinMaxParam {
             name: name.to_owned(),
             min: col_min,
-            scale,
+            max: col_max,
             r_min,
+            r_max,
         })
     }
 }
@@ -669,12 +773,14 @@ impl Transform<DataFrame> for MinMaxScaler {
                     .into(),
             )
         })? {
-            let min = p.min;
-            let scale = p.scale;
-            let r_min = p.r_min;
-            replace_f64_column_finite(&mut out, &p.name, "MinMaxScaler", "transform", |v| {
-                (v - min) * scale + r_min
-            })?;
+            let (min, span) = (p.min, p.span());
+            with_lerp!(p.to_range(), lerp => replace_f64_column_finite(
+                &mut out,
+                &p.name,
+                "MinMaxScaler",
+                "transform",
+                |v| lerp((v - min) / span),
+            ))?;
         }
 
         Ok(out)
@@ -779,8 +885,11 @@ impl FitLazy for MinMaxScaler {
 impl TransformLazy for MinMaxScaler {
     type Output = LazyFrame;
 
-    /// Append `(col - min) * scale + feature_range.0` for every fitted column
-    /// to the plan. Nulls stay null, and no data is collected.
+    /// Append the min-max scaling of every fitted column to the plan, using
+    /// the same per-value function as the eager `transform`, so the results
+    /// match bit for bit. Nulls stay null, and no data is collected. Unlike
+    /// `transform`, a finite value that scales past `f64::MAX` comes out as
+    /// `±inf` rather than an error.
     ///
     /// # Errors
     ///
@@ -804,7 +913,13 @@ impl TransformLazy for MinMaxScaler {
             "MinMaxScaler",
         )?;
         for p in params {
-            let scaled = ((literal_column(&p.name) - lit(p.min)) * lit(p.scale)) + lit(p.r_min);
+            let (min, span) = (p.min, p.span());
+            let scaled = with_lerp!(p.to_range(), lerp => literal_column(&p.name).map(
+                move |c: Column| {
+                    Ok(c.f64()?.apply_values(|v| lerp((v - min) / span)).into_column())
+                },
+                |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
+            ));
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
         Ok(out)
@@ -814,11 +929,13 @@ impl TransformLazy for MinMaxScaler {
 impl InverseTransform<DataFrame> for MinMaxScaler {
     type Output = DataFrame;
 
-    /// Undo the min-max scaling: `(x - range_min) / scale + min` per column.
+    /// Undo the min-max scaling per column: divide `x - range_min` by the
+    /// range width first, then apply the training span, `t * (max - min) +
+    /// min`.
     ///
-    /// The denominator comes from the stored `scale`, so no range is
-    /// re-derived. Values outside the fitted range extrapolate past the
-    /// original training min/max instead of being clipped.
+    /// The fitted range endpoints map back to the training min and max
+    /// exactly. Values outside the fitted range extrapolate past the original
+    /// training min/max instead of being clipped.
     fn inverse_transform(&self, x: DataFrame) -> Result<DataFrame> {
         let params = self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
@@ -830,16 +947,14 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
         let mut out = x.clone();
 
         for p in params {
-            let min = p.min;
-            let scale = p.scale;
-            let r_min = p.r_min;
-            replace_f64_column(
+            let (r_min, width) = (p.r_min, p.width());
+            with_lerp!(p.to_column(), lerp => replace_f64_column(
                 &mut out,
                 &p.name,
                 "MinMaxScaler",
                 "inverse_transform",
-                |v| (v - r_min) / scale + min,
-            )?;
+                |y| lerp((y - r_min) / width),
+            ))?;
         }
 
         Ok(out)
@@ -1860,28 +1975,229 @@ mod tests {
         }
     }
 
-    /// A finite feature range can still overflow the stored scale when the
-    /// column span is tiny: `1e308 / 1e-15` is infinite, which would map the
-    /// column minimum to NaN. Such a combination is rejected at fit.
-    #[test]
-    fn test_minmax_scaler_feature_range_scale_overflow() {
-        let x = Column::from(Series::new("x".into(), &[0.0f64, 1e-15]));
-        let df = DataFrame::new(2, vec![x]).unwrap();
+    /// Fit `MinMaxScaler::new().feature_range(range)` on `values` both eagerly
+    /// and in two batches, check the batched parameters match bit for bit,
+    /// and return the eager scaler.
+    fn fit_min_max_both_ways(values: &[f64], range: (f64, f64)) -> MinMaxScaler {
+        let mut eager = MinMaxScaler::new().feature_range(range);
+        eager.fit(one_col(values)).unwrap();
+        let mut batched = MinMaxScaler::new().feature_range(range);
+        let (head, tail) = values.split_at(values.len() / 2);
+        batched.partial_fit(one_col(head)).unwrap();
+        batched.partial_fit(one_col(tail)).unwrap();
+        batched.finalize_fit().unwrap();
+        let df = one_col(values);
+        assert_eq!(
+            bits(&batched.transform(df.clone()).unwrap()),
+            bits(&eager.transform(df).unwrap()),
+            "batched fit must match eager fit bit for bit"
+        );
+        eager
+    }
 
-        let mut scaler = MinMaxScaler::new().feature_range((0.0, 1e308));
-        let err = scaler.fit(df).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(_)),
-            "overflowing scale must be InvalidInput, got {err}"
-        );
-        assert!(
-            err.to_string().contains("feature_range"),
-            "error should name feature_range, got {err}"
-        );
-        assert!(
-            !scaler.fitted,
-            "a rejected scale must leave the scaler unfitted"
-        );
+    fn bits(df: &DataFrame) -> Vec<u64> {
+        column_values(df, "x").iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// `transform` on `values`, checked against `transform_lazy` bit for bit.
+    fn min_max_forward(scaler: &MinMaxScaler, values: &[f64]) -> Vec<f64> {
+        let out = scaler.transform(one_col(values)).unwrap();
+        #[cfg(feature = "lazy")]
+        {
+            let lazy = scaler
+                .transform_lazy(one_col(values).lazy())
+                .unwrap()
+                .collect()
+                .unwrap();
+            assert_eq!(bits(&lazy), bits(&out), "lazy must match eager");
+        }
+        column_values(&out, "x")
+    }
+
+    fn min_max_inverse(scaler: &MinMaxScaler, values: &[f64]) -> Vec<f64> {
+        column_values(&scaler.inverse_transform(one_col(values)).unwrap(), "x")
+    }
+
+    /// Regression for #563: `f64::MAX / 3.0` is a finite scale, but
+    /// `3.0 * (f64::MAX / 3.0)` rounded past `f64::MAX`, so `transform`
+    /// refused the scaler's own training maximum.
+    #[test]
+    fn test_minmax_scaler_range_up_to_f64_max() {
+        let scaler = fit_min_max_both_ways(&[0.0, 3.0], (0.0, f64::MAX));
+        assert_eq!(min_max_forward(&scaler, &[0.0, 3.0]), [0.0, f64::MAX]);
+        let mid = min_max_forward(&scaler, &[1.0, 2.0]);
+        assert!(mid.iter().all(|v| v.is_finite()), "{mid:?}");
+        assert_relative_eq!(mid[0], f64::MAX / 3.0, max_relative = 1e-15);
+        assert_relative_eq!(mid[1], f64::MAX / 3.0 * 2.0, max_relative = 1e-15);
+        assert_eq!(min_max_inverse(&scaler, &[0.0, f64::MAX]), [0.0, 3.0]);
+        let back = min_max_inverse(&scaler, &mid);
+        assert_relative_eq!(back[0], 1.0, max_relative = 1e-15);
+        assert_relative_eq!(back[1], 2.0, max_relative = 1e-15);
+    }
+
+    /// Regression for #563: `f64::from_bits(1) / 2.0` underflows to a zero
+    /// scale, which mapped both training values to `0.0` and made
+    /// `inverse_transform` divide by zero.
+    #[test]
+    fn test_minmax_scaler_subnormal_range_width() {
+        let tiny = f64::from_bits(1);
+        let scaler = fit_min_max_both_ways(&[0.0, 2.0], (0.0, tiny));
+        assert_eq!(min_max_forward(&scaler, &[0.0, 2.0]), [0.0, tiny]);
+        assert_eq!(min_max_inverse(&scaler, &[0.0, tiny]), [0.0, 2.0]);
+    }
+
+    /// A tiny span with a wide range used to be rejected at fit because
+    /// `1e308 / 1e-15` overflows (#523). With the span and width applied in
+    /// turn (#563), the training data maps onto the range and back exactly;
+    /// unseen data that really scales past `f64::MAX` is still refused by
+    /// `transform` (#557).
+    #[test]
+    fn test_minmax_scaler_tiny_span_wide_range() {
+        let scaler = fit_min_max_both_ways(&[0.0, 1e-15], (0.0, 1e308));
+        assert_eq!(min_max_forward(&scaler, &[0.0, 1e-15]), [0.0, 1e308]);
+        assert_eq!(min_max_inverse(&scaler, &[0.0, 1e308]), [0.0, 1e-15]);
+        let mid = min_max_forward(&scaler, &[5e-16])[0];
+        assert_relative_eq!(mid, 5e307, max_relative = 1e-15);
+        for unseen in [1.0, -1.0] {
+            assert_overflow_error(scaler.transform(one_col(&[unseen])), "MinMaxScaler");
+        }
+    }
+
+    /// `r_max - r_min` can round up: for `[1.5 * 2^971, f64::MAX]` the width
+    /// is `f64::MAX - 2^971`, so the naive `r_min + 1.0 * width` is `+inf`.
+    /// The endpoints still map exactly and the interior stays in range, for
+    /// the mirrored negative range too.
+    #[test]
+    fn test_minmax_scaler_range_width_that_rounds_up() {
+        let ulp = 2.0f64.powi(971);
+        let (lo, hi) = (1.5 * ulp, f64::MAX);
+        assert_eq!(lo + (hi - lo), f64::INFINITY, "the naive form overflows");
+        assert_eq!(-hi - (-lo - -hi), f64::NEG_INFINITY);
+        for (lo, hi) in [(lo, hi), (-hi, -lo)] {
+            assert!(matches!(Lerp::new(lo, hi, hi - lo), Lerp::Pinned { .. }));
+        }
+        let values = [0.0, 1.0, 2.0, 3.0];
+        for range in [(lo, hi), (-hi, -lo)] {
+            let scaler = fit_min_max_both_ways(&values, range);
+            let out = min_max_forward(&scaler, &values);
+            assert_eq!((out[0], out[3]), range, "{range:?}");
+            assert!(
+                out.windows(2).all(|w| w[0] <= w[1]),
+                "{range:?}: not monotonic: {out:?}"
+            );
+            assert!(out.iter().all(|v| (range.0..=range.1).contains(v)));
+            let back = min_max_inverse(&scaler, &out);
+            assert_eq!((back[0], back[3]), (0.0, 3.0), "{range:?}");
+            for (got, want) in back.iter().zip(values) {
+                assert_relative_eq!(*got, want, max_relative = 1e-15);
+            }
+        }
+    }
+
+    /// A range across zero extrapolates as `t * r_max + (1 - t) * r_min`,
+    /// whose terms share the result's sign, so a value just past the training
+    /// range does not overflow in an intermediate product: `1.2 * 1.6e308`
+    /// would, although the result is `1.12e308`.
+    #[test]
+    fn test_minmax_scaler_wide_range_across_zero_extrapolates() {
+        let scaler = fit_min_max_both_ways(&[0.0, 1.0], (-8e307, 8e307));
+        let out = min_max_forward(&scaler, &[-0.2, 1.2]);
+        assert_relative_eq!(out[0], -1.12e308, max_relative = 1e-15);
+        assert_relative_eq!(out[1], 1.12e308, max_relative = 1e-15);
+    }
+
+    /// Non-finite input passes through `transform` with its sign whichever
+    /// side of zero the range is on, in every [`Lerp`] form; finite input
+    /// maps as before, with the training extrema on the endpoints exactly.
+    #[test]
+    fn test_minmax_scaler_non_finite_input_passes_through() {
+        let ranges = [
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            // `0.2 + (0.9 - 0.2)` is `0.8999999999999999`.
+            (0.2, 0.9),
+            (-0.9, -0.2),
+        ];
+        let forms = ranges.map(|(lo, hi)| match Lerp::new(lo, hi, hi - lo) {
+            Lerp::Across { .. } => "across",
+            Lerp::FromLo { .. } => "from_lo",
+            Lerp::FromHi { .. } => "from_hi",
+            Lerp::Pinned { .. } => "pinned",
+        });
+        assert_eq!(forms, ["from_lo", "across", "from_hi", "pinned", "pinned"]);
+        for range in ranges {
+            let scaler = fit_min_max_both_ways(&[1.0, 3.0, 5.0], range);
+            let out = min_max_forward(&scaler, &[f64::INFINITY, f64::NEG_INFINITY, f64::NAN]);
+            assert_eq!(out[0], f64::INFINITY, "{range:?}");
+            assert_eq!(out[1], f64::NEG_INFINITY, "{range:?}");
+            assert!(out[2].is_nan(), "{range:?}");
+            let out = min_max_forward(&scaler, &[1.0, 2.0, 5.0, 7.0]);
+            let (lo, hi) = range;
+            assert_eq!((out[0], out[2]), (lo, hi), "{range:?}");
+            assert_relative_eq!(out[1], lo + 0.25 * (hi - lo), epsilon = 1e-15);
+            assert_relative_eq!(out[3], lo + 1.5 * (hi - lo), epsilon = 1e-15);
+        }
+    }
+
+    proptest::proptest! {
+        /// Any finite column and any valid range, at any magnitude: the
+        /// training data always transforms (never an overflow error), lands
+        /// in the range with its extrema on the endpoints exactly, keeps its
+        /// order, and inverts back inside the training range with the
+        /// endpoints exact (#563).
+        #[test]
+        fn prop_minmax_training_data_maps_onto_any_range(
+            values in proptest::collection::vec(extreme_f64(), 2..12),
+            a in extreme_f64(),
+            b in extreme_f64(),
+        ) {
+            // Halve an interval whose width overflows, rather than reject it,
+            // so the extremes are kept (halving is exact but for subnormals).
+            let halve = |v: f64| v / 2.0;
+            let (mut lo, mut hi) = (a.min(b), a.max(b));
+            if !(hi - lo).is_finite() {
+                (lo, hi) = (halve(lo), halve(hi));
+            }
+            proptest::prop_assume!(lo < hi);
+            let mut values = values;
+            let extent = |v: &[f64]| {
+                let min = v.iter().copied().fold(f64::INFINITY, f64::min);
+                (min, v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            };
+            if !(extent(&values).1 - extent(&values).0).is_finite() {
+                values.iter_mut().for_each(|v| *v = halve(*v));
+            }
+            let (min, max) = extent(&values);
+            proptest::prop_assume!(min < max);
+
+            let scaler = fit_min_max_both_ways(&values, (lo, hi));
+            let mut sorted = values.clone();
+            sorted.sort_by(f64::total_cmp);
+            let out = min_max_forward(&scaler, &sorted);
+            proptest::prop_assert_eq!((out[0], out[out.len() - 1]), (lo, hi));
+            proptest::prop_assert!(out.iter().all(|v| (lo..=hi).contains(v)), "{:?}", out);
+            proptest::prop_assert!(out.windows(2).all(|w| w[0] <= w[1]), "{:?}", out);
+
+            let back = min_max_inverse(&scaler, &out);
+            proptest::prop_assert_eq!((back[0], back[back.len() - 1]), (min, max));
+            proptest::prop_assert!(back.iter().all(|v| (min..=max).contains(v)), "{:?}", back);
+        }
+    }
+
+    /// Finite f64 values from every magnitude, including subnormals and the
+    /// extremes next to `f64::MAX`.
+    fn extreme_f64() -> impl proptest::strategy::Strategy<Value = f64> {
+        use proptest::prelude::*;
+        // The fixed values are rarer, so two draws are seldom equal.
+        prop_oneof![
+            8 => proptest::num::f64::NORMAL | proptest::num::f64::SUBNORMAL | proptest::num::f64::ZERO,
+            8 => -10.0f64..10.0,
+            1 => Just(f64::MAX),
+            1 => Just(-f64::MAX),
+            1 => Just(1.5 * 2.0f64.powi(971)),
+            1 => Just(f64::from_bits(1)),
+        ]
     }
 
     #[test]
