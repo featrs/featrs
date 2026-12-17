@@ -14,7 +14,7 @@ use crate::util::{
 };
 use polars::prelude::*;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Which characters the n-grams are extracted from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,7 +79,8 @@ pub enum Analyzer {
 /// a document that would make `fit` copy too many characters while
 /// enumerating a wide range over a long string, even when it offers few
 /// distinct keys. It is rejected before the first n-gram is generated.
-/// `transform` separately rejects an output larger than
+/// `transform` applies the same per-document budget to the lengths present in
+/// the fitted vocabulary. It separately rejects an output larger than
 /// [`max_output_cells`](Self::max_output_cells) before allocating it.
 ///
 /// # Example
@@ -249,17 +250,18 @@ impl CharacterNGramVectorizer {
         self
     }
 
-    /// The largest number of characters one document's n-grams may copy while
-    /// `fit` enumerates them (default [`DEFAULT_MAX_NGRAM_WORK`]).
+    /// The largest sum of candidate n-gram lengths per document in `fit`
+    /// or `transform` (default [`DEFAULT_MAX_NGRAM_WORK`]).
     ///
-    /// This bounds **work**, not memory. It is the number of characters
-    /// `for_each_ngram` hands to the vocabulary builder — `Σ n` over the
-    /// document's n-grams — and it exists because a key budget cannot bound
+    /// This bounds **work**, not memory. Fitting considers the configured
+    /// n-gram range. Transformation considers only lengths present in the
+    /// fitted vocabulary and charges each candidate even if it does not
+    /// match a learned term. A key budget alone cannot bound
     /// time: `"a".repeat(1500)` under `ngram_range(1, 1500)` offers only 1,500
     /// distinct keys, about 130 KB of them, yet it spends 563,625,500
     /// characters of hashing to find them. A document over the budget is
     /// rejected with [`Error::InvalidInput`] before its first n-gram is
-    /// generated, so the fit stops at once instead of running for minutes.
+    /// generated.
     /// Under [`Analyzer::CharWb`] the total covers every padded word, so a
     /// short first word cannot let the vocabulary check run early.
     ///
@@ -331,21 +333,8 @@ fn collapse_whitespace_runs(text: &str) -> String {
     out
 }
 
-/// Call `f` with every character n-gram of length `lo..=hi` found in `chars`.
-///
-/// N-grams are passed as slices so callers can count or look them up without
-/// materializing a `String` per occurrence.
-fn for_each_ngram(chars: &[char], lo: usize, hi: usize, mut f: impl FnMut(&[char])) {
-    // Infallible: the closure cannot stop the walk.
-    let _ = try_for_each_ngram(chars, lo, hi, |gram| {
-        f(gram);
-        Ok(())
-    });
-}
-
-/// Like [`for_each_ngram`], but stops at the first error `f` returns and
-/// propagates it, so a budget check inside the loop ends the row at once
-/// instead of walking the rest of it.
+/// Visit every character n-gram of length `lo..=hi` as a slice, propagating
+/// the first error from `f`.
 fn try_for_each_ngram(
     chars: &[char],
     lo: usize,
@@ -363,39 +352,55 @@ fn try_for_each_ngram(
     Ok(())
 }
 
-/// Feed every character n-gram of length `lo..=hi` in `text` to `f`.
-///
-/// `Analyzer::CharOnly` walks the whole string; `Analyzer::CharWb` pads each
-/// whitespace-separated word with a space on both sides and analyzes the words
-/// independently, so no n-gram spans two words. Both paths are Unicode-aware:
-/// n-grams are built from `char` scalar values, never from UTF-8 bytes.
-fn for_each_ngram_in_text(
+/// Check the work for a whole document before visiting any candidates of
+/// the learned lengths. Both passes use the same normalized characters or
+/// the same padded word lengths.
+fn for_each_fitted_ngram(
     text: &str,
     analyzer: Analyzer,
-    lo: usize,
-    hi: usize,
+    lengths: &BTreeSet<usize>,
+    row: usize,
+    max_work: usize,
     mut f: impl FnMut(&[char]),
-) {
+) -> Result<()> {
+    let run_work = |len: usize| {
+        lengths.range(..=len).fold(0u128, |work, &n| {
+            work.saturating_add((len - n + 1) as u128 * n as u128)
+        })
+    };
+    let mut visit = |chars: &[char]| {
+        for &n in lengths.range(..=chars.len()) {
+            for gram in chars.windows(n) {
+                f(gram);
+            }
+        }
+    };
     match analyzer {
         Analyzer::CharOnly => {
             let normalized = collapse_whitespace_runs(text);
             let chars: Vec<char> = normalized.chars().collect();
-            for_each_ngram(&chars, lo, hi, f);
+            check_ngram_work(row, run_work(chars.len()), max_work)?;
+            visit(&chars);
         }
         Analyzer::CharWb => {
+            let work = text.split_whitespace().fold(0u128, |work, word| {
+                work.saturating_add(run_work(word.chars().count() + 2))
+            });
+            check_ngram_work(row, work, max_work)?;
             for word in text.split_whitespace() {
                 let mut padded = Vec::with_capacity(word.chars().count() + 2);
                 padded.push(' ');
                 padded.extend(word.chars());
                 padded.push(' ');
-                for_each_ngram(&padded, lo, hi, &mut f);
+                visit(&padded);
             }
         }
     }
+    Ok(())
 }
 
-/// The number of `char`s [`for_each_ngram`] copies for a run of `len`
-/// characters under `lo..=hi`, in closed form: `Σ (len - n + 1) · n` over the
+/// The number of candidate characters for a run of `len` characters under
+/// `lo..=hi`, in closed form: `Σ (len - n + 1) · n` over the
 /// range, clipped to the run length. That is the hashing work of the run — one
 /// unit per character of every n-gram — not the number of n-grams.
 ///
@@ -457,7 +462,7 @@ fn ngram_key_bytes(len: usize) -> usize {
     payload.saturating_add(CHUNK_HEADER).saturating_add(table)
 }
 
-/// Reject `row` when enumerating its n-grams would copy more characters than
+/// Reject `row` when enumerating its n-grams would process more characters than
 /// `max_work`, before any of them is generated.
 ///
 /// This bounds time, not memory: the key budgets already refuse to allocate a
@@ -705,13 +710,13 @@ impl Transform<DataFrame> for CharacterNGramVectorizer {
             self.terms.len(),
             self.max_output_cells,
         )?;
-        let (lo, hi) = self.ngram_range;
         // Look terms up by character slice so counting allocates nothing per
         // occurrence (only once per vocabulary entry, here).
         let lookup: HashMap<Vec<char>, u32> = vocabulary
             .iter()
             .map(|(term, idx)| (term.chars().collect(), *idx))
             .collect();
+        let lengths = lookup.keys().map(Vec::len).collect();
         let mut counts = vec![vec![0.0f64; n_rows]; self.terms.len()];
         for (row, doc) in ca.iter().enumerate() {
             let Some(doc) = doc else { continue };
@@ -720,11 +725,18 @@ impl Transform<DataFrame> for CharacterNGramVectorizer {
             } else {
                 Cow::Borrowed(doc)
             };
-            for_each_ngram_in_text(&text, self.analyzer, lo, hi, |gram| {
-                if let Some(idx) = lookup.get(gram) {
-                    counts[*idx as usize][row] += 1.0;
-                }
-            });
+            for_each_fitted_ngram(
+                &text,
+                self.analyzer,
+                &lengths,
+                row,
+                self.max_ngram_work,
+                |gram| {
+                    if let Some(idx) = lookup.get(gram) {
+                        counts[*idx as usize][row] += 1.0;
+                    }
+                },
+            )?;
         }
 
         let out_cols: Vec<Column> = self
@@ -1304,7 +1316,7 @@ mod tests {
         assert_eq!(keeps.transform(df).unwrap().width(), 4);
     }
 
-    /// The closed-form character count matches what `for_each_ngram` copies.
+    /// The closed-form character count matches candidate enumeration.
     #[test]
     fn test_ngram_char_count_matches_enumeration() {
         for len in 0..12 {
@@ -1312,7 +1324,11 @@ mod tests {
                 for hi in lo..12 {
                     let chars = vec!['a'; len];
                     let mut seen = 0u128;
-                    for_each_ngram(&chars, lo, hi, |gram| seen += gram.len() as u128);
+                    try_for_each_ngram(&chars, lo, hi, |gram| {
+                        seen += gram.len() as u128;
+                        Ok(())
+                    })
+                    .unwrap();
                     assert_eq!(
                         ngram_char_count(len, lo, hi),
                         seen,
@@ -1549,6 +1565,57 @@ mod tests {
         assert!(matches!(&err, Error::InvalidInput(_)), "{err}");
         let msg = err.to_string();
         assert!(msg.contains("563625500 n-gram characters"), "{msg}");
+    }
+
+    #[test]
+    fn test_transform_bounds_work_at_learned_lengths() {
+        // Only the bigram survives. Counting the configured range instead
+        // would charge for the trigram as well and reject the exact-budget row.
+        let mut v = CharacterNGramVectorizer::new()
+            .column("text")
+            .ngram_range(2, usize::MAX)
+            .max_output_cells(1)
+            .max_ngram_work(4);
+        v.fit(make_df(&["éé"])).unwrap();
+
+        let out = v.transform(make_df(&["ÉÉÉ"])).unwrap();
+        assert_eq!(out.shape(), (1, 1));
+        assert_eq!(column_sum(&out, "éé"), 2.0);
+
+        // The three bigram candidates cost six characters, even though none
+        // matches the learned term. The output would still be just one cell.
+        let err = v.transform(make_df(&["oooo"])).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("row 0 would enumerate 6 n-gram characters")
+        );
+    }
+
+    #[test]
+    fn test_transform_word_work_budget_covers_all_padded_words() {
+        let mut v = CharacterNGramVectorizer::new()
+            .column("text")
+            .analyzer(Analyzer::CharWb)
+            .ngram_range(1, 1)
+            .max_ngram_work(7);
+        v.fit(make_df(&["a"])).unwrap();
+
+        // One single-character word and one two-character word, both padded.
+        for doc in ["a bb", "bb a"] {
+            let out = v.transform(make_df(&[doc, doc])).unwrap();
+            assert_eq!(column_sum(&out, " "), 8.0);
+            assert_eq!(column_sum(&out, "a"), 2.0);
+        }
+
+        for doc in ["a bbb", "bbb a"] {
+            let err = v.transform(make_df(&["a bb", doc])).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("row 1 would enumerate 8 n-gram characters")
+            );
+        }
     }
 
     /// #392: `transform` rejects a count matrix over `max_output_cells` before
