@@ -880,6 +880,31 @@ mod tests {
         }
     }
 
+    /// Columns whose chunk boundaries differ (a frame concatenated without
+    /// rechunking) still report the first overflowing row, past NaN rows.
+    #[test]
+    fn test_overflow_with_misaligned_chunks() {
+        let mut a = Series::new("a".into(), &[1.0_f64, f64::NAN]);
+        a.append(&Series::new("a".into(), &[f64::NAN, 2e154, 1.0]))
+            .unwrap();
+        let mut b = Series::new("b".into(), &[1.0_f64]);
+        b.append(&Series::new("b".into(), &[f64::NAN, 1.0]))
+            .unwrap();
+        b.append(&Series::new("b".into(), &[2e154_f64, f64::NAN]))
+            .unwrap();
+        assert_eq!((a.n_chunks(), b.n_chunks()), (2, 3));
+        let df = DataFrame::new(5, vec![Column::from(a), Column::from(b)]).unwrap();
+        let mut xf = InteractionFeatures::new();
+        xf.fit(df.clone()).unwrap();
+        match xf.transform(df) {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains("term 'a_x_b' overflows at row 3"), "{msg}");
+                assert!(msg.contains("('a' = 2e154, 'b' = 2e154)"), "{msg}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
     /// A self product names its one column once (#554 review).
     #[test]
     fn test_self_product_overflow_names_column_once() {

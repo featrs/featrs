@@ -1424,8 +1424,18 @@ mod tests {
         assert!(msg.contains("('a' = 2e154)"), "{msg}");
     }
 
-    /// A multi-chunk frame takes the per-row path and reports the row index
-    /// across chunks.
+    /// Without the bias column the same term and row are reported.
+    #[test]
+    fn test_overflow_without_bias_is_rejected() {
+        let df = ab(&[Some(1.0), Some(2e154)], &[Some(1.0), Some(1.0)]);
+        let mut poly = PolynomialFeatures::new(2).unwrap().include_bias(false);
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^' overflows at row 1"), "{msg}");
+        assert!(msg.contains("('a' = 2e154)"), "{msg}");
+    }
+
+    /// A multi-chunk frame reports the row index across chunks.
     #[test]
     fn test_overflow_row_in_second_chunk() {
         let mut df = ab(&[Some(1.0), Some(f64::NAN)], &[Some(1.0), Some(1.0)]);
