@@ -72,6 +72,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `PolynomialFeatures` and `InteractionFeatures` `transform` return
+  `Error::InvalidInput` naming the generated term, its input columns and
+  their values when a power or product of finite inputs overflows `f64`,
+  instead of returning a column of `inf`. Products of values above about
+  `1.3e154` (degree 2) or `5.6e102` (degree 3) used to overflow silently.
+  Null, NaN and infinite input still pass through unchanged (#554).
 - `StandardScaler`, `MinMaxScaler`, `RobustScaler` and `MaxAbsScaler`
   `transform` return `Error::InvalidInput` naming the column when a finite
   value would come out as `±inf`, instead of returning `inf`. This happened
