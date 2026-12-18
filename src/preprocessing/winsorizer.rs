@@ -151,12 +151,16 @@ impl Winsorizer {
     ///
     /// Values must satisfy `0.0 <= lower < upper <= 1.0`; the requirement is
     /// enforced at [`fit`](Fit::fit) time, which returns
-    /// [`Error::InvalidInput`] for any invalid pair. A batched fit in
-    /// progress keeps its batches, and the next `finalize_fit` uses the new
-    /// quantiles.
+    /// [`Error::InvalidInput`] for any invalid pair.
+    ///
+    /// Calling this after `fit` clears the fitted state, so the transformer
+    /// must be refit before `transform`. A batched fit in progress keeps its
+    /// batches, and the next `finalize_fit` uses the new quantiles.
     pub fn quantiles(mut self, lower: f64, upper: f64) -> Self {
         self.lower_quantile = lower;
         self.upper_quantile = upper;
+        self.fitted = false;
+        self.limits = None;
         self
     }
 }
@@ -753,5 +757,69 @@ mod tests {
             w.transform(df_with(&[1.0, 2.0, 3.0, 4.0, 5.0])),
             Err(Error::NotFitted(_))
         ));
+    }
+
+    #[track_caller]
+    fn assert_unfitted(w: &Winsorizer, df: &DataFrame) {
+        let err = w.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let names: Vec<String> = df
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        let err = w.feature_names_out(&names).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+    }
+
+    /// #266: a builder call after `fit` must drop the bounds learned for the
+    /// old configuration, and a refit matches a freshly built transformer.
+    #[test]
+    fn test_builders_after_fit_clear_fitted_state() {
+        let df = df_with(&[1.0, 2.0, 3.0, 4.0, 100.0]);
+        let make = || Winsorizer::new().columns(&["a"]).quantiles(0.2, 0.8);
+        type Builder = fn(Winsorizer) -> Winsorizer;
+        let builders: [Builder; 3] = [
+            |w| w.quantiles(0.1, 0.9),
+            |w| w.quantiles(0.2, 0.8),
+            |w| w.columns(&["b"]),
+        ];
+        for builder in builders {
+            let mut w = make();
+            w.fit(df.clone()).unwrap();
+            let mut w = builder(w);
+            assert_unfitted(&w, &df);
+
+            w.fit(df.clone()).unwrap();
+            let mut fresh = builder(make());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                w.transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap())
+            );
+        }
+    }
+
+    /// #266: `quantiles` after `finalize_fit` clears the fit until the next
+    /// `finalize_fit`, which uses the new quantiles from the retained batches.
+    #[cfg(feature = "quantiles")]
+    #[test]
+    fn test_quantiles_after_finalize_fit_requires_refinalize() {
+        let parts = [df_with(&[1.0, 2.0, 3.0]), df_with(&[4.0, 100.0])];
+        let probe = df_with(&[-10.0, 0.0, 3.0, 50.0, 1000.0]);
+        let make = |lower, upper| Winsorizer::new().columns(&["a"]).quantiles(lower, upper);
+        let mut want = make(0.0, 0.5);
+        want.fit_batches(parts.clone()).unwrap();
+        let want = want.transform(probe.clone()).unwrap();
+
+        let mut w = make(0.0, 1.0);
+        w.fit_batches(parts).unwrap();
+        assert!(!w.transform(probe.clone()).unwrap().equals(&want));
+
+        let mut w = w.quantiles(0.0, 0.5);
+        assert_unfitted(&w, &probe);
+        w.finalize_fit().unwrap();
+        assert!(w.transform(probe).unwrap().equals(&want));
     }
 }

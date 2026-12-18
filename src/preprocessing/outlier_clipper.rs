@@ -287,17 +287,18 @@ impl OutlierClipper {
     /// enforced at [`fit`](Fit::fit) time, which returns
     /// [`Error::InvalidInput`] for any invalid value.
     ///
-    /// A batched fit in progress keeps its batches when the new method needs
-    /// the same running statistics (`ZScore` with another `k`, or `IQR` with
-    /// another `k`); switching between `IQR` and `ZScore` drops them and the
-    /// fitted state.
+    /// Calling this after `fit` clears the fitted state, so the clipper must
+    /// be refit before `transform`. A batched fit in progress keeps its
+    /// batches when changing `k` within `IQR` or `ZScore` (and when switching
+    /// between `ZScore` and `MAD`, though `finalize_fit` rejects `MAD` until
+    /// a supported method is restored); switching to or from `IQR` drops them.
     pub fn method(mut self, m: ClipMethod) -> Self {
         if Self::needs_digest(m) != Self::needs_digest(self.method) {
-            self.fitted = false;
-            self.bounds = None;
             self.partial = None;
         }
         self.method = m;
+        self.fitted = false;
+        self.bounds = None;
         self
     }
 }
@@ -1137,5 +1138,93 @@ mod tests {
         let df = df_with(&[1.0, 2.0, 3.0, 4.0, 5.0]);
 
         assert!(matches!(c.transform(df), Err(Error::NotFitted(_))));
+    }
+
+    #[track_caller]
+    fn assert_unfitted(c: &OutlierClipper, df: &DataFrame) {
+        let err = c.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let names: Vec<String> = df
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        let err = c.feature_names_out(&names).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+    }
+
+    /// #266: a builder call after `fit` must drop the bounds learned for the
+    /// old configuration, including a change of method that keeps the same
+    /// batched-fit statistics, and a refit matches a freshly built clipper.
+    #[test]
+    fn test_builders_after_fit_clear_fitted_state() {
+        let df = df_with(&[1.0, 2.0, 3.0, 4.0, 100.0]);
+        type Builder = fn(OutlierClipper) -> OutlierClipper;
+        let cases: [(ClipMethod, Builder); 5] = [
+            (ClipMethod::IQR { k: 1.5 }, |c| {
+                c.method(ClipMethod::IQR { k: 3.0 })
+            }),
+            (ClipMethod::IQR { k: 1.5 }, |c| {
+                c.method(ClipMethod::ZScore { k: 1.0 })
+            }),
+            (ClipMethod::ZScore { k: 1.0 }, |c| {
+                c.method(ClipMethod::MAD { k: 3.0 })
+            }),
+            (ClipMethod::MAD { k: 3.0 }, |c| {
+                c.method(ClipMethod::ZScore { k: 1.0 })
+            }),
+            (ClipMethod::IQR { k: 1.5 }, |c| c.columns(&["b"])),
+        ];
+        for (start, builder) in cases {
+            let make = || OutlierClipper::new().columns(&["a"]).method(start);
+            let mut c = make();
+            c.fit(df.clone()).unwrap();
+            let mut c = builder(c);
+            assert_unfitted(&c, &df);
+
+            c.fit(df.clone()).unwrap();
+            let mut fresh = builder(make());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                c.transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap()),
+                "{start:?}"
+            );
+        }
+    }
+
+    /// #266: `method` after `finalize_fit` clears the fit until the next
+    /// `finalize_fit`, which uses the new method from the retained batches.
+    #[test]
+    fn test_method_after_finalize_fit_requires_refinalize() {
+        let parts = [df_with(&[1.0, 2.0, 3.0, 4.0]), df_with(&[5.0, 6.0, 100.0])];
+        let probe = df_with(&[-100.0, 3.0, 1000.0]);
+        let make = |k| {
+            OutlierClipper::new()
+                .columns(&["a"])
+                .method(ClipMethod::ZScore { k })
+        };
+        let mut want = make(1.0);
+        want.fit_batches(parts.clone()).unwrap();
+        let want = want.transform(probe.clone()).unwrap();
+
+        let mut c = make(3.0);
+        c.fit_batches(parts).unwrap();
+        let mut c = c.method(ClipMethod::ZScore { k: 1.0 });
+        assert_unfitted(&c, &probe);
+        c.finalize_fit().unwrap();
+        assert!(c.transform(probe.clone()).unwrap().equals(&want));
+
+        // Switching to `MAD` clears the fit while keeping the batches;
+        // `finalize_fit` rejects `MAD`, and switching back finalizes them.
+        let mut c = c.method(ClipMethod::MAD { k: 3.0 });
+        assert_unfitted(&c, &probe);
+        let err = c.finalize_fit().unwrap_err();
+        assert!(err.to_string().contains("MAD"), "{err}");
+        assert_unfitted(&c, &probe);
+        let mut c = c.method(ClipMethod::ZScore { k: 1.0 });
+        c.finalize_fit().unwrap();
+        assert!(c.transform(probe).unwrap().equals(&want));
     }
 }

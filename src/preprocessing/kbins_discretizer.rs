@@ -158,36 +158,56 @@ impl KBinsDiscretizer {
     /// Must be at least `2`, and at most [`MAX_N_BINS`](Self::MAX_N_BINS) for
     /// [`BinStrategy::Uniform`] and [`BinStrategy::Quantile`]; an
     /// [`Error::InvalidInput`] is returned from [`fit`](Fit::fit) otherwise.
-    /// A batched fit in progress keeps its batches, and the next
-    /// `finalize_fit` uses the new value.
+    ///
+    /// Calling this after `fit` clears the fitted state, so the discretizer
+    /// must be refit before `transform`, and
+    /// [`effective_bins`](Self::effective_bins) returns `None` until then. A
+    /// batched fit in progress keeps its batches, and the next `finalize_fit`
+    /// uses the new value.
     pub fn n_bins(mut self, k: usize) -> Self {
         self.n_bins = k;
+        self.clear_fitted();
         self
     }
 
     /// Set the bin-boundary strategy (default: [`BinStrategy::Uniform`]).
     ///
-    /// Calling this drops a batched fit in progress and the fitted state when
-    /// the strategy needs other running statistics: [`BinStrategy::Quantile`]
-    /// keeps a t-digest per column and [`BinStrategy::Uniform`] only the
-    /// minimum and maximum.
+    /// Calling this after `fit` clears the fitted state, so the discretizer
+    /// must be refit before `transform`, and
+    /// [`effective_bins`](Self::effective_bins) returns `None` until then. A
+    /// batched fit in progress drops its batches when switching to or from
+    /// [`BinStrategy::Quantile`] (which keeps a t-digest per column rather
+    /// than only min/max); switching between [`BinStrategy::Uniform`] and
+    /// [`BinStrategy::KMeans`] preserves the batches, though `finalize_fit`
+    /// still rejects `KMeans`.
     pub fn strategy(mut self, s: BinStrategy) -> Self {
         if (s == BinStrategy::Quantile) != (self.strategy == BinStrategy::Quantile) {
-            self.fitted = false;
-            self.bin_edges = None;
             self.partial = None;
         }
         self.strategy = s;
+        self.clear_fitted();
         self
     }
 
     /// Set how bins are encoded (default: [`EncodeMode::Ordinal`]).
     ///
-    /// A batched fit in progress keeps its batches, and the next
-    /// `finalize_fit` uses the new mode.
+    /// Calling this after `fit` clears the fitted state, so the discretizer
+    /// must be refit before `transform`, and
+    /// [`effective_bins`](Self::effective_bins) returns `None` until then:
+    /// `fit` checks the edges against the encoding, rejecting a single-bin
+    /// column under [`EncodeMode::OneHotDropFirst`] and one-hot names that
+    /// collide with a pass-through column. A batched fit in progress keeps its
+    /// batches, and the next `finalize_fit` uses the new mode.
     pub fn encode(mut self, e: EncodeMode) -> Self {
         self.encode = e;
+        self.clear_fitted();
         self
+    }
+
+    /// Discard the bin edges learned by the previous fit.
+    fn clear_fitted(&mut self) {
+        self.fitted = false;
+        self.bin_edges = None;
     }
 
     /// Reject an `n_bins` that `fit` and a batched fit cannot use. `who` names
@@ -1517,5 +1537,122 @@ mod tests {
         // Centers -1.4e308 and 1.4e308 meet at a finite midpoint, so 0 is in the upper bin.
         let probe = bins.transform(make_df(&[-1.0, 0.0])).unwrap();
         assert_eq!(col_vals(&probe, "x"), [Some(0.0), Some(1.0)]);
+    }
+
+    #[track_caller]
+    fn assert_unfitted(kb: &KBinsDiscretizer, df: &DataFrame) {
+        let err = kb.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let names: Vec<String> = df
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        let err = kb.feature_names_out(&names).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        assert_eq!(kb.effective_bins("x"), None);
+    }
+
+    /// #266: a builder call after `fit` must drop the edges learned for the
+    /// old configuration, including a strategy that keeps the same
+    /// batched-fit statistics and an encoding change, and a refit matches a
+    /// freshly built discretizer.
+    #[test]
+    fn test_builders_after_fit_clear_fitted_state() {
+        let df = make_df(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 20.0]);
+        let make = || KBinsDiscretizer::new().n_bins(2);
+        type Builder = fn(KBinsDiscretizer) -> KBinsDiscretizer;
+        let builders: [Builder; 6] = [
+            |kb| kb.n_bins(3),
+            |kb| kb.strategy(BinStrategy::KMeans),
+            |kb| kb.strategy(BinStrategy::Quantile),
+            |kb| kb.encode(EncodeMode::OneHot),
+            |kb| kb.encode(EncodeMode::OneHotDropFirst),
+            |kb| kb.encode(EncodeMode::Ordinal),
+        ];
+        for builder in builders {
+            let mut kb = make();
+            kb.fit(df.clone()).unwrap();
+            let mut kb = builder(kb);
+            assert_unfitted(&kb, &df);
+
+            kb.fit(df.clone()).unwrap();
+            let mut fresh = builder(make());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                kb.transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap())
+            );
+            assert_eq!(kb.effective_bins("x"), fresh.effective_bins("x"));
+        }
+    }
+
+    /// #266: `fit` checks the edges against the encoding, so switching to a
+    /// one-hot mode after an `Ordinal` fit must not skip those checks; the
+    /// failed refit leaves the discretizer unfitted.
+    #[test]
+    fn test_encode_after_fit_rechecks_the_new_encoding() {
+        // A constant column has a single bin, which OneHotDropFirst rejects.
+        let constant = make_df(&[3.0, 3.0, 3.0]);
+        let mut kb = KBinsDiscretizer::new();
+        kb.fit(constant.clone()).unwrap();
+        let mut kb = kb.encode(EncodeMode::OneHotDropFirst);
+        assert_unfitted(&kb, &constant);
+        let err = kb.fit(constant.clone()).unwrap_err();
+        assert!(err.to_string().contains("single bin"), "{err}");
+        assert_unfitted(&kb, &constant);
+
+        // `x_bin_0` is passed through, so the one-hot output would repeat it.
+        let x = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 3.0, 4.0]));
+        let passthrough = Column::from(Series::new("x_bin_0".into(), &["a", "b", "c", "d"]));
+        let df = DataFrame::new(4, vec![x, passthrough]).unwrap();
+        let mut kb = KBinsDiscretizer::new().n_bins(2);
+        kb.fit(df.clone()).unwrap();
+        let mut kb = kb.encode(EncodeMode::OneHot);
+        assert_unfitted(&kb, &df);
+        let err = kb.fit(df.clone()).unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        assert_unfitted(&kb, &df);
+
+        let mut kb = kb.encode(EncodeMode::Ordinal);
+        kb.fit(df.clone()).unwrap();
+        assert_eq!(kb.effective_bins("x"), Some(2));
+    }
+
+    /// #266: a builder call after `finalize_fit` clears the fit until the next
+    /// `finalize_fit`, which uses the new configuration from the retained
+    /// batches.
+    #[test]
+    fn test_builders_after_finalize_fit_require_refinalize() {
+        let parts = [
+            make_df(&[0.0, 1.0, 2.0, 3.0]),
+            make_df(&[4.0, 5.0, 6.0, 7.0]),
+        ];
+        let whole = make_df(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let mut want = KBinsDiscretizer::new().n_bins(4).encode(EncodeMode::OneHot);
+        want.fit(whole.clone()).unwrap();
+        let want = want.transform(whole.clone()).unwrap();
+
+        let mut kb = KBinsDiscretizer::new().n_bins(2);
+        kb.fit_batches(parts).unwrap();
+        let mut kb = kb.n_bins(4);
+        assert_unfitted(&kb, &whole);
+        kb.finalize_fit().unwrap();
+        let mut kb = kb.encode(EncodeMode::OneHot);
+        assert_unfitted(&kb, &whole);
+        kb.finalize_fit().unwrap();
+        assert!(kb.transform(whole.clone()).unwrap().equals(&want));
+
+        // Switching to `KMeans` clears the fit while keeping the batches;
+        // `finalize_fit` rejects `KMeans`, and switching back finalizes them.
+        let mut kb = kb.strategy(BinStrategy::KMeans);
+        assert_unfitted(&kb, &whole);
+        let err = kb.finalize_fit().unwrap_err();
+        assert!(err.to_string().contains("KMeans"), "{err}");
+        assert_unfitted(&kb, &whole);
+        let mut kb = kb.strategy(BinStrategy::Uniform);
+        kb.finalize_fit().unwrap();
+        assert!(kb.transform(whole).unwrap().equals(&want));
     }
 }
