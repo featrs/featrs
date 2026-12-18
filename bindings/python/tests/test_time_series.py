@@ -45,7 +45,7 @@ def test_time_series_transformers_are_not_row_independent() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("periods", [1, 3, -2, (1, 7, -1)])
+@pytest.mark.parametrize("periods", [1, 3, (1, 7, 2)])
 def test_lagger_matches_pandas_shift(periods, series) -> None:
     s = pd.Series(series)
     est = featrs.Lagger(columns=["v"], periods=periods)
@@ -74,6 +74,10 @@ def test_lagger_numpy_input() -> None:
 @pytest.mark.parametrize(
     ("params", "match"),
     [
+        ({"periods": 0}, "period must be >= 1, got 0"),
+        ({"periods": -2}, "period must be >= 1, got -2"),
+        ({"periods": (1, 7, -1)}, "period must be >= 1, got -1"),
+        ({"periods": (1, 0)}, "period must be >= 1, got 0"),
         ({"periods": (1, 1)}, "unique"),
         ({"periods": ()}, "at least one lag"),
         ({"columns": []}, "at least one column"),
@@ -247,7 +251,15 @@ def test_ewm_invalid_params(params, match) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("periods", [1, 3, -1])
+@pytest.mark.parametrize("periods", [-1, 0])
+@pytest.mark.parametrize("pct_change", [False, True])
+def test_difference_rejects_non_positive_periods(periods, pct_change) -> None:
+    est = featrs.Difference(periods=periods, pct_change=pct_change)
+    with pytest.raises(InvalidParameterError, match=f"period must be >= 1, got {periods}"):
+        est.fit_transform(pl.DataFrame({"v": [1.0, 2.0]}))
+
+
+@pytest.mark.parametrize("periods", [1, 3])
 @pytest.mark.parametrize("pct_change", [False, True])
 def test_difference_matches_pandas(periods, pct_change, series) -> None:
     est = featrs.Difference(periods=periods, pct_change=pct_change)
@@ -378,7 +390,7 @@ _values = st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infini
 @settings(max_examples=60, deadline=None)
 @given(
     arrays(np.float64, st.integers(1, 40), elements=_values),
-    st.lists(st.integers(-10, 10), min_size=1, max_size=4, unique=True),
+    st.lists(st.integers(1, 10), min_size=1, max_size=4, unique=True),
 )
 def test_property_lag_k_shifts_by_k(x: np.ndarray, lags: list[int]) -> None:
     out = featrs.Lagger(periods=lags).fit_transform(pl.DataFrame({"v": x}))

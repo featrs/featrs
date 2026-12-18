@@ -11,6 +11,9 @@ use super::{column_names, ensure_new_column, push_generated};
 
 /// Compute differences and percentage changes.
 ///
+/// The period must be positive. `fit` rejects zero and negative periods
+/// with [`Error::InvalidInput`] in both modes.
+///
 /// Every configured column must be [`Float64`](DataType::Float64); `fit`
 /// rejects any other dtype with [`Error::InvalidInput`]. `fit`, `transform`
 /// and `feature_names_out` also return [`Error::InvalidInput`] when a
@@ -52,12 +55,12 @@ impl Difference {
         }
     }
 
-    /// Create a diff transformer (`x[t] - x[t-1]`).
+    /// Create a diff transformer (`x[t] - x[t - period]`).
     pub fn diff(columns: &[&str], period: i64) -> Self {
         Self::new(columns, period, false)
     }
 
-    /// Create a pct_change transformer (`(x[t] - x[t-1]) / x[t-1]`).
+    /// Create a pct_change transformer (`(x[t] - x[t - period]) / x[t - period]`).
     ///
     /// A row whose previous value is exactly zero is null. Any nonzero
     /// previous value divides, however small.
@@ -97,6 +100,12 @@ impl Fit<DataFrame> for Difference {
             return Err(Error::InvalidInput(
                 "Difference: at least one column is required.".into(),
             ));
+        }
+        if self.period < 1 {
+            return Err(Error::InvalidInput(format!(
+                "Difference: period {} must be at least 1.",
+                self.period
+            )));
         }
         for col in &self.columns {
             let c = x.column(col.as_str()).map_err(|_| {

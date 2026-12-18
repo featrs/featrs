@@ -55,7 +55,7 @@ class Lagger(_WindowTransformer):
         Columns to lag. ``None`` lags every input column. Any dtype can be
         lagged.
     periods : int or sequence of int, default=(1,)
-        Lags, each unique. A negative lag looks ahead (a lead), as in pandas.
+        Unique positive lags. Zero and negative lags are rejected at fit.
 
     Notes
     -----
@@ -288,8 +288,8 @@ class Difference(_WindowTransformer):
     Parameters
     ----------
     periods : int, default=1
-        Lag to difference against. Negative values difference against later
-        rows, as in pandas.
+        Positive lag to difference against. Zero and negative periods are
+        rejected at fit for both differences and percentage changes.
     pct_change : bool, default=False
         Compute the relative change instead of the difference.
     columns : sequence of str or None, default=None

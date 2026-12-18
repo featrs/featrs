@@ -45,7 +45,8 @@ impl Lagger {
     /// Create a new `Lagger`.
     ///
     /// * `columns` — names of columns to lag
-    /// * `periods` — shift amounts (e.g. `[1, 7]` for lag-1 and lag-7)
+    /// * `periods` — unique, positive shift amounts (e.g. `[1, 7]` for lag-1 and lag-7).
+    ///   `fit` rejects zero and negative periods with [`Error::InvalidInput`].
     pub fn new(columns: &[&str], periods: &[i64]) -> Self {
         Self {
             fitted: false,
@@ -106,6 +107,11 @@ impl Fit<DataFrame> for Lagger {
         }
         let mut seen: HashSet<i64> = HashSet::new();
         for &p in &self.periods {
+            if p < 1 {
+                return Err(Error::InvalidInput(format!(
+                    "Lagger: period {p} must be at least 1."
+                )));
+            }
             if !seen.insert(p) {
                 return Err(Error::InvalidInput(format!(
                     "Lagger: duplicate period {} in periods {:?}. \

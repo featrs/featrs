@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- In Rust and Python, `Lagger` and `Difference` now require periods of at
+  least 1, including percentage changes. A single zero or negative lag
+  rejects the entire list at fit. Zero used the current row and negative
+  periods read future rows. Remove zero periods and compute intentional
+  leads separately before calling these transformers (#220, #638).
 - `Lagger`, `Difference`, `CyclicalEncoder` and `RollingAggregator` return
   `Error::InvalidInput` from `fit`, `transform` and `feature_names_out` when a
   generated name (such as `x_lag_1`) already exists, instead of silently
