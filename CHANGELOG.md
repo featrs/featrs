@@ -72,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `RatioFeatures` reports the generated column when finite inputs overflow
+  with a nonzero adjusted divisor. With the divisor floor disabled, exact
+  division by zero retains its IEEE-754 behavior (#555).
 - `PolynomialFeatures` and `InteractionFeatures` `transform` return
   `Error::InvalidInput` naming the generated term, its input columns and
   their values when a power or product of finite inputs overflows `f64`,
