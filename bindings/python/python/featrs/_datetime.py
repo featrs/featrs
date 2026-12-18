@@ -183,8 +183,8 @@ class HolidayEncoder(FeatrsTransformer):
     Calendars are computed from fixed-date, n-th-weekday and Easter-based
     rules, valid for any year. Holidays without such a rule (lunar festivals,
     Japan's equinox days), observed/substitute days, regional holidays and
-    one-off government moves are not included. A ``Datetime`` is truncated to
-    its UTC calendar day. Missing dates give missing flags.
+    one-off government moves are not included. A timezone-aware ``Datetime``
+    uses its local calendar date. Missing dates give missing flags.
     """
 
     _native_name = "HolidayEncoder"
