@@ -50,6 +50,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::calendar::local_datetime_date;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
@@ -131,10 +132,8 @@ pub enum HolidayCountry {
 ///   Those single-year exceptions are not represented — the rules give the
 ///   ordinary date. The 2019 gap in Japan's Emperor's Birthday *is* handled, by
 ///   the 1989–2018 / since-2020 bounds on the two era-specific rules.
-/// - **Timezones.** A `Datetime` column is truncated to the calendar day of its
-///   stored instant; timezone metadata is ignored (an instant is treated as
-///   UTC-naive), so a timezone-aware column must already carry the instants
-///   you want the day boundary drawn at.
+/// - **Timezones.** A timezone-aware `Datetime` column uses the local
+///   calendar date in its timezone.
 /// - **Holidays on a weekend are still marked** as holidays — this is separate
 ///   from [`DatetimeFeatures`](crate::preprocessing::datetime_features::DatetimeFeatures)
 ///   `IsWeekend`, and the two can both be `1.0` on the same row.
@@ -555,10 +554,13 @@ fn holidays_in_year(country: HolidayCountry, year: i32) -> Vec<i32> {
 
 /// A column of days since the Unix epoch, with nulls preserved.
 ///
-/// `Date` values are already day counts; `Datetime` values are truncated to
-/// their calendar day (dropping the time and timezone portion).
+/// `Date` values are already day counts. For timezone-aware `Datetime`
+/// values, the day count represents the local calendar date.
 fn day_values(s: &Series, col: &str, context: &str) -> Result<Int32Chunked> {
     let c_err = |e: PolarsError| Error::Computation(format!("{context}: column '{col}': {e}"));
+    if let Some(date) = local_datetime_date(s).map_err(c_err)? {
+        return Ok(date.into_physical());
+    }
     let as_date = s.cast(&DataType::Date).map_err(c_err)?;
     Ok(as_date.to_physical_repr().i32().map_err(c_err)?.clone())
 }
@@ -818,9 +820,9 @@ mod tests {
     }
 
     fn datetime_col(name: &str, vals: &[Option<i64>], tz: Option<TimeZone>) -> Column {
-        Series::new(name.into(), vals)
-            .cast(&DataType::Datetime(TimeUnit::Microseconds, tz))
-            .unwrap()
+        Int64Chunked::new(name.into(), vals)
+            .into_datetime(TimeUnit::Microseconds, tz)
+            .into_series()
             .into()
     }
 
@@ -1295,7 +1297,24 @@ mod tests {
     }
 
     #[test]
-    fn test_timezone_aware_datetime_uses_utc_naive_day() {
+    fn test_timezone_aware_holidays_use_local_date() {
+        let hour_us = 3_600_000_000;
+        // 20:00 in New York on New Year's Day and New Year's Eve, respectively.
+        let vals = [Some(T0 + DAY_US + hour_us), Some(T0 + hour_us), None];
+        let tz = TimeZone::opt_try_new(Some("America/New_York")).unwrap();
+        let df = DataFrame::new(vals.len(), vec![datetime_col("t", &vals, tz)]).unwrap();
+
+        let mut enc = HolidayEncoder::new()
+            .columns(&["t"])
+            .country(HolidayCountry::US);
+        enc.fit(df.clone()).unwrap();
+        let out = enc.transform(df).unwrap();
+        assert_flags(&out, "t", &[Some(1.0), Some(0.0), None]);
+        assert_eq!(enc.day_range, Some((D0 - 1, D0)));
+    }
+
+    #[test]
+    fn test_utc_datetime_resolves_to_calendar_day() {
         let vals = [Some(T0 + 185 * DAY_US + 3_600_000_000)];
         let df = DataFrame::new(1, vec![datetime_col("t", &vals, Some(TimeZone::UTC))]).unwrap();
 

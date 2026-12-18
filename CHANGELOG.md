@@ -77,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `DatetimeFeatures` day-of-year and `HolidayEncoder` now use the local
+  calendar date of timezone-aware datetimes (#642).
 - `RatioFeatures` reports the generated column when finite inputs overflow
   with a nonzero adjusted divisor. With the divisor floor disabled, exact
   division by zero retains its IEEE-754 behavior (#555).
