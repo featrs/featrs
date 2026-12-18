@@ -77,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `TimeSince` converts `Datetime` deltas directly to the requested unit so
+  values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `RatioFeatures` reports the generated column when finite inputs overflow
   with a nonzero adjusted divisor. With the divisor floor disabled, exact
   division by zero retains its IEEE-754 behavior (#555).

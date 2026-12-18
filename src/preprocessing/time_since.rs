@@ -20,8 +20,8 @@ use polars::prelude::*;
 /// Number of microseconds in one day (used to floor a fixed reference to the
 /// containing day for `Date` columns).
 const MICROS_PER_DAY_I64: i64 = 86_400_000_000;
-/// Number of nanoseconds in one day, as a float for duration conversion.
-const NANOS_PER_DAY: f64 = 86_400_000_000_000.0;
+/// Number of nanoseconds in one day.
+const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 /// The unit in which elapsed time is expressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +49,17 @@ impl TimeUnit {
             TimeUnit::Hours => "hours",
             TimeUnit::Days => "days",
             TimeUnit::Weeks => "weeks",
+        }
+    }
+
+    /// Nanoseconds per unit.
+    fn nanos_per_unit(self) -> i128 {
+        match self {
+            TimeUnit::Seconds => 1_000_000_000,
+            TimeUnit::Minutes => 60_000_000_000,
+            TimeUnit::Hours => 3_600_000_000_000,
+            TimeUnit::Days => NANOS_PER_DAY,
+            TimeUnit::Weeks => 7 * NANOS_PER_DAY,
         }
     }
 
@@ -312,14 +323,20 @@ fn elapsed_series(
         }
         (DataType::Datetime(tu, _), ReferenceValue::Nanos(nanos)) => {
             let ca = s.to_physical_repr().i64().map_err(c_err)?.clone();
+            let nanos_per_unit = unit.nanos_per_unit();
+            let nanos_per_unit_f64 = nanos_per_unit as f64;
             ca.iter()
                 .map(|opt| {
                     opt.map(|v| {
                         // Subtract in nanoseconds so a reference between two
                         // native ticks is not rounded to the column's unit.
                         // i128 keeps it exact even for extreme i64 timestamps.
-                        let delta_nanos = (native_to_nanos(v, *tu) - nanos) as f64;
-                        unit.convert_days(delta_nanos / NANOS_PER_DAY)
+                        let delta_nanos = native_to_nanos(v, *tu) - nanos;
+                        // Split before casting so a large nanosecond delta
+                        // cannot round away from a representable whole unit.
+                        let whole = delta_nanos / nanos_per_unit;
+                        let remainder = delta_nanos % nanos_per_unit;
+                        whole as f64 + remainder as f64 / nanos_per_unit_f64
                     })
                 })
                 .collect()
@@ -611,6 +628,53 @@ mod tests {
             hours.column("t_since_hours").unwrap().f64().unwrap().get(1),
             Some(24.0)
         );
+    }
+
+    #[test]
+    fn test_whole_datetime_seconds_are_exact() {
+        let col = datetime_col("t", &[Some(T0), Some(T0 + 11_000_000)]);
+        let df = DataFrame::new(2, vec![col]).unwrap();
+
+        let mut xf = TimeSince::new().unit(TimeUnit::Seconds);
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+
+        let seconds = out.column("t_since_seconds").unwrap().f64().unwrap();
+        assert_eq!(seconds.get(1), Some(11.0));
+    }
+
+    #[test]
+    fn test_whole_datetime_minutes_are_exact() {
+        let col = datetime_col("t", &[Some(T0), Some(T0 + 13 * 60_000_000)]);
+        let df = DataFrame::new(2, vec![col]).unwrap();
+
+        let mut xf = TimeSince::new().unit(TimeUnit::Minutes);
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+
+        let minutes = out.column("t_since_minutes").unwrap().f64().unwrap();
+        assert_eq!(minutes.get(1), Some(13.0));
+    }
+
+    #[test]
+    fn test_whole_datetime_seconds_over_large_span_are_exact() {
+        let start = -3_155_673_600_000_000; // 1870-01-01T00:00:00Z
+        let end = 1_577_836_801_000_000; // 2020-01-01T00:00:01Z
+        let df = DataFrame::new(2, vec![datetime_col("t", &[Some(start), Some(end)])]).unwrap();
+
+        for (reference, row, expected) in [
+            (ReferenceTime::Min, 1, 4_733_510_401.0),
+            (ReferenceTime::Max, 0, -4_733_510_401.0),
+        ] {
+            let mut xf = TimeSince::new()
+                .unit(TimeUnit::Seconds)
+                .reference(reference);
+            xf.fit(df.clone()).unwrap();
+            let out = xf.transform(df.clone()).unwrap();
+
+            let seconds = out.column("t_since_seconds").unwrap().f64().unwrap();
+            assert_eq!(seconds.get(row), Some(expected));
+        }
     }
 
     #[test]
