@@ -176,16 +176,31 @@ impl RareCategoryGrouper {
         }
     }
 
+    fn transform_strings<'a>(frame: &'a DataFrame, name: &str) -> Result<&'a StringChunked> {
+        let column = frame.column(name).map_err(|error| {
+            Error::InvalidInput(format!(
+                "RareCategoryGrouper.transform: fitted column '{name}' was not found. {error}"
+            ))
+        })?;
+        column.as_materialized_series().str().map_err(|error| {
+            Error::InvalidInput(format!(
+                "RareCategoryGrouper.transform: column '{name}' has dtype {}; expected String. {error}",
+                column.dtype()
+            ))
+        })
+    }
+
     fn check_replacement_bytes(
         &self,
-        rows: usize,
-        selected: &[(&StringChunked, &HashSet<String>)],
+        frame: &DataFrame,
+        kept_sets: &[HashSet<String>],
     ) -> Result<()> {
         let label_bytes = self.other_label.len();
         // Skip the extra scan when even replacing every selected value fits.
         if label_bytes == 0
-            || rows
-                .checked_mul(selected.len())
+            || frame
+                .height()
+                .checked_mul(self.columns.len())
                 .and_then(|cells| cells.checked_mul(label_bytes))
                 .is_some_and(|bytes| bytes <= MAX_REPLACEMENT_BYTES)
         {
@@ -193,7 +208,8 @@ impl RareCategoryGrouper {
         }
 
         let mut remaining = MAX_REPLACEMENT_BYTES;
-        for (strings, kept) in selected {
+        for (name, kept) in self.columns.iter().zip(kept_sets) {
+            let strings = Self::transform_strings(frame, name)?;
             let replacements = strings
                 .iter()
                 .filter(|&value| self.should_replace(value, kept))
@@ -316,50 +332,32 @@ impl Transform<DataFrame> for RareCategoryGrouper {
             )
         })?;
 
-        let mut selected = Vec::with_capacity(self.columns.len());
-        for (name, kept) in self.columns.iter().zip(kept_sets) {
-            let column = x.column(name.as_str()).map_err(|error| {
-                Error::InvalidInput(format!(
-                    "RareCategoryGrouper.transform: fitted column '{name}' was not found. {error}"
-                ))
-            })?;
-            let strings = column.as_materialized_series().str().map_err(|error| {
-                Error::InvalidInput(format!(
-                    "RareCategoryGrouper.transform: column '{name}' has dtype {}; expected String. {error}",
-                    column.dtype()
-                ))
-            })?;
+        self.check_replacement_bytes(&x, kept_sets)?;
 
-            selected.push((strings, kept));
-        }
-        self.check_replacement_bytes(x.height(), &selected)?;
-
-        let other = self.other_label.as_str();
-        let grouped_columns: Vec<_> = selected
-            .into_iter()
-            .map(|(strings, kept)| {
-                let mut grouped: StringChunked = strings
-                    .iter()
-                    .map(|value| {
-                        if self.should_replace(value, kept) {
-                            Some(other)
-                        } else {
-                            value
-                        }
-                    })
-                    .collect();
-                grouped.rename(strings.name().clone());
-                Column::from(grouped.into_series())
-            })
-            .collect();
-
+        // Replace each column immediately so its old buffers can be released
+        // before the next grouped column is built.
         let mut output = x;
-        for (name, grouped) in self.columns.iter().zip(grouped_columns) {
-            output.with_column(grouped).map_err(|error| {
-                Error::Computation(format!(
-                    "RareCategoryGrouper.transform: could not replace column '{name}'. {error}"
-                ))
-            })?;
+        let other = self.other_label.as_str();
+        for (name, kept) in self.columns.iter().zip(kept_sets) {
+            let strings = Self::transform_strings(&output, name)?;
+            let mut grouped: StringChunked = strings
+                .iter()
+                .map(|value| {
+                    if self.should_replace(value, kept) {
+                        Some(other)
+                    } else {
+                        value
+                    }
+                })
+                .collect();
+            grouped.rename(strings.name().clone());
+            output
+                .with_column(Column::from(grouped.into_series()))
+                .map_err(|error| {
+                    Error::Computation(format!(
+                        "RareCategoryGrouper.transform: could not replace column '{name}'. {error}"
+                    ))
+                })?;
         }
 
         Ok(output)
