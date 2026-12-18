@@ -15,7 +15,7 @@ fn sample_frame() -> DataFrame {
 fn test_lagger_non_positive_period_rejected() {
     let df = sample_frame();
     for period in [-1_i64, 0] {
-        let mut lagger = Lagger::new(&["x"], &[period]);
+        let mut lagger = Lagger::new(&["x"], &[1, period]);
         let payload = match lagger.fit(df.clone()) {
             Err(Error::InvalidInput(msg)) => msg,
             other => panic!("period {period} should be rejected at fit, got {other:?}"),
@@ -31,14 +31,18 @@ fn test_lagger_non_positive_period_rejected() {
 fn test_difference_non_positive_period_rejected() {
     let df = sample_frame();
     for period in [-1_i64, 0] {
-        let mut diff = Difference::diff(&["x"], period);
-        let payload = match diff.fit(df.clone()) {
-            Err(Error::InvalidInput(msg)) => msg,
-            other => panic!("period {period} should be rejected at fit, got {other:?}"),
-        };
-        assert!(
-            payload.contains("must be at least 1"),
-            "error should explain the period must be at least 1, got: {payload}"
-        );
+        for mut diff in [
+            Difference::diff(&["x"], period),
+            Difference::pct_change(&["x"], period),
+        ] {
+            let payload = match diff.fit(df.clone()) {
+                Err(Error::InvalidInput(msg)) => msg,
+                other => panic!("period {period} should be rejected at fit, got {other:?}"),
+            };
+            assert!(
+                payload.contains("must be at least 1"),
+                "error should explain the period must be at least 1, got: {payload}"
+            );
+        }
     }
 }

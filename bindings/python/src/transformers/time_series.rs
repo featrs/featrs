@@ -22,6 +22,13 @@ fn non_empty(columns: &[String]) -> PyResult<()> {
     }
 }
 
+fn positive_period(period: i64) -> PyResult<()> {
+    if period < 1 {
+        return Err(invalid_param(format!("period must be >= 1, got {period}")));
+    }
+    Ok(())
+}
+
 const ROLLING_FNS: &[(&str, RollingFn)] = &[
     ("mean", RollingFn::Mean),
     ("std", RollingFn::Std),
@@ -51,10 +58,13 @@ native_transformer! {
                 return Err(invalid_param("periods must hold at least one lag"));
             }
             let mut seen = HashSet::new();
-            if let Some(dup) = periods.iter().find(|p| !seen.insert(**p)) {
-                return Err(invalid_param(format!(
-                    "periods must be unique, got {dup} more than once"
-                )));
+            for &period in &periods {
+                positive_period(period)?;
+                if !seen.insert(period) {
+                    return Err(invalid_param(format!(
+                        "periods must be unique, got {period} more than once"
+                    )));
+                }
             }
             Ok(featrs::Lagger::new(&strs(&columns), &periods))
         }
@@ -214,6 +224,7 @@ native_transformer! {
             pct_change: bool,
         ) -> PyResult<featrs::Difference> {
             non_empty(&columns)?;
+            positive_period(periods)?;
             Ok(featrs::Difference::new(&strs(&columns), periods, pct_change))
         }
     }
