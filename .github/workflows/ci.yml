@@ -128,7 +128,7 @@ jobs:
       - name: Check docs
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps --all-features
 
   msrv:
     name: MSRV (1.91)
