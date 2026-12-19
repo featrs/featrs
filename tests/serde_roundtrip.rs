@@ -730,3 +730,51 @@ fn builders_roundtrip() {
         .include_self_products(true);
     check(roundtrip(&interactions).build(), numeric_df());
 }
+
+#[test]
+fn one_hot_name_budget_roundtrips_and_defaults_for_older_state() {
+    // `string_df` emits 36 bytes of names: cat_blue, cat_green, cat_red,
+    // kind_x and kind_y.
+    check(OneHotEncoder::new().max_output_name_bytes(36), string_df());
+    let mut tight = roundtrip(&OneHotEncoder::new().max_output_name_bytes(35));
+    let err = tight.fit(string_df()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("max_output_name_bytes budget of 35"),
+        "{err}"
+    );
+
+    // State serialized before the budget existed has no such field and must
+    // restore the default budget rather than fail to load.
+    #[derive(Serialize)]
+    struct LegacyCategory {
+        column: String,
+        categories: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct LegacyOneHotEncoder {
+        fitted: bool,
+        categories: Option<Vec<LegacyCategory>>,
+        drop_first: bool,
+        handle_unknown: HandleUnknown,
+        max_output_cells: usize,
+    }
+    let legacy = LegacyOneHotEncoder {
+        fitted: true,
+        categories: Some(vec![LegacyCategory {
+            column: "kind".into(),
+            categories: vec!["x".into(), "y".into()],
+        }]),
+        drop_first: false,
+        handle_unknown: HandleUnknown::Error,
+        max_output_cells: 100_000_000,
+    };
+    for bytes in [
+        rmp_serde::to_vec_named(&legacy).unwrap(),
+        rmp_serde::to_vec(&legacy).unwrap(),
+    ] {
+        let enc: OneHotEncoder = rmp_serde::from_slice(&bytes).unwrap();
+        let out = enc.transform(string_df()).unwrap();
+        assert_eq!(names(&out), ["kind_x", "kind_y"]);
+    }
+}
