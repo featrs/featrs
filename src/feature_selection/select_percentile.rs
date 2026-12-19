@@ -163,12 +163,17 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
         // Rank highest score first with ties broken by column name ascending.
         // `f64::total_cmp` orders `NaN` as the greatest value, so `NaN` is
         // compared separately and always sorts after a real score, including
-        // `-inf`. The raw score is kept in `self.scores`.
+        // `-inf`. `-0.0` and `0.0` are the same score, as in `SelectKBest`, so
+        // the column name decides between them. The raw score is kept in
+        // `self.scores`.
+        let normalized = |v: f64| if v == 0.0 { 0.0 } else { v };
         scores.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
             (true, true) => a.0.cmp(&b.0),
             (true, false) => std::cmp::Ordering::Greater,
             (false, true) => std::cmp::Ordering::Less,
-            (false, false) => b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+            (false, false) => normalized(b.1)
+                .total_cmp(&normalized(a.1))
+                .then_with(|| a.0.cmp(&b.0)),
         });
 
         let n = scores.len();
@@ -481,6 +486,16 @@ mod tests {
         sp.fit(make_features(), make_target()).unwrap();
 
         assert_eq!(scored_names(&sp), ["c_tie", "a_tie", "b_tie"]);
+    }
+
+    #[test]
+    fn test_signed_zero_scores_break_ties_by_column_name() {
+        // -0.0 and 0.0 are the same score, so the column name decides (issue #658).
+        let mut sp = fixed(vec![("z_pos", 0.0), ("a_neg", -0.0)]);
+
+        sp.fit(make_features(), make_target()).unwrap();
+
+        assert_eq!(scored_names(&sp), ["a_neg", "z_pos"]);
     }
 
     #[test]
