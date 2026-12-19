@@ -21,6 +21,14 @@ fn roundtrip<T: Serialize + DeserializeOwned>(value: &T) -> T {
     rmp_serde::from_slice(&bytes).expect("deserialize should succeed")
 }
 
+fn restore_all<T: DeserializeOwned>(state: &impl Serialize) -> [T; 3] {
+    [
+        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap(),
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(state).unwrap()).unwrap(),
+        rmp_serde::from_slice(&rmp_serde::to_vec(state).unwrap()).unwrap(),
+    ]
+}
+
 fn names(df: &DataFrame) -> Vec<String> {
     df.get_column_names()
         .iter()
@@ -300,14 +308,6 @@ fn imputers_roundtrip() {
 
 #[test]
 fn string_cleaner_budget_roundtrips_and_defaults_for_older_state() {
-    fn restore_all(state: &impl Serialize) -> [StringCleaner; 3] {
-        [
-            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap(),
-            rmp_serde::from_slice(&rmp_serde::to_vec_named(state).unwrap()).unwrap(),
-            rmp_serde::from_slice(&rmp_serde::to_vec(state).unwrap()).unwrap(),
-        ]
-    }
-
     #[derive(Serialize)]
     struct LegacyStringCleaner {
         fitted: bool,
@@ -330,7 +330,7 @@ fn string_cleaner_budget_roundtrips_and_defaults_for_older_state() {
         }],
     };
     let df = frame(1, vec![str_col("text", &["aa"])]);
-    for cleaner in restore_all(&legacy) {
+    for cleaner in restore_all::<StringCleaner>(&legacy) {
         assert_eq!(
             serde_json::to_value(&cleaner).unwrap()["max_replacement_work"],
             featrs::util::DEFAULT_MAX_REPLACEMENT_WORK
@@ -347,7 +347,7 @@ fn string_cleaner_budget_roundtrips_and_defaults_for_older_state() {
         .replace("(a)", "$1$1")
         .max_replacement_work(1);
     tight.fit(df.clone()).unwrap();
-    for cleaner in restore_all(&tight) {
+    for cleaner in restore_all::<StringCleaner>(&tight) {
         let err = cleaner.transform(df.clone()).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
         assert!(
@@ -788,6 +788,42 @@ fn builders_roundtrip() {
         .columns(&["b", "c"])
         .include_self_products(true);
     check(roundtrip(&interactions).build(), numeric_df());
+}
+
+#[test]
+fn rolling_work_roundtrips_and_defaults_for_older_state() {
+    #[derive(Serialize)]
+    struct LegacyRolling {
+        fitted: bool,
+        columns: Vec<String>,
+        window_size: usize,
+        function: RollingFn,
+    }
+    let legacy = LegacyRolling {
+        fitted: true,
+        columns: vec!["a".into()],
+        window_size: 2,
+        function: RollingFn::Sum,
+    };
+    let mut rolling = RollingAggregator::new(&["a"], 2, RollingFn::Sum).max_rolling_work(13);
+    rolling.fit(numeric_df()).unwrap();
+    for restored in restore_all::<RollingAggregator>(&rolling) {
+        // Seven complete windows of size two exceed the custom limit.
+        let err = restored.transform(numeric_df()).unwrap_err();
+        assert!(
+            err.to_string().contains("max_rolling_work budget of 13"),
+            "{err}"
+        );
+    }
+
+    for restored in restore_all::<RollingAggregator>(&legacy) {
+        let out = restored.transform(numeric_df()).unwrap();
+        assert_eq!(names(&out), ["a", "b", "c", "a_sum_2"]);
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap()["max_rolling_work"],
+            featrs::util::DEFAULT_MAX_ROLLING_WORK
+        );
+    }
 }
 
 #[test]

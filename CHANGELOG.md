@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `RollingAggregator` now limits work across all columns in each transform
+  to 100 million units by default. Mean, sum and standard deviation count
+  each element in complete windows without nulls. Min and max count rows
+  plus elements in windows that need a full fold to preserve NaN or signed
+  zero results. Set `max_rolling_work` in Rust or Python to adjust the limit
+  (#602).
 - In Rust and Python, `Lagger` and `Difference` now require periods of at
   least 1, including percentage changes. A single zero or negative lag
   rejects the entire list at fit. Zero used the current row and negative
