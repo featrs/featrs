@@ -83,17 +83,21 @@ pub const DEFAULT_MAX_TERMS: usize = 1_000_000;
 /// keys. Raise it with the transformer's `max_term_bytes` setter.
 pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
 
-/// The default `max_ngram_work` budget for
-/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer):
-/// the sum of candidate n-gram lengths allowed per document during `fit`
-/// or `transform`.
+/// Default per-document n-gram work budget during `fit` or `transform`.
+///
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// counts candidate characters.
+/// [`CountVectorizer`](crate::preprocessing::text::count_vectorizer::CountVectorizer)
+/// and [`TFIDFVectorizer`](crate::preprocessing::text::tfidf_vectorizer::TFIDFVectorizer)
+/// count candidate UTF-8 bytes, including joining spaces. Each occurrence
+/// counts, even when the same n-gram repeats within a document.
 ///
 /// This bounds time, not memory. Memory budgets cannot see a document that
 /// offers few distinct keys but walks a huge number of occurrences:
 /// `"a".repeat(1500)` under `ngram_range(1, 1500)` holds only 1,500 distinct
 /// terms, about 130 KB, yet reaches them through 563,625,500 characters of
 /// hashing. The transformer rejects such a document before generating its
-/// first n-gram, and raises the budget with its `max_ngram_work` setter.
+/// first n-gram. Raise the budget with the `max_ngram_work` setter.
 pub const DEFAULT_MAX_NGRAM_WORK: usize = 256 * 1024 * 1024;
 
 /// The number of pairs `(i, j)` with `i < j` among `n` items, plus the `n`
