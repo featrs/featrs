@@ -573,6 +573,20 @@ pub(crate) fn series_div(
 /// setter.
 pub const DEFAULT_MAX_OUTPUT_CELLS: usize = 100_000_000;
 
+/// The default `max_output_name_bytes` budget for
+/// [`OneHotEncoder`](crate::preprocessing::encoder::OneHotEncoder): 256 MiB of
+/// generated column names.
+///
+/// One-hot output names are `{column}_{category}` strings, one per emitted
+/// column, so a few long categories or many short ones can demand gigabytes of
+/// names before a single cell is written, independently of the
+/// [`DEFAULT_MAX_OUTPUT_CELLS`] budget on the values. The encoder sums the
+/// UTF-8 bytes of every name it would emit during `fit`, `transform`, and
+/// feature-name projection, and rejects a plan over budget with an
+/// [`Error::InvalidInput`] before allocating any name. Raise it with the
+/// encoder's `max_output_name_bytes` setter.
+pub const DEFAULT_MAX_OUTPUT_NAME_BYTES: usize = 256 * 1024 * 1024;
+
 /// Reject a dense output of `rows` by `features` cells that exceeds
 /// `max_cells`, before the caller allocates it.
 ///
