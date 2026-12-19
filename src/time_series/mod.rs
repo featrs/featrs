@@ -13,6 +13,56 @@ mod statistics;
 
 use crate::traits::{Error, Result};
 use polars::prelude::DataFrame;
+use std::collections::HashSet;
+
+/// Plan names in frame order while indexing the growing schema for lookups.
+pub(crate) struct OutputNamePlanner<'a> {
+    names: Vec<String>,
+    present: HashSet<String>,
+    who: &'a str,
+    phase: &'a str,
+}
+
+impl<'a> OutputNamePlanner<'a> {
+    pub(crate) fn new(input_columns: &[String], who: &'a str, phase: &'a str) -> Self {
+        Self {
+            names: input_columns.to_vec(),
+            present: input_columns.iter().cloned().collect(),
+            who,
+            phase,
+        }
+    }
+
+    /// Require a source in the schema as it stands at this point in the plan.
+    pub(crate) fn require(&self, col: &str) -> Result<()> {
+        if !self.present.contains(col) {
+            return Err(Error::InvalidInput(format!(
+                "{}.feature_names_out: column '{col}' not found in the input columns.",
+                self.who
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_generated(&mut self, generated: String) -> Result<()> {
+        if !self.present.insert(generated.clone()) {
+            return Err(column_collision(self.who, self.phase, &generated));
+        }
+        self.names.push(generated);
+        Ok(())
+    }
+
+    pub(crate) fn into_names(self) -> Vec<String> {
+        self.names
+    }
+}
+
+fn column_collision(who: &str, phase: &str, generated: &str) -> Error {
+    Error::InvalidInput(format!(
+        "{who}.{phase}: generated column '{generated}' collides with an existing column. \
+         Rename the input column or remove the repeated configured column."
+    ))
+}
 
 /// Append a generated column name to `names`, the output names so far.
 ///
@@ -26,10 +76,7 @@ pub(crate) fn push_generated(
     phase: &str,
 ) -> Result<()> {
     if names.contains(&generated) {
-        return Err(Error::InvalidInput(format!(
-            "{who}.{phase}: generated column '{generated}' collides with an existing column. \
-             Rename the input column or remove the repeated configured column."
-        )));
+        return Err(column_collision(who, phase, &generated));
     }
     names.push(generated);
     Ok(())
@@ -39,10 +86,7 @@ pub(crate) fn push_generated(
 /// `DataFrame::with_column` would replace it.
 pub(crate) fn ensure_new_column(out: &DataFrame, generated: &str, who: &str) -> Result<()> {
     if out.column(generated).is_ok() {
-        return Err(Error::InvalidInput(format!(
-            "{who}.transform: generated column '{generated}' collides with an existing column. \
-             Rename the input column or remove the repeated configured column."
-        )));
+        return Err(column_collision(who, "transform", generated));
     }
     Ok(())
 }
@@ -61,6 +105,19 @@ mod tests {
     use super::rolling::{RollingAggregator, RollingFn};
     use crate::traits::{Error, FeatureNamesOut, Fit, Transform};
     use polars::prelude::*;
+
+    #[test]
+    fn planner_preserves_input_order_and_indexes_new_names() {
+        let input = ["b", "a", "b"].map(str::to_owned);
+        let mut plan = super::OutputNamePlanner::new(&input, "Test", "fit");
+        plan.push_generated("c".into()).unwrap();
+        plan.require("c").unwrap();
+        assert!(matches!(
+            plan.push_generated("c".into()),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(plan.into_names(), ["b", "a", "b", "c"]);
+    }
 
     fn frame(extra: Option<&str>) -> DataFrame {
         let mut cols = vec![Column::from(Series::new(
