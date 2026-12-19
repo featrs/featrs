@@ -64,24 +64,6 @@ fn column_collision(who: &str, phase: &str, generated: &str) -> Error {
     ))
 }
 
-/// Append a generated column name to `names`, the output names so far.
-///
-/// `transform` adds generated columns with `DataFrame::with_column`, which
-/// silently replaces a column that already has the name, so a name that is
-/// already present is an [`Error::InvalidInput`].
-pub(crate) fn push_generated(
-    names: &mut Vec<String>,
-    generated: String,
-    who: &str,
-    phase: &str,
-) -> Result<()> {
-    if names.contains(&generated) {
-        return Err(column_collision(who, phase, &generated));
-    }
-    names.push(generated);
-    Ok(())
-}
-
 /// Reject a generated column that `out` already has, before
 /// `DataFrame::with_column` would replace it.
 pub(crate) fn ensure_new_column(out: &DataFrame, generated: &str, who: &str) -> Result<()> {

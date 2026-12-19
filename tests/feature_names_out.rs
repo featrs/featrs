@@ -267,6 +267,46 @@ fn time_series_collisions_report_the_rejecting_phase() {
         "ExpandingAggregator",
         "a_expanding_mean",
     );
+    // The second period's name is the one already in the input.
+    check(Lagger::new(&["a"], &[1, 2]), "Lagger", "a_lag_2");
+    check(
+        RollingAggregator::new(&["a"], 2, RollingFn::Mean),
+        "RollingAggregator",
+        "a_mean_2",
+    );
+}
+
+/// A repeated configured column generates the same name twice, so `fit`
+/// rejects it and leaves the transformer unfitted for later phases.
+#[test]
+fn time_series_repeated_configured_columns_are_rejected_at_fit() {
+    fn check(mut t: impl DataFrameTransformer, who: &str, generated: &str) {
+        let Error::InvalidInput(message) = t.fit(numeric_df()).unwrap_err() else {
+            panic!("expected InvalidInput");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "{who}.fit: generated column '{generated}' collides with an existing column. \
+                 Rename the input column or remove the repeated configured column."
+            )
+        );
+        assert!(matches!(
+            t.feature_names_out(&names(&numeric_df())),
+            Err(Error::NotFitted(_))
+        ));
+        assert!(matches!(
+            t.transform(numeric_df()),
+            Err(Error::NotFitted(_))
+        ));
+    }
+
+    check(Lagger::new(&["a", "b", "a"], &[1]), "Lagger", "a_lag_1");
+    check(
+        RollingAggregator::new(&["a", "b", "a"], 2, RollingFn::Mean),
+        "RollingAggregator",
+        "a_mean_2",
+    );
 }
 
 #[test]
@@ -291,6 +331,11 @@ fn time_series_plans_report_the_first_missing_configured_source() {
     check(
         ExpandingAggregator::new(&columns, ExpandingFn::Mean),
         "ExpandingAggregator",
+    );
+    check(Lagger::new(&columns, &[1, 2]), "Lagger");
+    check(
+        RollingAggregator::new(&columns, 2, RollingFn::Mean),
+        "RollingAggregator",
     );
 }
 
@@ -328,6 +373,37 @@ fn time_series_wide_plans_keep_input_and_generation_order() {
     check(
         &mut ExpandingAggregator::new(&sources, ExpandingFn::Mean),
         &["expanding_mean"],
+    );
+    check(&mut Lagger::new(&sources, &[1, 2]), &["lag_1", "lag_2"]);
+    check(
+        &mut RollingAggregator::new(&sources, 2, RollingFn::Mean),
+        &["mean_2"],
+    );
+}
+
+/// Lag and rolling plans index the growing schema, so a very wide schema is
+/// planned in time linear in its width instead of rescanning the names for
+/// every source and generated column.
+#[test]
+fn lag_and_rolling_plan_very_wide_schemas_in_order() {
+    let columns: Vec<_> = (0..20_000).map(|i| format!("x{i}")).collect();
+    let input = frame(1, columns.iter().map(|col| f64_col(col, &[1.0])).collect());
+    let sources: Vec<_> = columns.iter().map(String::as_str).collect();
+    let check = |t: &mut dyn DataFrameTransformer, suffixes: &[&str]| {
+        t.fit(input.clone()).unwrap();
+        let mut expected = columns.clone();
+        for source in &sources {
+            for suffix in suffixes {
+                expected.push(format!("{source}_{suffix}"));
+            }
+        }
+        assert_eq!(t.feature_names_out(&columns).unwrap(), expected);
+    };
+
+    check(&mut Lagger::new(&sources, &[1, 2]), &["lag_1", "lag_2"]);
+    check(
+        &mut RollingAggregator::new(&sources, 2, RollingFn::Mean),
+        &["mean_2"],
     );
 }
 
