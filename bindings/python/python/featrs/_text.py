@@ -24,6 +24,8 @@ class _Vectorizer(FeatrsTransformer):
 
     column: str | None
     ngram_range: tuple[int, int]
+    # Older word vectorizer pickles lack this instance attribute.
+    max_ngram_work: int | None = None
 
     def _column(self) -> str | None:
         # ``None`` means "the only column": the natural choice for a
@@ -174,6 +176,12 @@ class CountVectorizer(_Vectorizer):
     max_output_cells : int or None, default=None
         Largest dense output ``transform`` builds; ``None`` uses featrs'
         default of 100,000,000 cells.
+    max_ngram_work : int or None, default=None
+        Maximum total UTF-8 bytes of candidate terms per document in ``fit``
+        or ``transform``, including spaces and repeated occurrences. ``None``
+        uses 256 MiB. ``transform`` counts only n-gram lengths in the fitted
+        vocabulary. Exceeding the limit raises
+        :class:`~featrs.exceptions.InvalidInputError`.
 
     Notes
     -----
@@ -207,6 +215,7 @@ class CountVectorizer(_Vectorizer):
         stop_words: Sequence[str] | None = None,
         lowercase: bool = True,
         max_output_cells: int | None = None,
+        max_ngram_work: int | None = None,
     ) -> None:
         self.column = column
         self.token_pattern = token_pattern
@@ -217,6 +226,7 @@ class CountVectorizer(_Vectorizer):
         self.stop_words = stop_words
         self.lowercase = lowercase
         self.max_output_cells = max_output_cells
+        self.max_ngram_work = max_ngram_work
 
     def _native_params(self) -> dict[str, Any]:
         params = self.get_params(deep=False)
@@ -256,6 +266,10 @@ class TFIDFVectorizer(_Vectorizer):
     max_output_cells : int or None, default=None
         Largest dense count matrix ``fit``/``transform`` build; ``None``
         uses featrs' default of 100,000,000 cells.
+    max_ngram_work : int or None, default=None
+        Per-document limit on candidate UTF-8 bytes as in :class:`CountVectorizer`
+        (``None`` uses 256 MiB). It applies separately to vocabulary learning
+        and counting during ``fit``, and to counting during ``transform``.
 
     Notes
     -----
@@ -296,6 +310,7 @@ class TFIDFVectorizer(_Vectorizer):
         norm: Literal["l1", "l2"] | None = "l2",
         sublinear_tf: bool = False,
         max_output_cells: int | None = None,
+        max_ngram_work: int | None = None,
     ) -> None:
         self.column = column
         self.token_pattern = token_pattern
@@ -310,6 +325,7 @@ class TFIDFVectorizer(_Vectorizer):
         self.norm = norm
         self.sublinear_tf = sublinear_tf
         self.max_output_cells = max_output_cells
+        self.max_ngram_work = max_ngram_work
 
     def _native_params(self) -> dict[str, Any]:
         params = self.get_params(deep=False)
