@@ -141,7 +141,7 @@ impl PolynomialFeatures {
         self
     }
 
-    /// The number of terms `for_each_power` visits, or `None` when it
+    /// The number of terms `for_each_term` visits, or `None` when it
     /// overflows `usize`.
     fn term_count(n_features: usize, degree: usize, interaction_only: bool) -> Option<usize> {
         let n = n_features as u128;
@@ -181,136 +181,102 @@ impl PolynomialFeatures {
         )
     }
 
-    /// The output column name for one power vector, or `None` for the
-    /// all-zero vector (which `transform` skips). `fit` uses this to reject
-    /// colliding names, so it must stay the single source of truth.
-    fn term_name(power: &[usize], input_columns: &[String]) -> Option<String> {
-        // Only the all-zero power vector produces no term; `transform` skips
-        // it. An input column whose name happens to be empty still yields a
-        // (possibly empty) term name, matching the pre-refactor behaviour.
-        if power.iter().all(|&p| p == 0) {
-            return None;
-        }
-        let mut name = power
-            .iter()
-            .zip(input_columns)
-            .filter(|(p, _)| **p > 0)
-            .map(|(_, col)| col.as_str())
-            .collect::<Vec<_>>()
-            .join("_");
-        if power.iter().filter(|&&p| p > 0).count() > 1 {
-            name.push_str("_inter");
-        } else if power.iter().any(|&p| p > 1) {
-            name.push('^');
-        }
-        Some(name)
-    }
-
-    fn check_powers_through_first_cube(
-        n_features: usize,
-        mut check_power: impl FnMut(&[usize]) -> Result<()>,
-    ) -> Result<()> {
-        let mut power = vec![0; n_features];
-
-        // Match for_each_power's order: total degree first, then ascending
-        // lexicographic order. Check earlier collisions before the first cube.
-        for i in (0..n_features).rev() {
-            power[i] = 1;
-            check_power(&power)?;
-            power[i] = 0;
-        }
-        for i in (0..n_features).rev() {
-            power[i] = 1;
-            for j in (i + 1..n_features).rev() {
-                power[j] = 1;
-                check_power(&power)?;
-                power[j] = 0;
+    /// Name a nonempty term from its factors, in input column order.
+    fn term_name(factors: &[(usize, usize)], input_columns: &[String]) -> String {
+        if let [(index, exponent)] = factors {
+            let mut name = input_columns[*index].clone();
+            if *exponent > 1 {
+                name.push('^');
             }
-            power[i] = 2;
-            check_power(&power)?;
-            power[i] = 0;
+            return name;
         }
-
-        // Fit requires at least one Float64 column. The last column's cube
-        // comes first at degree three and has the same name as its square.
-        power[n_features - 1] = 3;
-        check_power(&power)
+        let mut name = String::new();
+        for (i, &(index, _)) in factors.iter().enumerate() {
+            if i != 0 {
+                name.push('_');
+            }
+            name.push_str(&input_columns[index]);
+        }
+        name.push_str("_inter");
+        name
     }
 
-    /// Visit every power vector with a total degree in `1..=degree`, in
-    /// output order, reusing one buffer instead of storing a vector per term.
+    /// Visit each term as a slice of (column index, exponent) pairs.
     ///
     /// Without `interaction_only` the order is total degree first, then
-    /// ascending lexicographic order. With it, each subset size in turn, with
-    /// the largest index chosen first.
-    fn for_each_power(
+    /// ascending lexicographic order of the corresponding dense powers. With
+    /// it, each subset size is visited in turn, with the largest index chosen
+    /// first. Both modes present factors in ascending column order.
+    fn for_each_term(
         n_features: usize,
         degree: usize,
         interaction_only: bool,
-        mut visit: impl FnMut(&[usize]) -> Result<()>,
+        mut visit: impl FnMut(&[(usize, usize)]) -> Result<()>,
     ) -> Result<()> {
         if n_features == 0 {
             return Ok(());
         }
-        let mut power = vec![0; n_features];
 
+        // The checked term cap also bounds factor visits: a k-way interaction
+        // implies all 2^k - 1 nonempty subsets are counted, so k is at most
+        // log2(max_terms + 1). Ordinary powers only reach degree two in a
+        // fitted plan; fit checks at most one additional term (the first cube).
         if interaction_only {
             fn combinations(
-                powers: &mut [usize],
+                factors: &mut [(usize, usize)],
                 end: usize,
                 remaining: usize,
-                visit: &mut impl FnMut(&[usize]) -> Result<()>,
+                visit: &mut impl FnMut(&[(usize, usize)]) -> Result<()>,
             ) -> Result<()> {
                 if remaining == 0 {
-                    return visit(powers);
+                    return visit(factors);
                 }
-                // Choose the largest index first, retaining the old bitmask
-                // order without enumerating all 2^n subsets or shifting by n.
                 for index in remaining - 1..end {
-                    powers[index] = 1;
-                    combinations(powers, index, remaining - 1, visit)?;
-                    powers[index] = 0;
+                    factors[remaining - 1] = (index, 1);
+                    combinations(factors, index, remaining - 1, visit)?;
                 }
                 Ok(())
             }
 
+            let mut factors = Vec::new();
             for size in 1..=degree.min(n_features) {
-                combinations(&mut power, n_features, size, &mut visit)?;
+                factors.push((0, 1));
+                combinations(&mut factors, n_features, size, &mut visit)?;
             }
             return Ok(());
         }
 
         let last = n_features - 1;
+        let mut factors = Vec::new();
         for total in 1..=degree {
-            // The lexicographically smallest vector with this total.
-            power.fill(0);
-            power[last] = total;
-            loop {
-                visit(&power)?;
-                // The next vector raises the rightmost position `i` that has
-                // degree to its right, and moves the rest of that degree to
-                // the last position.
-                let mut tail = 0;
-                let mut next = None;
-                for i in (0..last).rev() {
-                    tail += power[i + 1];
-                    if tail > 0 {
-                        next = Some(i);
-                        break;
-                    }
-                }
-                let Some(i) = next else {
+            factors.clear();
+            factors.push((last, total));
+            while let Some(&(index, exponent)) = factors.last() {
+                visit(&factors)?;
+                // Move one power from the rightmost occupied column to the
+                // column immediately before it. Put any remaining powers from
+                // that column at the last index to get the next dense vector.
+                if index == 0 {
                     break;
-                };
-                power[i] += 1;
-                power[i + 1..].fill(0);
-                power[last] = tail - 1;
+                }
+                factors.pop();
+                let prev = index - 1;
+                if let Some((column, power)) = factors.last_mut()
+                    && *column == prev
+                {
+                    *power += 1;
+                } else {
+                    factors.push((prev, 1));
+                }
+                if exponent > 1 {
+                    factors.push((last, exponent - 1));
+                }
             }
         }
         Ok(())
     }
 
-    /// Every power vector `for_each_power` visits, collected.
+    /// Every power vector `for_each_term` visits, collected.
     #[cfg(test)]
     fn generate_powers(
         n_features: usize,
@@ -318,8 +284,12 @@ impl PolynomialFeatures {
         interaction_only: bool,
     ) -> Vec<Vec<usize>> {
         let mut result = Vec::new();
-        Self::for_each_power(n_features, degree, interaction_only, |power| {
-            result.push(power.to_vec());
+        Self::for_each_term(n_features, degree, interaction_only, |factors| {
+            let mut power = vec![0; n_features];
+            for &(index, exponent) in factors {
+                power[index] = exponent;
+            }
+            result.push(power);
             Ok(())
         })
         .expect("collecting powers cannot fail");
@@ -451,10 +421,9 @@ impl Fit<DataFrame> for PolynomialFeatures {
         if self.include_bias {
             seen.insert("bias".to_string());
         }
-        let check_power = |power: &[usize]| {
-            if let Some(out_name) = Self::term_name(power, &col_names)
-                && !seen.insert(out_name.clone())
-            {
+        let mut check_term = |factors: &[(usize, usize)]| {
+            let out_name = Self::term_name(factors, &col_names);
+            if !seen.insert(out_name.clone()) {
                 return Err(Error::InvalidInput(format!(
                     "PolynomialFeatures.fit: generated column '{out_name}' collides with \
                      another generated column. Output names do not encode exponents, so \
@@ -464,15 +433,21 @@ impl Fit<DataFrame> for PolynomialFeatures {
             }
             Ok(())
         };
-        if self.degree >= 3 && !self.interaction_only {
-            Self::check_powers_through_first_cube(col_names.len(), check_power)?;
+        let degree = if self.interaction_only {
+            self.degree
         } else {
-            Self::for_each_power(
-                col_names.len(),
-                self.degree,
-                self.interaction_only,
-                check_power,
-            )?;
+            self.degree.min(2)
+        };
+        Self::for_each_term(
+            col_names.len(),
+            degree,
+            self.interaction_only,
+            &mut check_term,
+        )?;
+        if degree < self.degree {
+            // The first cube shares its name with the last column's square.
+            // Check earlier collisions first, preserving the error order.
+            check_term(&[(col_names.len() - 1, 3)])?;
         }
 
         // A column passed through unchanged must not share a name with a
@@ -542,17 +517,11 @@ impl Transform<DataFrame> for PolynomialFeatures {
             columns.push(bias);
         }
 
-        let emit = |power: &[usize]| {
-            let mut has_terms = false;
-            let mut series_vec: Option<Series> = None;
-            // The input columns this term multiplies, for the overflow check.
-            let mut factors: Vec<Series> = Vec::new();
+        let emit = |factors: &[(usize, usize)]| {
+            let mut series_vec = None;
+            let mut sources = Vec::with_capacity(factors.len());
 
-            for (j, &p) in power.iter().enumerate() {
-                if p == 0 {
-                    continue;
-                }
-
+            for &(j, p) in factors {
                 let name = &input_columns[j];
                 let orig_series = x
                     .column(name)
@@ -563,47 +532,32 @@ impl Transform<DataFrame> for PolynomialFeatures {
                             name, input_columns, e
                         ))
                     })?
-                    .as_materialized_series()
-                    .clone();
-                factors.push(orig_series.clone());
+                    .as_materialized_series();
+                sources.push(orig_series);
 
-                if !has_terms {
-                    series_vec = Some(if p > 1 {
-                        series_pow(&orig_series, p, "PolynomialFeatures")?
-                    } else {
-                        orig_series
-                    });
-                    has_terms = true;
+                let powered = if p > 1 {
+                    series_pow(orig_series, p, "PolynomialFeatures")?
                 } else {
-                    let powered = if p > 1 {
-                        series_pow(&orig_series, p, "PolynomialFeatures")?
-                    } else {
-                        orig_series
-                    };
-                    let prev = series_vec.as_ref().ok_or_else(|| {
-                        Error::Computation(
-                            "PolynomialFeatures: internal state error — series_vec unset before mul"
-                                .into(),
-                        )
-                    })?;
-                    series_vec = Some(series_mul(prev, &powered, "PolynomialFeatures")?);
-                }
+                    orig_series.clone()
+                };
+                series_vec = Some(match series_vec {
+                    Some(prev) => series_mul(&prev, &powered, "PolynomialFeatures")?,
+                    None => powered,
+                });
             }
 
-            if let (Some(s), Some(col_name)) = (series_vec, Self::term_name(power, input_columns)) {
-                // A degree-1 term is the input column itself; anything
-                // higher was computed and can overflow.
-                if power.iter().sum::<usize>() > 1 {
-                    let factor_refs: Vec<&Series> = factors.iter().collect();
-                    check_term_finite(&s, &factor_refs, "PolynomialFeatures", &col_name)?;
+            if let Some(mut series) = series_vec {
+                let col_name = Self::term_name(factors, input_columns);
+                // Only computed terms can overflow. A linear term reuses its input.
+                if factors.len() > 1 || factors[0].1 > 1 {
+                    check_term_finite(&series, &sources, "PolynomialFeatures", &col_name)?;
                 }
-                let mut renamed = s.clone();
-                renamed.rename(col_name.as_str().into());
-                columns.push(Column::from(renamed));
+                series.rename(col_name.into());
+                columns.push(Column::from(series));
             }
             Ok(())
         };
-        Self::for_each_power(
+        Self::for_each_term(
             input_columns.len(),
             self.degree,
             self.interaction_only,
@@ -664,14 +618,12 @@ impl FeatureNamesOut for PolynomialFeatures {
         if self.include_bias {
             names.push("bias".to_string());
         }
-        Self::for_each_power(
+        Self::for_each_term(
             fitted_columns.len(),
             self.degree,
             self.interaction_only,
-            |power| {
-                if let Some(name) = Self::term_name(power, fitted_columns) {
-                    names.push(name);
-                }
+            |factors| {
+                names.push(Self::term_name(factors, fitted_columns));
                 Ok(())
             },
         )?;
@@ -1035,7 +987,7 @@ mod tests {
     }
 
     /// The generator before #391, which stored every power vector: the
-    /// reference that the streaming `for_each_power` must reproduce exactly.
+    /// reference that the streaming `for_each_term` must reproduce exactly.
     fn reference_powers(
         n_features: usize,
         degree: usize,
@@ -1296,6 +1248,59 @@ mod tests {
             matches!(&err, Error::InvalidInput(msg) if msg.contains("bias")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_wide_degree_one_preserves_values_and_schema_in_both_orders() {
+        let width = 2_048;
+        let mut columns: Vec<Column> = (0..width)
+            .map(|i| Series::new(format!("c{i}").into(), &[i as f64]).into())
+            .collect();
+        columns.push(Series::new("label".into(), &[7_i32]).into());
+        let fit = DataFrame::new(1, columns.clone()).unwrap();
+        columns.reverse();
+        let input = DataFrame::new(1, columns).unwrap();
+        let input_names: Vec<String> = input
+            .get_column_names()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+
+        for interaction_only in [false, true] {
+            let mut pf = PolynomialFeatures::new(1)
+                .unwrap()
+                .interaction_only(interaction_only)
+                .max_terms(width);
+            pf.fit(fit.clone()).unwrap();
+
+            let mut expected: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+            if !interaction_only {
+                expected.reverse();
+            }
+            expected.insert(0, "bias".into());
+            expected.push("label".into());
+
+            assert_eq!(pf.feature_names_out(&input_names).unwrap(), expected);
+            let output = pf.transform(input.clone()).unwrap();
+            let output_names: Vec<&str> = output
+                .get_column_names()
+                .into_iter()
+                .map(|name| name.as_str())
+                .collect();
+            assert_eq!(output_names, expected);
+            assert_eq!(
+                output.column("bias").unwrap().f64().unwrap().get(0),
+                Some(1.0)
+            );
+            for name in &expected[1..] {
+                assert!(
+                    output
+                        .column(name)
+                        .unwrap()
+                        .equals(input.column(name).unwrap())
+                );
+            }
+        }
     }
 
     /// #391: a wide one-row frame whose term count overflows `usize` is a
