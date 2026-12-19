@@ -21,7 +21,9 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{
+    DEFAULT_MAX_OUTPUT_CELLS, check_output_cells, replace_f64_column, require_f64_columns,
+};
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -90,6 +92,9 @@ struct BinEdges {
 /// consumers should read [`effective_bins`](Self::effective_bins) per fitted
 /// column rather than sizing inputs by `n_bins`.
 ///
+/// One-hot transforms return [`Error::InvalidInput`] before allocating bin
+/// columns if their combined size exceeds [`max_output_cells`](Self::max_output_cells).
+///
 /// # Example
 ///
 /// ```rust
@@ -116,9 +121,18 @@ pub struct KBinsDiscretizer {
     strategy: BinStrategy,
     encode: EncodeMode,
     bin_edges: Option<Vec<BinEdges>>,
+    /// Last serialized field, so state saved before this budget existed loads
+    /// with the default in both map and positional formats.
+    #[cfg_attr(feature = "serde", serde(default = "default_max_output_cells"))]
+    max_output_cells: usize,
     /// Running statistics of a batched fit ([`FitPartial`]).
     #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<KBinsPartial>,
+}
+
+#[cfg(feature = "serde")]
+fn default_max_output_cells() -> usize {
+    DEFAULT_MAX_OUTPUT_CELLS
 }
 
 /// The running statistics of a batched fit, and the column names of the first
@@ -149,6 +163,7 @@ impl KBinsDiscretizer {
             strategy: BinStrategy::Uniform,
             encode: EncodeMode::Ordinal,
             bin_edges: None,
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             partial: None,
         }
     }
@@ -201,6 +216,16 @@ impl KBinsDiscretizer {
     pub fn encode(mut self, e: EncodeMode) -> Self {
         self.encode = e;
         self.clear_fitted();
+        self
+    }
+
+    /// Set the maximum number of new `Float64` cells a one-hot transform
+    /// may allocate (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// Only emitted bin columns count toward the limit. This applies per
+    /// transform call and does not affect fitting or ordinal encoding.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        self.max_output_cells = n;
         self
     }
 
@@ -825,6 +850,20 @@ impl Transform<DataFrame> for KBinsDiscretizer {
             EncodeMode::OneHot | EncodeMode::OneHotDropFirst => {
                 let by_name: HashMap<&str, &BinEdges> =
                     bins.iter().map(|b| (b.column.as_str(), b)).collect();
+                let start = usize::from(self.encode == EncodeMode::OneHotDropFirst);
+                // Every fitted column is present (checked above), so the
+                // emitted width follows from the fitted edges alone.
+                let width = bins
+                    .iter()
+                    .try_fold(0usize, |width, be| {
+                        width.checked_add(be.edges.len().saturating_sub(1 + start))
+                    })
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "KBinsDiscretizer: one-hot output column count overflows.".into(),
+                        )
+                    })?;
+                check_output_cells("KBinsDiscretizer", x.height(), width, self.max_output_cells)?;
                 let mut out_cols: Vec<Column> = Vec::new();
 
                 for col in x.columns() {
@@ -841,11 +880,6 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                         ))
                     })?;
                     let n_bins = be.edges.len() - 1;
-                    let start = if self.encode == EncodeMode::OneHotDropFirst {
-                        1
-                    } else {
-                        0
-                    };
                     // Bin each row once and set its indicator, instead of
                     // one binary search per row for every output bin.
                     let mut indicators = vec![vec![0.0f64; ca.len()]; n_bins.saturating_sub(start)];
@@ -1195,6 +1229,77 @@ mod tests {
         assert!(out.column("x_bin_0").is_err()); // first bin dropped
         assert!(out.column("x_bin_1").is_ok());
         assert!(out.column("x_bin_2").is_ok());
+    }
+
+    #[test]
+    fn test_onehot_budget_counts_all_emitted_bins() {
+        let train = df!("x" => [0.0, 1.0], "y" => [0.0, 1.0]).unwrap();
+        let input = df!(
+            "x" => [0.0, 0.5, 1.0],
+            "y" => [0.0, 0.5, 1.0],
+            "label" => ["a", "b", "c"],
+        )
+        .unwrap();
+
+        for (mode, emitted_per_column) in
+            [(EncodeMode::OneHot, 3), (EncodeMode::OneHotDropFirst, 2)]
+        {
+            let cells = input.height() * 2 * emitted_per_column;
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(3)
+                .encode(mode)
+                .max_output_cells(cells - 1);
+            kb.fit(train.clone()).unwrap();
+            assert!(matches!(
+                kb.transform(input.clone()),
+                Err(Error::InvalidInput(msg)) if msg.contains("max_output_cells")
+            ));
+
+            let kb = kb.max_output_cells(cells);
+            assert_eq!(
+                kb.transform(input.clone()).unwrap().width(),
+                2 * emitted_per_column + 1
+            );
+        }
+    }
+
+    /// State serialized before `max_output_cells` existed still loads, with
+    /// the default budget, from both map and positional MessagePack.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_legacy_state_without_max_output_cells_loads_default() {
+        #[derive(serde::Serialize)]
+        struct Legacy<'a> {
+            fitted: bool,
+            n_bins: usize,
+            strategy: BinStrategy,
+            encode: EncodeMode,
+            bin_edges: &'a Option<Vec<BinEdges>>,
+        }
+
+        let df = df!("x" => [0.0, 0.5, 1.0]).unwrap();
+        let mut kb = KBinsDiscretizer::new().n_bins(3).encode(EncodeMode::OneHot);
+        kb.fit(df.clone()).unwrap();
+        let legacy = Legacy {
+            fitted: kb.fitted,
+            n_bins: kb.n_bins,
+            strategy: kb.strategy,
+            encode: kb.encode,
+            bin_edges: &kb.bin_edges,
+        };
+        for bytes in [
+            rmp_serde::to_vec_named(&legacy).unwrap(),
+            rmp_serde::to_vec(&legacy).unwrap(),
+        ] {
+            let loaded: KBinsDiscretizer = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(loaded.max_output_cells, DEFAULT_MAX_OUTPUT_CELLS);
+            assert!(
+                loaded
+                    .transform(df.clone())
+                    .unwrap()
+                    .equals(&kb.transform(df.clone()).unwrap())
+            );
+        }
     }
 
     #[test]
