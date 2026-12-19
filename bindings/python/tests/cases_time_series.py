@@ -56,7 +56,9 @@ CASES = [
     ),
     Case(
         "RollingAggregator-std",
-        lambda: featrs.RollingAggregator(window=6, function="std", columns=["sales"]),
+        lambda: featrs.RollingAggregator(
+            window=6, function="std", columns=["sales"], max_rolling_work=300
+        ),
         _X,
         numpy_ok=False,
         skip_check_estimator=_NAMED,

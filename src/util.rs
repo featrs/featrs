@@ -100,6 +100,11 @@ pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
 /// first n-gram. Raise the budget with the `max_ngram_work` setter.
 pub const DEFAULT_MAX_NGRAM_WORK: usize = 256 * 1024 * 1024;
 
+/// Default work limit across all columns in one rolling transform.
+/// See [`RollingAggregator::max_rolling_work`](crate::time_series::rolling::RollingAggregator::max_rolling_work)
+/// for the cost of each statistic.
+pub const DEFAULT_MAX_ROLLING_WORK: usize = 100_000_000;
+
 /// The number of pairs `(i, j)` with `i < j` among `n` items, plus the `n`
 /// pairs with `i == j` when `include_self` is set, or `None` when the count
 /// overflows `usize`.

@@ -97,6 +97,13 @@ class RollingAggregator(_WindowTransformer):
     columns : sequence of str or None, default=None
         ``Float64`` columns to aggregate. ``None`` uses every input column
         (all must be ``Float64``).
+    max_rolling_work : int or None, default=None
+        Positive work limit shared across columns in each ``transform``.
+        ``None`` uses the Rust default of 100,000,000. Mean, sum and std
+        charge ``window`` units per full window without nulls. Min and max
+        charge one unit per row plus ``window`` for each all-NaN window or
+        window where both signs of zero tie for the extreme. Exceeding the
+        limit raises ``InvalidInputError``.
 
     Notes
     -----
@@ -114,6 +121,8 @@ class RollingAggregator(_WindowTransformer):
     """
 
     _native_name = "RollingAggregator"
+    # Older pickles lack this instance attribute.
+    max_rolling_work: int | None = None
 
     def __init__(
         self,
@@ -121,7 +130,9 @@ class RollingAggregator(_WindowTransformer):
         window: int,
         function: Aggregation = "mean",
         columns: Sequence[str] | None = None,
+        max_rolling_work: int | None = None,
     ) -> None:
+        self.max_rolling_work = max_rolling_work
         self.window = window
         self.function = function
         self.columns = columns
@@ -130,6 +141,7 @@ class RollingAggregator(_WindowTransformer):
         return {
             "columns": self._resolved_columns(),
             "window": self.window,
+            "max_rolling_work": self.max_rolling_work,
             "function": self.function,
         }
 
