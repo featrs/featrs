@@ -299,6 +299,65 @@ fn imputers_roundtrip() {
 }
 
 #[test]
+fn string_cleaner_budget_roundtrips_and_defaults_for_older_state() {
+    fn restore_all(state: &impl Serialize) -> [StringCleaner; 3] {
+        [
+            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap(),
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(state).unwrap()).unwrap(),
+            rmp_serde::from_slice(&rmp_serde::to_vec(state).unwrap()).unwrap(),
+        ]
+    }
+
+    #[derive(Serialize)]
+    struct LegacyStringCleaner {
+        fitted: bool,
+        columns: Vec<String>,
+        trim: bool,
+        collapse_internal_ws: bool,
+        case_style: CaseStyle,
+        replacements: Vec<StringReplacement>,
+    }
+
+    let legacy = LegacyStringCleaner {
+        fitted: true,
+        columns: vec!["text".into()],
+        trim: false,
+        collapse_internal_ws: false,
+        case_style: CaseStyle::Original,
+        replacements: vec![StringReplacement {
+            pattern: "(a)".into(),
+            replacement: "$1$1".into(),
+        }],
+    };
+    let df = frame(1, vec![str_col("text", &["aa"])]);
+    for cleaner in restore_all(&legacy) {
+        assert_eq!(
+            serde_json::to_value(&cleaner).unwrap()["max_replacement_work"],
+            featrs::util::DEFAULT_MAX_REPLACEMENT_WORK
+        );
+        let out = cleaner.transform(df.clone()).unwrap();
+        assert_eq!(
+            out.column("text").unwrap().str().unwrap().get(0),
+            Some("aaaa")
+        );
+    }
+
+    let mut tight = StringCleaner::new()
+        .columns(&["text"])
+        .replace("(a)", "$1$1")
+        .max_replacement_work(1);
+    tight.fit(df.clone()).unwrap();
+    for cleaner in restore_all(&tight) {
+        let err = cleaner.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(
+            err.to_string()
+                .contains("max_replacement_work budget of 1.")
+        );
+    }
+}
+
+#[test]
 fn string_transforms_roundtrip() {
     let messy = frame(
         4,

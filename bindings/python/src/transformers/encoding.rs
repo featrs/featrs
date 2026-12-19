@@ -270,6 +270,7 @@ native_transformer! {
             collapse_internal_ws = false,
             case_style = "original".to_owned(),
             replacements = Vec::new(),
+            max_replacement_work = None,
         ))]
         fn new(
             columns: Vec<String>,
@@ -277,6 +278,7 @@ native_transformer! {
             collapse_internal_ws: bool,
             case_style: String,
             replacements: Vec<(String, String)>,
+            max_replacement_work: Option<usize>,
         ) -> PyResult<featrs::StringCleaner> {
             let case_style = choice("case_style", &case_style, CASE_STYLES)?;
             // featrs compiles the patterns and checks their capture references
@@ -301,6 +303,9 @@ native_transformer! {
             }
             for (pattern, replacement) in &replacements {
                 cleaner = cleaner.replace(pattern, replacement);
+            }
+            if let Some(limit) = max_replacement_work {
+                cleaner = cleaner.max_replacement_work(limit);
             }
             Ok(cleaner)
         }

@@ -660,6 +660,10 @@ pub const DEFAULT_MAX_OUTPUT_CELLS: usize = 100_000_000;
 /// encoder's `max_output_name_bytes` setter.
 pub const DEFAULT_MAX_OUTPUT_NAME_BYTES: usize = 256 * 1024 * 1024;
 
+/// Default limit on UTF-8 bytes added by regex replacements in one
+/// [`StringCleaner`](crate::StringCleaner) transform (256 MiB).
+pub const DEFAULT_MAX_REPLACEMENT_WORK: usize = 256 * 1024 * 1024;
+
 /// Reject a dense output of `rows` by `features` cells that exceeds
 /// `max_cells`, before the caller allocates it.
 ///
