@@ -147,6 +147,7 @@ native_transformer! {
             stop_words = None,
             lowercase = true,
             max_output_cells = None,
+            max_ngram_work = None,
         ))]
         fn new(
             column: Option<String>,
@@ -158,6 +159,7 @@ native_transformer! {
             stop_words: Option<Vec<String>>,
             lowercase: bool,
             max_output_cells: Option<usize>,
+            max_ngram_work: Option<usize>,
         ) -> PyResult<featrs::CountVectorizer> {
             check_vocabulary(ngram_range, max_features, min_df, max_df)?;
             let mut v = featrs::CountVectorizer::new()
@@ -177,6 +179,9 @@ native_transformer! {
             }
             if let Some(n) = max_output_cells {
                 v = v.max_output_cells(budget("max_output_cells", n)?);
+            }
+            if let Some(n) = max_ngram_work {
+                v = v.max_ngram_work(budget("max_ngram_work", n)?);
             }
             Ok(v)
         }
@@ -216,6 +221,7 @@ native_transformer! {
             norm = Some("l2".to_owned()),
             sublinear_tf = false,
             max_output_cells = None,
+            max_ngram_work = None,
         ))]
         fn new(
             column: Option<String>,
@@ -231,6 +237,7 @@ native_transformer! {
             norm: Option<String>,
             sublinear_tf: bool,
             max_output_cells: Option<usize>,
+            max_ngram_work: Option<usize>,
         ) -> PyResult<featrs::TFIDFVectorizer> {
             check_vocabulary(ngram_range, max_features, min_df, max_df)?;
             let norm = match norm.as_deref() {
@@ -258,6 +265,9 @@ native_transformer! {
             }
             if let Some(n) = max_output_cells {
                 v = v.max_output_cells(budget("max_output_cells", n)?);
+            }
+            if let Some(n) = max_ngram_work {
+                v = v.max_ngram_work(budget("max_ngram_work", n)?);
             }
             Ok(v)
         }
