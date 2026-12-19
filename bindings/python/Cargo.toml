@@ -2,7 +2,7 @@
 name = "featrs-python"
 # The Python distribution's version. Python releases are versioned
 # independently of the `featrs` crate; see docs/python.md#versioning.
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.91"
 description = "Python bindings for featrs (PyO3 + Polars)"

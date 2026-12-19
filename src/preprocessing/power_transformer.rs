@@ -365,7 +365,10 @@ impl Fit<DataFrame> for PowerTransformer {
                          deviation after the power transform (lambda={lambda})."
                     )));
                 }
-                if std < f64::EPSILON {
+                let is_constant = transformed
+                    .first()
+                    .is_some_and(|&first| transformed.iter().all(|&v| v == first));
+                if is_constant || std < f64::EPSILON {
                     return Err(Error::Computation(format!(
                         "PowerTransformer: column '{name}' has zero variance after the power \
                          transform (lambda={lambda}). Cannot standardize a constant column. \
@@ -1011,6 +1014,14 @@ mod tests {
         assert!(
             result.is_err(),
             "constant column must error when standardize=true (zero variance)"
+        );
+
+        let yj_df = df!("a" => [3.0f64, 3.0, 3.0]).unwrap();
+        let mut yj = PowerTransformer::new();
+        let yj_err = yj.fit(yj_df).unwrap_err();
+        assert!(
+            matches!(yj_err, Error::Computation(ref msg) if msg.contains("zero variance")),
+            "expected zero variance Computation error for constant Yeo-Johnson column, got {yj_err:?}"
         );
     }
 
