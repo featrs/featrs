@@ -368,7 +368,7 @@ impl Fit<DataFrame> for PowerTransformer {
                 let is_constant = transformed
                     .first()
                     .is_some_and(|&first| transformed.iter().all(|&v| v == first));
-                if is_constant || std == 0.0 {
+                if is_constant || std < f64::EPSILON {
                     return Err(Error::Computation(format!(
                         "PowerTransformer: column '{name}' has zero variance after the power \
                          transform (lambda={lambda}). Cannot standardize a constant column. \
