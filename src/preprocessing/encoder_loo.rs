@@ -189,6 +189,18 @@ impl TargetStats {
         self.count += 1;
     }
 
+    /// Remove a previously pushed usable value exactly: adding its negation
+    /// to the exact expansion reproduces the sum of the remaining values
+    /// with no rounding error. The caller must ensure `value` was pushed.
+    fn subtract(&mut self, value: f64) {
+        if value.abs() < f64::MIN_POSITIVE * Self::SCALE {
+            self.tiny.add(-value);
+        } else {
+            self.scaled.add(-value / Self::SCALE);
+        }
+        self.count -= 1;
+    }
+
     fn mean_count(&self) -> (f64, u64) {
         if self.count == 0 {
             return (0.0, 0);
@@ -409,17 +421,6 @@ impl Default for LeaveOneOutEncoder {
     }
 }
 
-/// Compute `(a - b) / n` for finite `a` and `b` without overflowing.
-#[cfg(test)]
-fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
-    let direct = (a - b) / n;
-    if direct.is_finite() {
-        direct
-    } else {
-        a / n - b / n
-    }
-}
-
 /// Exact adaptive floating-point expansion accumulator (Shewchuk / Python `math.fsum`).
 /// Maintains non-overlapping error-free `TwoSum` partials so small residuals survive
 /// arbitrary levels of cancellation (e.g. `[1e300, 1e100, 1.0, -1e100, -1e300]`)
@@ -448,12 +449,6 @@ impl ExactSum {
         self.partials.truncate(i);
         if x != 0.0 {
             self.partials.push(x);
-        }
-    }
-
-    fn merge(&mut self, other: &ExactSum) {
-        for &p in &other.partials {
-            self.add(p);
         }
     }
 
@@ -523,7 +518,7 @@ impl ExactSum {
 /// Mean of usable (non-null, finite) values using an exact Shewchuk expansion
 /// with power-of-two scaling. This preserves small residuals across arbitrary
 /// levels of cancellation and does not depend on row order.
-fn compensated_mean(values: &[Option<f64>]) -> (f64, u64) {
+fn exact_mean(values: &[Option<f64>]) -> (f64, u64) {
     let mut stats = TargetStats::default();
     for &value in values.iter().flatten().filter(|v| v.is_finite()) {
         stats.push(value);
@@ -532,37 +527,40 @@ fn compensated_mean(values: &[Option<f64>]) -> (f64, u64) {
 }
 
 /// For each row, the mean and count of the usable (finite, non-null) targets of
-/// the OTHER rows with the same key. Exact expansion sums of the rows before and
-/// after the row are combined, so the row's own target never enters the result
-/// (subtracting it from a full sum would let an extreme own value cancel the
-/// others away) and small residuals survive arbitrary levels of cancellation.
-/// Rows with a null key get `(0.0, 0)`.
+/// the OTHER rows with the same key. Each category total is an exact expansion,
+/// so copying it and adding the negated own value (when usable) gives the exact
+/// leave-one-out sum with no rounding error: small residuals survive arbitrary
+/// levels of cancellation regardless of row order, without storing per-row
+/// prefix/suffix expansions. Rows with a null key get `(0.0, 0)`.
 fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)> {
-    let running = |order: &mut dyn Iterator<Item = usize>| {
-        let mut state: HashMap<&str, TargetStats> = HashMap::new();
-        let mut out = vec![TargetStats::default(); ys.len()];
-        for i in order {
-            let Some(key) = keys[i] else { continue };
-            let entry = state.entry(key).or_default();
-            out[i].clone_from(entry);
-            if let Some(v) = ys[i].filter(|v| v.is_finite()) {
-                entry.push(v);
-            }
+    let mut totals: HashMap<&str, TargetStats> = HashMap::new();
+    for (&key, &y) in keys.iter().zip(ys.iter()) {
+        if let (Some(key), Some(value)) = (key, y.filter(|v| v.is_finite())) {
+            totals.entry(key).or_default().push(value);
         }
-        out
-    };
-    let before = running(&mut (0..ys.len()));
-    let after = running(&mut (0..ys.len()).rev());
-    before
-        .into_iter()
-        .zip(after)
-        .map(|(mut prefix, suffix)| {
-            prefix.scaled.merge(&suffix.scaled);
-            prefix.tiny.merge(&suffix.tiny);
-            prefix.count += suffix.count;
-            prefix.mean_count()
-        })
-        .collect()
+    }
+    let mut out = Vec::with_capacity(ys.len());
+    // Reused across rows so the scratch expansion is not reallocated per row.
+    let mut loo = TargetStats::default();
+    for (&key, &y) in keys.iter().zip(ys.iter()) {
+        let Some(key) = key else {
+            out.push((0.0, 0));
+            continue;
+        };
+        let Some(total) = totals.get(key) else {
+            out.push((0.0, 0));
+            continue;
+        };
+        match y.filter(|v| v.is_finite()) {
+            Some(value) => {
+                loo.clone_from(total);
+                loo.subtract(value);
+                out.push(loo.mean_count());
+            }
+            None => out.push(total.mean_count()),
+        }
+    }
+    out
 }
 
 impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
@@ -615,7 +613,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
         // extreme/cancelling targets (e.g. [1e16, -1e16, 1.0]) do not lose the
         // small residual and the result does not depend on row order.
         let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
-        let (global_mean, global_n) = compensated_mean(&y_vals);
+        let (global_mean, global_n) = exact_mean(&y_vals);
         let global_mean =
             Self::checked_global_mean("LeaveOneOutEncoder.fit", global_mean, global_n)?;
 
@@ -648,8 +646,8 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                 ))
             })?;
 
-            // Per-category compensated means over usable (finite, non-null)
-            // target rows. Compensated sums preserve small residuals when
+            // Per-category exact means over usable (finite, non-null)
+            // target rows. Exact sums preserve small residuals when
             // large targets cancel and keep the result independent of row
             // order.
             let keys: Vec<Option<&str>> = ca.iter().collect();
@@ -1622,17 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scaled_difference_matches_direct_form_and_survives_overflow() {
-        // Ordinary operands take the direct path bit-for-bit.
-        assert_eq!(scaled_difference(10.0, 4.0, 2.0), (10.0 - 4.0) / 2.0);
-        assert_eq!(scaled_difference(-1.5, 2.5, 4.0), (-1.5 - 2.5) / 4.0);
-        // Opposite-sign extremes overflow in `a - b` but not after scaling.
-        assert_eq!(scaled_difference(f64::MAX, -f64::MAX, 2.0), f64::MAX);
-        assert_eq!(scaled_difference(-f64::MAX, f64::MAX, 2.0), -f64::MAX);
-        assert_eq!(scaled_difference(-f64::MAX, f64::MAX, 4.0), -f64::MAX / 2.0);
-    }
-
-    #[test]
     fn test_mixed_sign_extreme_targets_do_not_overflow() {
         // `f64::MAX - (-f64::MAX)` overflows to infinity, so a naive running
         // mean (`mean += (v - mean) / n`) rejects this frame even though its
@@ -1933,7 +1920,7 @@ mod tests {
         for len in [4, 5] {
             let mut values = vec![Some(a), Some(b), Some(0.0)];
             values.resize(len, None);
-            assert_eq!(compensated_mean(&values), (expected, 3));
+            assert_eq!(exact_mean(&values), (expected, 3));
             let keys = vec![Some("a"); len];
             assert_eq!(means_of_others(&keys, &values)[3], (expected, 3));
 
