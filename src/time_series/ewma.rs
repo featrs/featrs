@@ -265,6 +265,10 @@ impl ExponentiallyWeightedMovingAverage {
         // recurrence overflows, the standard deviation `esd` carries the state
         // instead, so large deviations are never squared.
         let mut emean = 0.0_f64;
+        // The mean is also kept as `origin + offset`, measured from the first value, so a
+        // large constant shift does not round it away (issue #649).
+        let mut origin = 0.0_f64;
+        let mut offset = 0.0_f64;
         let mut evar = 0.0_f64;
         let mut esd: Option<f64> = None;
         let sqrt_keep = (1.0 - alpha).sqrt();
@@ -324,12 +328,18 @@ impl ExponentiallyWeightedMovingAverage {
                                 // First sample: seed the mean, variance is
                                 // undefined (not emitted because seen < 2).
                                 emean = x;
+                                origin = x;
+                                offset = 0.0;
                                 evar = 0.0;
                                 esd = None;
                                 0.0
                             } else {
-                                let new_mean = alpha * x + (1.0 - alpha) * emean;
-                                let d = x - emean;
+                                let rel = x - origin;
+                                let d = if rel.is_finite() {
+                                    rel - offset
+                                } else {
+                                    x - emean
+                                };
                                 if esd.is_none() {
                                     // Same expression as before the fallback existed, bit for bit.
                                     let next = (1.0 - alpha) * (evar + alpha * (d * d));
@@ -359,7 +369,16 @@ impl ExponentiallyWeightedMovingAverage {
                                         (sqrt_keep * (sd / 2.0)).hypot(sqrt_keep_alpha * half) * 2.0
                                     });
                                 }
-                                emean = new_mean;
+                                if rel.is_finite() {
+                                    offset = alpha * rel + (1.0 - alpha) * offset;
+                                    emean = origin + offset;
+                                } else {
+                                    // x - origin overflowed: update the absolute mean and
+                                    // measure from it from now on.
+                                    emean = alpha * x + (1.0 - alpha) * emean;
+                                    origin = emean;
+                                    offset = 0.0;
+                                }
                                 match (esd, self.statistic) {
                                     (Some(sd), EWMAStatistic::Var) => sd * sd,
                                     (Some(sd), _) => sd,
@@ -888,6 +907,21 @@ mod tests {
                 EWMAStatistic::Var
             )[1],
             Some(2.473344761126443)
+        );
+    }
+
+    #[test]
+    fn test_variance_is_unchanged_by_a_large_constant_shift() {
+        // At 1e16 the ulp is 2, so an absolute running mean of 1e16 + 1 rounded back to
+        // 1e16 and the last deviation vanished: 0.5 instead of 0.75 (issue #649).
+        for stat in [EWMAStatistic::Var, EWMAStatistic::Std] {
+            let base = ewm_stat(&[0.0, 2.0, 0.0], 0.5, stat);
+            let shifted = ewm_stat(&[1e16, 1e16 + 2.0, 1e16], 0.5, stat);
+            assert_eq!(shifted, base);
+        }
+        assert_eq!(
+            ewm_stat(&[0.0, 2.0, 0.0], 0.5, EWMAStatistic::Var)[2],
+            Some(0.75)
         );
     }
 
