@@ -778,3 +778,109 @@ fn one_hot_name_budget_roundtrips_and_defaults_for_older_state() {
         assert_eq!(names(&out), ["kind_x", "kind_y"]);
     }
 }
+
+#[test]
+fn word_ngram_work_roundtrips_and_defaults_for_older_state() {
+    use featrs::util::DEFAULT_MAX_NGRAM_WORK;
+    use serde::Deserialize;
+    use std::collections::HashMap;
+
+    // Project fitted named state onto the pre-budget fields, in their
+    // original order for positional MessagePack. TF-IDF embeds a second
+    // vectorizer, so both layers must accept a missing trailing field.
+    #[derive(Serialize, Deserialize)]
+    struct LegacyCount {
+        fitted: bool,
+        column: Option<String>,
+        tokenizer: Tokenizer,
+        ngram_range: (usize, usize),
+        max_features: Option<usize>,
+        min_df: usize,
+        max_df: f64,
+        stop_words: Option<Vec<String>>,
+        lowercase: bool,
+        max_output_cells: usize,
+        vocabulary: Option<HashMap<String, u32>>,
+        terms: Vec<String>,
+    }
+    #[derive(Serialize, Deserialize)]
+    struct LegacyTfidf {
+        fitted: bool,
+        column: Option<String>,
+        tokenizer: Tokenizer,
+        ngram_range: (usize, usize),
+        max_features: Option<usize>,
+        min_df: usize,
+        max_df: f64,
+        stop_words: Option<Vec<String>>,
+        lowercase: bool,
+        tf_weighting: TfWeighting,
+        idf_weighting: IDFWeighting,
+        norm: NormMethod,
+        sublinear_tf: bool,
+        max_output_cells: usize,
+        count_vectorizer: Option<LegacyCount>,
+        idf: Option<Vec<f64>>,
+    }
+
+    fn check_budget<T, Legacy>(mut model: T)
+    where
+        T: Fit<DataFrame, Output = ()>
+            + Transform<DataFrame, Output = DataFrame>
+            + Serialize
+            + DeserializeOwned,
+        Legacy: Serialize + DeserializeOwned,
+    {
+        let train = frame(1, vec![str_col("text", &["a b"])]);
+        let larger = frame(1, vec![str_col("text", &["a b c"])]);
+        model.fit(train.clone()).unwrap();
+        let expected = model.transform(train.clone()).unwrap();
+        let named = rmp_serde::to_vec_named(&model).unwrap();
+        let legacy: Legacy = rmp_serde::from_slice(&named).unwrap();
+        for bytes in [named, rmp_serde::to_vec(&model).unwrap()] {
+            let mut restored: T = rmp_serde::from_slice(&bytes).unwrap();
+            assert_frames_identical(&expected, &restored.transform(train.clone()).unwrap());
+            for err in [
+                restored.transform(larger.clone()).unwrap_err(),
+                restored.fit(larger.clone()).unwrap_err(),
+            ] {
+                assert!(
+                    err.to_string().contains("max_ngram_work budget of 5"),
+                    "{err}"
+                );
+            }
+        }
+
+        for bytes in [
+            rmp_serde::to_vec_named(&legacy).unwrap(),
+            rmp_serde::to_vec(&legacy).unwrap(),
+        ] {
+            let restored: T = rmp_serde::from_slice(&bytes).unwrap();
+            assert_frames_identical(&expected, &restored.transform(larger.clone()).unwrap());
+            #[derive(Deserialize)]
+            struct Budget {
+                max_ngram_work: usize,
+                count_vectorizer: Option<Box<Budget>>,
+            }
+            let state: Budget =
+                rmp_serde::from_slice(&rmp_serde::to_vec_named(&restored).unwrap()).unwrap();
+            assert_eq!(state.max_ngram_work, DEFAULT_MAX_NGRAM_WORK);
+            if let Some(inner) = state.count_vectorizer {
+                assert_eq!(inner.max_ngram_work, DEFAULT_MAX_NGRAM_WORK);
+            }
+        }
+    }
+
+    check_budget::<_, LegacyCount>(
+        CountVectorizer::new()
+            .column("text")
+            .ngram_range(1, 2)
+            .max_ngram_work(5),
+    );
+    check_budget::<_, LegacyTfidf>(
+        TFIDFVectorizer::new()
+            .column("text")
+            .ngram_range(1, 2)
+            .max_ngram_work(5),
+    );
+}

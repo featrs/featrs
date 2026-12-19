@@ -17,3 +17,8 @@
 pub mod char_ngram_vectorizer;
 pub mod count_vectorizer;
 pub mod tfidf_vectorizer;
+
+#[cfg(feature = "serde")]
+fn default_max_ngram_work() -> usize {
+    crate::util::DEFAULT_MAX_NGRAM_WORK
+}

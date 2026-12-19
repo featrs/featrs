@@ -249,6 +249,27 @@ def test_char_ngram_budgets() -> None:
 VECTORIZERS = [featrs.CountVectorizer, featrs.TFIDFVectorizer, featrs.CharacterNGramVectorizer]
 
 
+@pytest.mark.parametrize("cls", [featrs.CountVectorizer, featrs.TFIDFVectorizer])
+def test_word_ngram_work_per_document(cls) -> None:
+    est = cls(ngram_range=(1, 2), max_ngram_work=5)
+    # Two unigram bytes and three bigram bytes per row.
+    assert est.fit_transform(pl.DataFrame({"t": ["a b"] * 10})).shape == (10, 3)
+    oversized = pl.DataFrame({"t": ["a é"]})
+    with pytest.raises(InvalidInputError, match="max_ngram_work"):
+        est.transform(oversized)
+    with pytest.raises(InvalidInputError, match="max_ngram_work"):
+        est.fit(oversized)
+
+
+@pytest.mark.parametrize("cls", [featrs.CountVectorizer, featrs.TFIDFVectorizer])
+def test_legacy_word_vectorizer_params(cls) -> None:
+    state = cls().__getstate__()
+    del state["max_ngram_work"]
+    restored = cls.__new__(cls)
+    restored.__setstate__(state)
+    assert restored.get_params()["max_ngram_work"] is None
+
+
 @pytest.mark.parametrize("cls", VECTORIZERS)
 @pytest.mark.parametrize(
     "params",
@@ -263,6 +284,7 @@ VECTORIZERS = [featrs.CountVectorizer, featrs.TFIDFVectorizer, featrs.CharacterN
         {"max_df": float("nan")},
         {"max_features": 0},
         {"max_output_cells": 0},
+        {"max_ngram_work": 0},
     ],
 )
 def test_invalid_params_raise_at_fit(cls, params) -> None:
