@@ -1225,7 +1225,8 @@ impl Fit<DataFrame> for TargetEncoderStep {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
-        self.fitted = false;
+        // Check the consumed-target guard before touching any state, so a
+        // rejected re-fit leaves the fitted encoder usable.
         let target = self.target.take().ok_or_else(|| {
             Error::InvalidInput(
                 "TargetEncoderStep.fit: the training target was already consumed by a \
@@ -1233,6 +1234,7 @@ impl Fit<DataFrame> for TargetEncoderStep {
                     .to_string(),
             )
         })?;
+        self.fitted = false;
         let result = select_columns(&x, &self.columns, "TargetEncoderStep.fit")
             .and_then(|subset| self.encoder.fit(subset, target.clone()));
         match result {
@@ -1518,7 +1520,7 @@ mod tests {
             "the fitted step must not retain training target rows"
         );
 
-        let trained = step.transform(x).unwrap();
+        let trained = step.transform(x.clone()).unwrap();
         let unseen = step
             .transform(frame(vec![str_column("user", &["a", "unseen"])]))
             .unwrap();
@@ -1531,6 +1533,10 @@ mod tests {
             .fit(frame(vec![str_column("user", &["a", "b"])]))
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+
+        // The rejected re-fit must not change any state: the fitted encoder
+        // still transforms exactly as before.
+        assert!(step.transform(x).unwrap().equals_missing(&trained));
     }
 
     /// #404: the pipeline forwards its one-hot budget to the automatic encoder,
