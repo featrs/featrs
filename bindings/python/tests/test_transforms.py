@@ -140,13 +140,6 @@ def test_power_one_sample_is_rejected() -> None:
         featrs.PowerTransformer().fit(np.array([[3.0, 1.0]]))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="featrs core bug: PowerTransformer compares the post-transform std with an "
-    "absolute f64::EPSILON, so rounding in the mean of a multi-row constant column "
-    "(lambda ~ 5, values ~ 200) leaves a std above it and every value becomes -1.0 "
-    "instead of the intended ComputationError",
-)
 def test_power_constant_column_is_rejected() -> None:
     with pytest.raises(ComputationError, match="zero variance"):
         featrs.PowerTransformer().fit(pl.DataFrame({"a": [3.0, 3.0, 3.0]}))
