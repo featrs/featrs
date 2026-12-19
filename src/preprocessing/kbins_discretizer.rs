@@ -444,7 +444,12 @@ fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
     let mut edges: Vec<f64> = (0..=k)
         .map(|i| {
             let t = i as f64 / k as f64;
-            if span.is_finite() {
+            // (span * i) / k rounds once, so an exact boundary stays exact; span * (i / k)
+            // rounds i / k first and put e.g. 7 of 0..=25 in bin 6 (#643).
+            let scaled = span * i as f64;
+            if scaled.is_finite() {
+                min + scaled / k as f64
+            } else if span.is_finite() {
                 min + span * t
             } else {
                 // A finite column whose span overflows: the weighted form stays finite.
@@ -1713,6 +1718,44 @@ mod tests {
     fn test_effective_bins_none_before_fit() {
         let kb = KBinsDiscretizer::new().n_bins(3);
         assert_eq!(kb.effective_bins("x"), None);
+    }
+
+    #[test]
+    fn test_uniform_edges_land_on_exact_integer_boundaries() {
+        // 25 * (7 / 25) is 7.000000000000001, which put 7 in bin 6 (issue #643).
+        let vals: Vec<f64> = (0..=25).map(f64::from).collect();
+        let x = make_df(&vals);
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(25)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let mut expected: Vec<Option<f64>> = (0..25).map(|b| Some(f64::from(b))).collect();
+        expected.push(Some(24.0));
+        assert_eq!(col_vals(&bins.transform(x.clone()).unwrap(), "x"), expected);
+
+        // The streaming path builds its edges the same way.
+        let mut streamed = KBinsDiscretizer::new()
+            .n_bins(25)
+            .encode(EncodeMode::Ordinal);
+        streamed.partial_fit(make_df(&vals[..13])).unwrap();
+        streamed.partial_fit(make_df(&vals[13..])).unwrap();
+        streamed.finalize_fit().unwrap();
+        assert_eq!(col_vals(&streamed.transform(x).unwrap(), "x"), expected);
+    }
+
+    #[test]
+    fn test_uniform_edges_for_a_finite_span_near_f64_max() {
+        // span * i overflows for i >= 2 here, while every edge is finite.
+        let x = make_df(&[0.0, 0.5e308, 1e308, 1.7e308]);
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(4)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let out = bins.transform(x).unwrap();
+        assert_eq!(
+            col_vals(&out, "x"),
+            [Some(0.0), Some(1.0), Some(2.0), Some(3.0)]
+        );
     }
 
     #[test]
