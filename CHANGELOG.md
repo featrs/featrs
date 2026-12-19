@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Normalizer` scales finite rows whose L1 or L2 total overflows (such as
+  `[1e155, 1e155]` under L2) by first dividing by their largest absolute value,
+  instead of rejecting them. Only a row with an infinite value is still
+  rejected (#651).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
   values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `RatioFeatures` reports the generated column when finite inputs overflow
