@@ -5,11 +5,11 @@
 
 use super::statistics::{window_mean, window_std_dev};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
-use super::{column_names, ensure_new_column, push_generated};
+use super::{OutputNamePlanner, column_names, ensure_new_column};
 
 /// Rolling window function to apply.
 #[derive(Clone, Copy)]
@@ -221,13 +221,12 @@ impl RollingAggregator {
             RollingFn::Sum => "sum",
         };
         // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
+        let mut plan = OutputNamePlanner::new(input_columns, "RollingAggregator", phase);
         for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "RollingAggregator")?;
-            let generated = format!("{col}_{fn_name}_{}", self.window_size);
-            push_generated(&mut names, generated, "RollingAggregator", phase)?;
+            plan.require(col)?;
+            plan.push_generated(format!("{col}_{fn_name}_{}", self.window_size))?;
         }
-        Ok(names)
+        Ok(plan.into_names())
     }
 }
 
@@ -419,6 +418,38 @@ mod tests {
             .unwrap()
             .iter()
             .collect()
+    }
+
+    #[test]
+    fn output_names_reject_repeated_columns_in_each_phase() {
+        let rolling = RollingAggregator::new(&["x", "y", "x"], 2, RollingFn::Mean);
+        let input = ["x".to_string(), "y".to_string()];
+        for phase in ["fit", "transform", "feature_names_out"] {
+            let err = rolling.output_names(&input, phase).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput(m)
+                    if m.starts_with(&format!("RollingAggregator.{phase}: generated column 'x_mean_2' collides"))),
+                "{phase}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_names_require_sources_from_the_growing_schema() {
+        // A later source may name an earlier generated column, as in `transform`.
+        let rolling = RollingAggregator::new(&["x", "x_sum_3", "z", "w"], 3, RollingFn::Sum);
+        let err = rolling
+            .output_names(&["x".to_string()], "feature_names_out")
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(m)
+                if m == "RollingAggregator.feature_names_out: column 'z' not found in the input columns."),
+            "{err:?}"
+        );
+        let names = RollingAggregator::new(&["x", "x_sum_3"], 3, RollingFn::Sum)
+            .output_names(&["x".to_string()], "feature_names_out")
+            .unwrap();
+        assert_eq!(names, ["x", "x_sum_3", "x_sum_3_sum_3"]);
     }
 
     #[test]
