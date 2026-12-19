@@ -38,8 +38,8 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, check_term_finite,
-    numeric_f64_columns, pair_count, series_mul,
+    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, check_term_finite,
+    numeric_f64_columns, series_mul,
 };
 use polars::prelude::*;
 
@@ -55,9 +55,14 @@ const NAME_SEP: &str = "_x_";
 /// [`Transform`] on [`DataFrame`].
 ///
 /// `n` fitted columns generate `n * (n - 1) / 2` interactions (`n * (n + 1) / 2`
-/// with self products). `fit` rejects more than
+/// with self products). `fit`, `transform` and `feature_names_out` reject more than
 /// [`max_terms`](InteractionFeaturesBuilder::max_terms) of them with
 /// [`Error::InvalidInput`] before any is generated.
+///
+/// These operations also reject generated names totaling more than 256 MiB
+/// of UTF-8 text before formatting them.
+/// Intermediate copies and collection overhead can raise peak memory use
+/// above this limit.
 ///
 /// # Example
 ///
@@ -120,6 +125,17 @@ impl InteractionFeatures {
     /// ```
     pub fn builder() -> InteractionFeaturesBuilder {
         InteractionFeaturesBuilder::default()
+    }
+
+    fn check_budgets(&self, columns: &[String]) -> Result<()> {
+        check_pair_budgets(
+            "InteractionFeatures",
+            columns,
+            NAME_SEP,
+            self.include_self_products,
+            1,
+            self.max_terms,
+        )
     }
 
     /// The source column names and generated name for each pair, in output order:
@@ -278,12 +294,7 @@ impl Fit<DataFrame> for InteractionFeatures {
             }
         };
 
-        check_term_count(
-            "InteractionFeatures",
-            pair_count(resolved.len(), self.include_self_products),
-            self.max_terms,
-        )?;
-
+        self.check_budgets(&resolved)?;
         check_generated_name_collisions(
             &x,
             self.named_pairs(&resolved).map(|(_, _, name)| name),
@@ -322,6 +333,7 @@ impl Transform<DataFrame> for InteractionFeatures {
             })?;
         }
 
+        self.check_budgets(&self.fitted_columns)?;
         check_generated_name_collisions(
             &out,
             self.named_pairs(&self.fitted_columns)
@@ -372,6 +384,7 @@ impl FeatureNamesOut for InteractionFeatures {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "InteractionFeatures")?;
         ensure_required_present(input_columns, &self.fitted_columns, "InteractionFeatures")?;
+        self.check_budgets(&self.fitted_columns)?;
         let generated: Vec<String> = self
             .named_pairs(&self.fitted_columns)
             .map(|(_, _, name)| name)
@@ -395,6 +408,17 @@ mod tests {
         let b = Column::from(Series::new("b".into(), &[4.0_f64, 5.0, 6.0]));
         let c = Column::from(Series::new("c".into(), &[7.0_f64, 8.0, 9.0]));
         DataFrame::new(3, vec![a, b, c]).unwrap()
+    }
+
+    #[test]
+    fn rejects_excessive_generated_name_bytes() {
+        crate::util::assert_generated_name_budget(
+            InteractionFeatures::default(),
+            |model, names| {
+                model.fitted = true;
+                model.fitted_columns = names;
+            },
+        );
     }
 
     #[test]
