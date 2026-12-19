@@ -112,7 +112,7 @@ LINE_START = re.compile(r"\s*(?:" + PROPERTY + r"\s+)*")
 # The `---` that starts a document, which can be followed by its first node,
 # as in `--- { ... }`.
 DOCUMENT_START = re.compile(r"---(?:\s+|$)")
-COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
+COMMIT_SHA = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 

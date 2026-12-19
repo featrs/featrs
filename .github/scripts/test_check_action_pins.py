@@ -37,6 +37,13 @@ class UnpinnedRefsTest(unittest.TestCase):
         workflow = f"steps:\n  - uses: actions/checkout@{SHA} # v4.4.0\n"
         self.assertEqual(problems(workflow), [])
 
+    def test_decoy_sha_suffix_fails(self):
+        ref = "actions/checkout@v4@0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(
+            problems(f"steps:\n  - uses: {ref}\n"),
+            [(2, f"{ref} is not pinned to a full-length commit SHA")],
+        )
+
     def test_tag_on_the_key_line_fails(self):
         workflow = "steps:\n  - uses: actions/checkout@v4\n"
         self.assertEqual(problems(workflow), [(2, TAG_PROBLEM)])
