@@ -1543,6 +1543,28 @@ mod tests {
     }
 
     #[test]
+    fn test_extreme_constant_mean_is_finite_but_mean_fill_overflows() {
+        for value in [f64::MAX, -f64::MAX] {
+            let values = [Some(value), Some(value), Some(f64::NAN), None];
+            let frame = df(vec![Column::from(Series::new("num".into(), &values))]);
+            let r = report(&frame);
+            let stats = column(&r, "num").statistics.as_ref().unwrap();
+            assert_eq!(stats.mean, value);
+            assert_eq!(stats.std, 0.0);
+            assert!(stats.skew.is_nan());
+            assert!(stats.kurtosis.is_nan());
+
+            let err = SimpleImputer::mean().fit(frame).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)));
+            assert!(!r.recommendations.iter().any(|rec| matches!(
+                rec,
+                Recommendation::ImputeColumn { suggested_strategy, .. }
+                    if suggested_strategy == "Mean"
+            )));
+        }
+    }
+
+    #[test]
     fn test_report_omits_nonfinite_mean_fills() {
         for values in [
             &[1.0, 2.0, 3.0, f64::INFINITY][..],
