@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
+  such as `[1e308, 1.5e308]`, and fill with their representable statistic
+  instead of rejecting them. `DataQualityReport` now recommends `Mean` for
+  such columns, as the fill it checks is the imputer's own mean (#652).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
   values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `RatioFeatures` reports the generated column when finite inputs overflow
