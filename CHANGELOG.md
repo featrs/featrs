@@ -83,6 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `OnlineStatistics` moves its origin to the mean once the values have
+  cancelled, so a later small value is not rounded away: `1e16, -1e16, 1.0`
+  (added or merged) had mean 0 instead of 1/3 (#655).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
   values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `RatioFeatures` reports the generated column when finite inputs overflow

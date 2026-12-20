@@ -154,6 +154,7 @@ impl OnlineStatistics {
             self.max = self.max.max(x);
         }
         self.count += 1;
+        (self.origin, self.quarter_mean) = rebased(self.origin, self.quarter_mean, x);
 
         // Both terms are at most `f64::MAX / 4` in magnitude, so `y`, the
         // deltas and the mean below stay finite.
@@ -246,9 +247,12 @@ impl OnlineStatistics {
         let total = self.count + other.count;
         let n = total as f64;
 
+        let near = self.mean().abs().max(other.mean().abs());
+        (self.origin, self.quarter_mean) = rebased(self.origin, self.quarter_mean, near);
+        let (other_origin, other_quarter_mean) = rebased(other.origin, other.quarter_mean, near);
         // `other`'s mean of `(x - self.origin) / 4`. Like every quarter mean
         // it is at most `f64::MAX / 2` in magnitude, so `delta` is finite.
-        let other_mean = other.quarter_mean + (other.origin * 0.25 - self.origin * 0.25);
+        let other_mean = other_quarter_mean + (other_origin * 0.25 - self.origin * 0.25);
         let delta = other_mean - self.quarter_mean;
 
         self.quarter_mean += delta * (n_other / n);
@@ -494,6 +498,22 @@ impl PerColumnOnlineStatistics {
     }
 }
 
+/// Move `origin` to the mean when it is more than twice both the mean and
+/// `near`, the value about to be combined. Such a value is rounded away by
+/// `x / 4 - origin / 4`: after `1e16, -1e16`, a later `1.0` was lost (issue
+/// #655). Otherwise both are returned unchanged.
+fn rebased(origin: f64, quarter_mean: f64, near: f64) -> (f64, f64) {
+    let mean_quarter = origin * 0.25 + quarter_mean;
+    let new_origin = mean_quarter * 4.0;
+    let stale = origin.abs() * 0.25 > 2.0 * mean_quarter.abs().max(near.abs() * 0.25);
+    if !stale || !new_origin.is_finite() {
+        return (origin, quarter_mean);
+    }
+    // `mean_quarter - origin / 4` is close to `quarter_mean`, so the
+    // subtraction keeps what the rounded mean left out.
+    (new_origin, quarter_mean - (mean_quarter - origin * 0.25))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,6 +620,35 @@ mod tests {
                 assert_eq!((merged.min(), merged.max()), (whole.min(), whole.max()));
             }
         }
+    }
+
+    #[test]
+    fn test_values_after_cancelling_large_values_are_kept() {
+        // The origin stayed at 1e16 and 1.0 - 1e16 rounded the 1.0 away (issue #655).
+        let third = 1.0 / 3.0;
+        let mut seq = OnlineStatistics::new();
+        seq.extend(&[1e16, -1e16, 1.0]);
+        assert_relative_eq!(seq.mean(), third, epsilon = 1e-15);
+
+        let mut cancelled = OnlineStatistics::new();
+        cancelled.extend(&[1e16, -1e16]);
+        let mut one = OnlineStatistics::new();
+        one.add(1.0);
+
+        let mut a = cancelled.clone();
+        a.merge(&one).unwrap();
+        assert_eq!(a.count(), 3);
+        assert_relative_eq!(a.mean(), third, epsilon = 1e-15);
+
+        let mut b = one.clone();
+        b.merge(&cancelled).unwrap();
+        assert_relative_eq!(b.mean(), third, epsilon = 1e-15);
+        // Variance needs no rebasing: 2e32 / 3 either way.
+        assert_relative_eq!(
+            a.population_variance(),
+            b.population_variance(),
+            max_relative = 1e-15
+        );
     }
 
     #[test]
