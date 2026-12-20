@@ -159,13 +159,20 @@ fitted on a DataFrame and given an array (or the reverse) of the same width
 maps columns by position and warns, as scikit-learn does.
 
 **Feature order.** Output columns are in the order the Rust transformer emits
-them, which `get_feature_names_out()` reports exactly. Transformers that work
-on a subset (for example, the scalers only touch `Float64` columns) pass the
-other columns through in place.
+them, which `get_feature_names_out()` reports exactly.
 
-**Data types.** DataFrame columns keep their dtypes: featrs numeric
-transformers read `Float64` columns and pass other dtypes through, and
-encoders read `String` columns. Cast integer columns yourself
+**Data types.** How a transformer handles columns with non-matching dtypes
+depends on its family:
+
+| Transformer family | Matching dtype | Non-matching columns |
+|---|---|---|
+| Scalers and numeric imputers | `Float64` | Pass through |
+| `BinaryEncoder`, `TargetEncoder`, `LeaveOneOutEncoder` | `String` | Pass through |
+| `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` | `Float64` | Drop |
+| `OneHotEncoder`, `CountEncoder`, `FrequencyEncoder` | `String` | Drop |
+| `OrdinalEncoder` | `String` | Reject |
+
+Cast integer columns yourself
 (`df.with_columns(pl.col(pl.Int64).cast(pl.Float64))`) if you want them
 scaled. NumPy input is typed per transformer: numeric transformers convert it
 to `Float64`, encoders and text vectorizers to `String`.
@@ -225,8 +232,11 @@ General:
   check for them (`MissingIndicator`, or `df.null_count()`) before relying
   on the imputer.
 - **Dtype-driven column selection.** Numeric transformers act on `Float64`
-  columns and pass other columns through, instead of requiring an all-numeric
-  input. Encoders act on `String` columns.
+  columns and encoders act on `String` columns. See the table above for how
+  each family handles other dtypes.
+- **Label encoding.** `featrs.LabelEncoder` transforms a two-dimensional
+  DataFrame with exactly one `String` feature column. In scikit-learn,
+  `LabelEncoder` operates on the one-dimensional target `y`.
 - **Output container.** Output follows the input container by default
   (scikit-learn returns NumPy unless `set_output` is used).
 - **Partial fitting.** The Rust crate supports batched fitting (`FitPartial`);

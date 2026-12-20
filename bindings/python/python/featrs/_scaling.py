@@ -26,8 +26,9 @@ class StandardScaler(InverseTransformMixin, FeatrsTransformer):
 
     Notes
     -----
-    A constant column has zero variance; featrs leaves it centred but
-    unscaled (scale 1), matching scikit-learn.
+    With ``with_std=True``, fitting a constant ``Float64`` column raises
+    ``ComputationError`` instead of using a scale of 1. Set
+    ``with_std=False`` to disable standard-deviation scaling.
     """
 
     _native_name = "StandardScaler"
