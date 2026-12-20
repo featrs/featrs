@@ -444,13 +444,8 @@ fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
     let mut edges: Vec<f64> = (0..=k)
         .map(|i| {
             let t = i as f64 / k as f64;
-            // (span * i) / k rounds once, so an exact boundary stays exact; span * (i / k)
-            // rounds i / k first and put e.g. 7 of 0..=25 in bin 6 (#643).
-            let scaled = span * i as f64;
-            if scaled.is_finite() {
-                min + scaled / k as f64
-            } else if span.is_finite() {
-                min + span * t
+            if span.is_finite() {
+                exact_uniform_edge(min, max, span, i as f64, k as f64).unwrap_or(min + span * t)
             } else {
                 // A finite column whose span overflows: the weighted form stays finite.
                 min * (1.0 - t) + max * t
@@ -462,6 +457,32 @@ fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
     edges[0] = min;
     edges[k] = max;
     edges
+}
+
+/// `min + (max - min) * i / k`, rounded so that a boundary which is exactly
+/// representable comes out exactly (#643). The rounding errors of `max - min`,
+/// `span * i` and `/ k` are recovered exactly (two-sum, `mul_add`) and added
+/// back before the final rounding; `span * (i / k)` and `(span * i) / k` each
+/// round an intermediate and can land one ulp off an exact boundary. `None`
+/// when `span * i` overflows.
+fn exact_uniform_edge(min: f64, max: f64, span: f64, i: f64, k: f64) -> Option<f64> {
+    let product = span * i;
+    if !product.is_finite() {
+        return None;
+    }
+    let span_err = {
+        let b = span - max;
+        (max - (span - b)) + (-min - b)
+    };
+    let product_err = span.mul_add(i, -product) + span_err * i;
+    let quotient = product / k;
+    // Exact: the remainder of a correctly rounded quotient is representable.
+    let remainder = (-quotient).mul_add(k, product);
+    let correction = (remainder + product_err) / k;
+    let head = min + quotient;
+    let b = head - min;
+    let head_err = (min - (head - b)) + (quotient - b);
+    Some(head + (head_err + correction))
 }
 
 /// Build equal-population bin edges over sorted `values`.
@@ -1741,6 +1762,37 @@ mod tests {
         streamed.partial_fit(make_df(&vals[13..])).unwrap();
         streamed.finalize_fit().unwrap();
         assert_eq!(col_vals(&streamed.transform(x).unwrap(), "x"), expected);
+    }
+
+    #[test]
+    fn test_uniform_edges_keep_exact_boundaries_that_need_more_than_one_rounding() {
+        // 2.7 * 3 / 5 is exactly the stored 1.62, but (2.7 * 3) / 5 rounds the product and
+        // gave 1.6200000000000003, putting 1.62 in bin 2. Likewise for the integer case.
+        for vals in [
+            [0.0, 1.62, 2.7],
+            [0.0, 1801439850948207.0, 3002399751580345.0],
+        ] {
+            let expected = [Some(0.0), Some(3.0), Some(4.0)];
+            let mut bins = KBinsDiscretizer::new()
+                .n_bins(5)
+                .encode(EncodeMode::Ordinal);
+            bins.fit(make_df(&vals)).unwrap();
+            assert_eq!(
+                col_vals(&bins.transform(make_df(&vals)).unwrap(), "x"),
+                expected
+            );
+
+            let mut streamed = KBinsDiscretizer::new()
+                .n_bins(5)
+                .encode(EncodeMode::Ordinal);
+            streamed.partial_fit(make_df(&vals[..1])).unwrap();
+            streamed.partial_fit(make_df(&vals[1..])).unwrap();
+            streamed.finalize_fit().unwrap();
+            assert_eq!(
+                col_vals(&streamed.transform(make_df(&vals)).unwrap(), "x"),
+                expected
+            );
+        }
     }
 
     #[test]
