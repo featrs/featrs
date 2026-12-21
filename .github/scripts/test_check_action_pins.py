@@ -301,6 +301,14 @@ class UnpinnedRefsTest(unittest.TestCase):
         )
 
 
+    def test_docker_decoy_digest_fails(self):
+        ref = f"docker://alpine@latest@{DIGEST}"
+        self.assertEqual(
+            problems(f"steps:\n  - uses: {ref}\n"),
+            [(2, f"{ref} is not pinned to a sha256 image digest")],
+        )
+
+
 class MainTest(unittest.TestCase):
     def test_exit_status(self):
         with tempfile.TemporaryDirectory() as directory:

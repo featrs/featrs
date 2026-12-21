@@ -37,6 +37,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Refuse manual PyPI dispatch
+        if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi'
+        run: |
+          echo 'Manual dispatch cannot publish to PyPI. Push a matching py-v tag instead.' >&2
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -53,19 +59,9 @@ jobs:
             exit 1
           fi
 
-  reject-manual-pypi:
-    name: Require a release tag for PyPI
-    runs-on: ubuntu-latest
-    steps:
-      - name: Refuse manual PyPI dispatch
-        if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi'
-        run: |
-          echo 'Manual dispatch cannot publish to PyPI. Push a matching py-v tag instead.' >&2
-          exit 1
-
   build:
     name: Build and test
-    needs: [check-version, reject-manual-pypi]
+    needs: check-version
     uses: ./.github/workflows/python.yml
 
   publish:
