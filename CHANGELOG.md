@@ -851,6 +851,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `PowerTransformer` for Yeo-Johnson and Box-Cox power transformations,
+  with per-column maximum-likelihood lambda estimation and optional
+  standardization (#130).
+
 - `ExpandingAggregator` for computing expanding (cumulative) window
   statistics — mean, sum, min, max, and population standard deviation — where
   the statistic at each row covers all rows up to and including it. New
