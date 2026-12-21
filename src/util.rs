@@ -330,11 +330,24 @@ where
     F: Fn(f64) -> f64,
 {
     let ca = f64_column(df, name, who, op)?;
-    // Map the value buffers as `replace_f64_column` does (#628), then scan
-    // input and output slices together. Null slots hold arbitrary values, so
-    // a hit is confirmed against the validity bitmap before it is reported.
+    // Map the value buffers as `replace_f64_column` does (#628).
     let mapped = ca.apply_values(&f);
-    for (input, output) in ca.downcast_iter().zip(mapped.downcast_iter()) {
+    check_no_overflow(ca, &mapped, name, who, op)?;
+    replace_column(df, name, who, op, mapped)
+}
+
+/// Reject a finite value of `input` that `output`, its element-wise image,
+/// holds as `±inf`, as [`replace_f64_column_finite`] does. Scans input and
+/// output slices together. Null slots hold arbitrary values, so a hit is
+/// confirmed against the validity bitmap before it is reported.
+pub(crate) fn check_no_overflow(
+    input: &ChunkedArray<Float64Type>,
+    output: &ChunkedArray<Float64Type>,
+    name: &str,
+    who: &str,
+    op: &str,
+) -> Result<()> {
+    for (input, output) in input.downcast_iter().zip(output.downcast_iter()) {
         let (vals, outs) = (input.values().as_slice(), output.values().as_slice());
         let overflowed = |(v, r): (&f64, &f64)| r.is_infinite() && v.is_finite();
         // Branchless over the output alone, so it vectorizes; an infinite
@@ -352,7 +365,7 @@ where
             }
         }
     }
-    replace_column(df, name, who, op, mapped)
+    Ok(())
 }
 
 /// Apply a per-element optional f64 transform to a single named column of `df`,

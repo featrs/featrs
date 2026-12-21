@@ -83,6 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `StandardScaler` and `MinMaxScaler` `transform_lazy` fail the collect on a
+  finite value whose scaled result overflows, as eager `transform` does,
+  instead of returning `±inf` (#650).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
   values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `RatioFeatures` reports the generated column when finite inputs overflow
