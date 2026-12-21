@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
 
       - name: Compare tag and Cargo.toml
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/py-v')
+        if: startsWith(github.ref, 'refs/tags/py-v')
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -55,11 +55,12 @@ jobs:
 
   reject-manual-pypi:
     name: Require a release tag for PyPI
-    if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi'
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          echo 'Publishing to PyPI requires a matching py-v tag.' >&2
+      - name: Refuse manual PyPI dispatch
+        if: github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi'
+        run: |
+          echo 'Manual dispatch cannot publish to PyPI. Push a matching py-v tag instead.' >&2
           exit 1
 
   build:
