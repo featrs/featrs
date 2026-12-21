@@ -168,9 +168,14 @@ depends on its family:
 |---|---|---|
 | Scalers and numeric imputers | `Float64` | Pass through |
 | `BinaryEncoder`, `TargetEncoder`, `LeaveOneOutEncoder` | `String` | Pass through |
-| `VarianceThreshold`, `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` | `Float64` | Drop |
+| `VarianceThreshold` | `Float64` | Ignores other dtypes at fit; requires selected columns to remain `Float64` at transform and drops unselected columns. |
+| `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` | `Float64` | Ignore other dtypes at fit; return selected columns by name at transform, even if their dtype has changed. |
 | `OneHotEncoder`, `CountEncoder`, `FrequencyEncoder` | `String` | Drop |
-| `OrdinalEncoder` | `String` | Reject |
+| `OrdinalEncoder` | `String` | Rejects non-`String` columns at fit. At transform, drops extra columns and rejects a non-`String` dtype on a fitted column. |
+
+Pass-through applies to extra columns alongside eligible features. Fitting
+without eligible features fails; for example, an integer-only DataFrame is
+not valid input to `StandardScaler.fit` or `SimpleImputer.fit`.
 
 Cast integer columns yourself
 (`df.with_columns(pl.col(pl.Int64).cast(pl.Float64))`) if you want them
@@ -231,9 +236,10 @@ General:
   every column. If test data can have nulls where training data had none,
   check for them (`MissingIndicator`, or `df.null_count()`) before relying
   on the imputer.
-- **Dtype-driven column selection.** Numeric transformers act on `Float64`
-  columns and encoders act on `String` columns. See the table above for how
-  each family handles other dtypes.
+- **Dtype-driven column selection.** The transformers in the table above
+  select `Float64` or `String` features. Other transformers have different
+  rules: `MissingIndicator` can inspect any dtype, and `HolidayEncoder`
+  reads `Date` and `Datetime` columns.
 - **Label encoding.** `featrs.LabelEncoder` transforms a two-dimensional
   DataFrame with exactly one `String` feature column. In scikit-learn,
   `LabelEncoder` operates on the one-dimensional target `y`.
