@@ -87,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its rounding error (a two-sum pair), so a large constant shift no longer
   rounds it away: `[1e16, 1e16 + 2, 1e16]` gave variance 0.5 instead of the
   0.75 of `[0, 2, 0]` (#649).
+- `SelectPercentile` treats `-0.0` and `0.0` scores as equal, as
+  `SelectKBest` does, so the column name breaks the tie between them (#658).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
   values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `RatioFeatures` reports the generated column when finite inputs overflow
@@ -852,6 +854,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.4.0] - 2026-08-25
 
 ### Added
+
+- `PowerTransformer` for Yeo-Johnson and Box-Cox power transformations,
+  with per-column maximum-likelihood lambda estimation and optional
+  standardization (#130).
 
 - `ExpandingAggregator` for computing expanding (cumulative) window
   statistics — mean, sum, min, max, and population standard deviation — where
