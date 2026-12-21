@@ -3,13 +3,16 @@
 //! [`Difference`] computes `x[t] - x[t - period]` and percentage change.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
-use super::{column_names, ensure_new_column, push_generated};
+use super::{OutputNamePlanner, column_names, ensure_new_column};
 
 /// Compute differences and percentage changes.
+///
+/// The period must be positive. `fit` rejects zero and negative periods
+/// with [`Error::InvalidInput`] in both modes.
 ///
 /// Every configured column must be [`Float64`](DataType::Float64); `fit`
 /// rejects any other dtype with [`Error::InvalidInput`]. `fit`, `transform`
@@ -52,12 +55,12 @@ impl Difference {
         }
     }
 
-    /// Create a diff transformer (`x[t] - x[t-1]`).
+    /// Create a diff transformer (`x[t] - x[t - period]`).
     pub fn diff(columns: &[&str], period: i64) -> Self {
         Self::new(columns, period, false)
     }
 
-    /// Create a pct_change transformer (`(x[t] - x[t-1]) / x[t-1]`).
+    /// Create a pct_change transformer (`(x[t] - x[t - period]) / x[t - period]`).
     ///
     /// A row whose previous value is exactly zero is null. Any nonzero
     /// previous value divides, however small.
@@ -72,13 +75,13 @@ impl Difference {
     fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
         let suffix = if self.pct_change { "pct" } else { "diff" };
         // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
+        let mut plan = OutputNamePlanner::new(input_columns, "Difference", phase);
         for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "Difference")?;
+            plan.require(col)?;
             let generated = format!("{col}_{suffix}_{}", self.period);
-            push_generated(&mut names, generated, "Difference", phase)?;
+            plan.push_generated(generated)?;
         }
-        Ok(names)
+        Ok(plan.into_names())
     }
 }
 
@@ -97,6 +100,12 @@ impl Fit<DataFrame> for Difference {
             return Err(Error::InvalidInput(
                 "Difference: at least one column is required.".into(),
             ));
+        }
+        if self.period < 1 {
+            return Err(Error::InvalidInput(format!(
+                "Difference: period {} must be at least 1.",
+                self.period
+            )));
         }
         for col in &self.columns {
             let c = x.column(col.as_str()).map_err(|_| {

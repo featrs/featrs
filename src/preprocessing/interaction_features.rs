@@ -38,8 +38,8 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, numeric_f64_columns,
-    pair_count, series_mul,
+    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, check_term_finite,
+    numeric_f64_columns, series_mul,
 };
 use polars::prelude::*;
 
@@ -55,9 +55,14 @@ const NAME_SEP: &str = "_x_";
 /// [`Transform`] on [`DataFrame`].
 ///
 /// `n` fitted columns generate `n * (n - 1) / 2` interactions (`n * (n + 1) / 2`
-/// with self products). `fit` rejects more than
+/// with self products). `fit`, `transform` and `feature_names_out` reject more than
 /// [`max_terms`](InteractionFeaturesBuilder::max_terms) of them with
 /// [`Error::InvalidInput`] before any is generated.
+///
+/// These operations also reject generated names totaling more than 256 MiB
+/// of UTF-8 text before formatting them.
+/// Intermediate copies and collection overhead can raise peak memory use
+/// above this limit.
 ///
 /// # Example
 ///
@@ -120,6 +125,17 @@ impl InteractionFeatures {
     /// ```
     pub fn builder() -> InteractionFeaturesBuilder {
         InteractionFeaturesBuilder::default()
+    }
+
+    fn check_budgets(&self, columns: &[String]) -> Result<()> {
+        check_pair_budgets(
+            "InteractionFeatures",
+            columns,
+            NAME_SEP,
+            self.include_self_products,
+            1,
+            self.max_terms,
+        )
     }
 
     /// The source column names and generated name for each pair, in output order:
@@ -278,12 +294,7 @@ impl Fit<DataFrame> for InteractionFeatures {
             }
         };
 
-        check_term_count(
-            "InteractionFeatures",
-            pair_count(resolved.len(), self.include_self_products),
-            self.max_terms,
-        )?;
-
+        self.check_budgets(&resolved)?;
         check_generated_name_collisions(
             &x,
             self.named_pairs(&resolved).map(|(_, _, name)| name),
@@ -322,6 +333,7 @@ impl Transform<DataFrame> for InteractionFeatures {
             })?;
         }
 
+        self.check_budgets(&self.fitted_columns)?;
         check_generated_name_collisions(
             &out,
             self.named_pairs(&self.fitted_columns)
@@ -354,6 +366,7 @@ impl Transform<DataFrame> for InteractionFeatures {
                 .clone();
 
             let product = series_mul(&s_i, &s_j, who)?;
+            check_term_finite(&product, &[&s_i, &s_j], who, out_name.as_str())?;
 
             let mut product = product;
             product.rename(out_name.as_str().into());
@@ -371,6 +384,7 @@ impl FeatureNamesOut for InteractionFeatures {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "InteractionFeatures")?;
         ensure_required_present(input_columns, &self.fitted_columns, "InteractionFeatures")?;
+        self.check_budgets(&self.fitted_columns)?;
         let generated: Vec<String> = self
             .named_pairs(&self.fitted_columns)
             .map(|(_, _, name)| name)
@@ -394,6 +408,17 @@ mod tests {
         let b = Column::from(Series::new("b".into(), &[4.0_f64, 5.0, 6.0]));
         let c = Column::from(Series::new("c".into(), &[7.0_f64, 8.0, 9.0]));
         DataFrame::new(3, vec![a, b, c]).unwrap()
+    }
+
+    #[test]
+    fn rejects_excessive_generated_name_bytes() {
+        crate::util::assert_generated_name_budget(
+            InteractionFeatures::default(),
+            |model, names| {
+                model.fitted = true;
+                model.fitted_columns = names;
+            },
+        );
     }
 
     #[test]
@@ -858,5 +883,92 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("1000405 terms"), "{msg}");
         assert!(msg.contains("max_terms budget of 1000000"), "{msg}");
+    }
+
+    /// Regression for #554: a finite product that overflows is refused with
+    /// the generated column and both inputs named.
+    #[test]
+    fn test_interaction_overflow_is_rejected() {
+        let a = Column::from(Series::new("a".into(), &[2e154_f64, 3e154]));
+        let b = Column::from(Series::new("b".into(), &[2e154_f64, 3e154]));
+        let df = DataFrame::new(2, vec![a, b]).unwrap();
+        let mut xf = InteractionFeatures::new();
+        xf.fit(df.clone()).unwrap();
+        match xf.transform(df) {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains("'a_x_b'"), "names the term: {msg}");
+                assert!(msg.contains("'a' = 2e154"), "{msg}");
+                assert!(msg.contains("'b' = 2e154"), "{msg}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    /// Columns whose chunk boundaries differ (a frame concatenated without
+    /// rechunking) still report the first overflowing row, past NaN rows.
+    #[test]
+    fn test_overflow_with_misaligned_chunks() {
+        let mut a = Series::new("a".into(), &[1.0_f64, f64::NAN]);
+        a.append(&Series::new("a".into(), &[f64::NAN, 2e154, 1.0]))
+            .unwrap();
+        let mut b = Series::new("b".into(), &[1.0_f64]);
+        b.append(&Series::new("b".into(), &[f64::NAN, 1.0]))
+            .unwrap();
+        b.append(&Series::new("b".into(), &[2e154_f64, f64::NAN]))
+            .unwrap();
+        assert_eq!((a.n_chunks(), b.n_chunks()), (2, 3));
+        let df = DataFrame::new(5, vec![Column::from(a), Column::from(b)]).unwrap();
+        let mut xf = InteractionFeatures::new();
+        xf.fit(df.clone()).unwrap();
+        match xf.transform(df) {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains("term 'a_x_b' overflows at row 3"), "{msg}");
+                assert!(msg.contains("('a' = 2e154, 'b' = 2e154)"), "{msg}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    /// A self product names its one column once (#554 review).
+    #[test]
+    fn test_self_product_overflow_names_column_once() {
+        let a = Column::from(Series::new("a".into(), &[1.0_f64, 2e154]));
+        let df = DataFrame::new(2, vec![a]).unwrap();
+        let mut xf = InteractionFeatures::builder()
+            .columns(&["a"])
+            .include_self_products(true)
+            .build();
+        xf.fit(df.clone()).unwrap();
+        match xf.transform(df) {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains("term 'a_x_a' overflows at row 1"), "{msg}");
+                assert!(
+                    msg.contains("finite input ('a' = 2e154) gives inf"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    /// Infinite or NaN input still multiplies through as before.
+    #[test]
+    fn test_interaction_non_finite_input_passes_through() {
+        let a = Column::from(Series::new("a".into(), &[f64::INFINITY, f64::NAN, 1e150]));
+        let b = Column::from(Series::new("b".into(), &[2.0_f64, 2.0, 1e150]));
+        let df = DataFrame::new(3, vec![a, b]).unwrap();
+        let mut xf = InteractionFeatures::new();
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+        let p: Vec<f64> = out
+            .column("a_x_b")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+        assert_eq!(p[0], f64::INFINITY);
+        assert!(p[1].is_nan());
+        assert!(p[2].is_finite() && p[2] > 9.9e299, "got {}", p[2]);
     }
 }

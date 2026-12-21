@@ -21,6 +21,14 @@ fn roundtrip<T: Serialize + DeserializeOwned>(value: &T) -> T {
     rmp_serde::from_slice(&bytes).expect("deserialize should succeed")
 }
 
+fn restore_all<T: DeserializeOwned>(state: &impl Serialize) -> [T; 3] {
+    [
+        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap(),
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(state).unwrap()).unwrap(),
+        rmp_serde::from_slice(&rmp_serde::to_vec(state).unwrap()).unwrap(),
+    ]
+}
+
 fn names(df: &DataFrame) -> Vec<String> {
     df.get_column_names()
         .iter()
@@ -296,6 +304,57 @@ fn imputers_roundtrip() {
     check(SimpleImputer::constant(-7.5), missing_df());
     check(MissingIndicator::new(&["a"]), missing_df());
     check(MissingIndicator::all(), missing_df());
+}
+
+#[test]
+fn string_cleaner_budget_roundtrips_and_defaults_for_older_state() {
+    #[derive(Serialize)]
+    struct LegacyStringCleaner {
+        fitted: bool,
+        columns: Vec<String>,
+        trim: bool,
+        collapse_internal_ws: bool,
+        case_style: CaseStyle,
+        replacements: Vec<StringReplacement>,
+    }
+
+    let legacy = LegacyStringCleaner {
+        fitted: true,
+        columns: vec!["text".into()],
+        trim: false,
+        collapse_internal_ws: false,
+        case_style: CaseStyle::Original,
+        replacements: vec![StringReplacement {
+            pattern: "(a)".into(),
+            replacement: "$1$1".into(),
+        }],
+    };
+    let df = frame(1, vec![str_col("text", &["aa"])]);
+    for cleaner in restore_all::<StringCleaner>(&legacy) {
+        assert_eq!(
+            serde_json::to_value(&cleaner).unwrap()["max_replacement_work"],
+            featrs::util::DEFAULT_MAX_REPLACEMENT_WORK
+        );
+        let out = cleaner.transform(df.clone()).unwrap();
+        assert_eq!(
+            out.column("text").unwrap().str().unwrap().get(0),
+            Some("aaaa")
+        );
+    }
+
+    let mut tight = StringCleaner::new()
+        .columns(&["text"])
+        .replace("(a)", "$1$1")
+        .max_replacement_work(1);
+    tight.fit(df.clone()).unwrap();
+    for cleaner in restore_all::<StringCleaner>(&tight) {
+        let err = cleaner.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(
+            err.to_string()
+                .contains("max_replacement_work budget of 1.")
+        );
+    }
 }
 
 #[test]
@@ -729,4 +788,194 @@ fn builders_roundtrip() {
         .columns(&["b", "c"])
         .include_self_products(true);
     check(roundtrip(&interactions).build(), numeric_df());
+}
+
+#[test]
+fn rolling_work_roundtrips_and_defaults_for_older_state() {
+    #[derive(Serialize)]
+    struct LegacyRolling {
+        fitted: bool,
+        columns: Vec<String>,
+        window_size: usize,
+        function: RollingFn,
+    }
+    let legacy = LegacyRolling {
+        fitted: true,
+        columns: vec!["a".into()],
+        window_size: 2,
+        function: RollingFn::Sum,
+    };
+    let mut rolling = RollingAggregator::new(&["a"], 2, RollingFn::Sum).max_rolling_work(13);
+    rolling.fit(numeric_df()).unwrap();
+    for restored in restore_all::<RollingAggregator>(&rolling) {
+        // Seven complete windows of size two exceed the custom limit.
+        let err = restored.transform(numeric_df()).unwrap_err();
+        assert!(
+            err.to_string().contains("max_rolling_work budget of 13"),
+            "{err}"
+        );
+    }
+
+    for restored in restore_all::<RollingAggregator>(&legacy) {
+        let out = restored.transform(numeric_df()).unwrap();
+        assert_eq!(names(&out), ["a", "b", "c", "a_sum_2"]);
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap()["max_rolling_work"],
+            featrs::util::DEFAULT_MAX_ROLLING_WORK
+        );
+    }
+}
+
+#[test]
+fn one_hot_name_budget_roundtrips_and_defaults_for_older_state() {
+    // `string_df` emits 36 bytes of names: cat_blue, cat_green, cat_red,
+    // kind_x and kind_y.
+    check(OneHotEncoder::new().max_output_name_bytes(36), string_df());
+    let mut tight = roundtrip(&OneHotEncoder::new().max_output_name_bytes(35));
+    let err = tight.fit(string_df()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("max_output_name_bytes budget of 35"),
+        "{err}"
+    );
+
+    // State serialized before the budget existed has no such field and must
+    // restore the default budget rather than fail to load.
+    #[derive(Serialize)]
+    struct LegacyCategory {
+        column: String,
+        categories: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct LegacyOneHotEncoder {
+        fitted: bool,
+        categories: Option<Vec<LegacyCategory>>,
+        drop_first: bool,
+        handle_unknown: HandleUnknown,
+        max_output_cells: usize,
+    }
+    let legacy = LegacyOneHotEncoder {
+        fitted: true,
+        categories: Some(vec![LegacyCategory {
+            column: "kind".into(),
+            categories: vec!["x".into(), "y".into()],
+        }]),
+        drop_first: false,
+        handle_unknown: HandleUnknown::Error,
+        max_output_cells: 100_000_000,
+    };
+    for bytes in [
+        rmp_serde::to_vec_named(&legacy).unwrap(),
+        rmp_serde::to_vec(&legacy).unwrap(),
+    ] {
+        let enc: OneHotEncoder = rmp_serde::from_slice(&bytes).unwrap();
+        let out = enc.transform(string_df()).unwrap();
+        assert_eq!(names(&out), ["kind_x", "kind_y"]);
+    }
+}
+
+#[test]
+fn word_ngram_work_roundtrips_and_defaults_for_older_state() {
+    use featrs::util::DEFAULT_MAX_NGRAM_WORK;
+    use serde::Deserialize;
+    use std::collections::HashMap;
+
+    // Project fitted named state onto the pre-budget fields, in their
+    // original order for positional MessagePack. TF-IDF embeds a second
+    // vectorizer, so both layers must accept a missing trailing field.
+    #[derive(Serialize, Deserialize)]
+    struct LegacyCount {
+        fitted: bool,
+        column: Option<String>,
+        tokenizer: Tokenizer,
+        ngram_range: (usize, usize),
+        max_features: Option<usize>,
+        min_df: usize,
+        max_df: f64,
+        stop_words: Option<Vec<String>>,
+        lowercase: bool,
+        max_output_cells: usize,
+        vocabulary: Option<HashMap<String, u32>>,
+        terms: Vec<String>,
+    }
+    #[derive(Serialize, Deserialize)]
+    struct LegacyTfidf {
+        fitted: bool,
+        column: Option<String>,
+        tokenizer: Tokenizer,
+        ngram_range: (usize, usize),
+        max_features: Option<usize>,
+        min_df: usize,
+        max_df: f64,
+        stop_words: Option<Vec<String>>,
+        lowercase: bool,
+        tf_weighting: TfWeighting,
+        idf_weighting: IDFWeighting,
+        norm: NormMethod,
+        sublinear_tf: bool,
+        max_output_cells: usize,
+        count_vectorizer: Option<LegacyCount>,
+        idf: Option<Vec<f64>>,
+    }
+
+    fn check_budget<T, Legacy>(mut model: T)
+    where
+        T: Fit<DataFrame, Output = ()>
+            + Transform<DataFrame, Output = DataFrame>
+            + Serialize
+            + DeserializeOwned,
+        Legacy: Serialize + DeserializeOwned,
+    {
+        let train = frame(1, vec![str_col("text", &["a b"])]);
+        let larger = frame(1, vec![str_col("text", &["a b c"])]);
+        model.fit(train.clone()).unwrap();
+        let expected = model.transform(train.clone()).unwrap();
+        let named = rmp_serde::to_vec_named(&model).unwrap();
+        let legacy: Legacy = rmp_serde::from_slice(&named).unwrap();
+        for bytes in [named, rmp_serde::to_vec(&model).unwrap()] {
+            let mut restored: T = rmp_serde::from_slice(&bytes).unwrap();
+            assert_frames_identical(&expected, &restored.transform(train.clone()).unwrap());
+            for err in [
+                restored.transform(larger.clone()).unwrap_err(),
+                restored.fit(larger.clone()).unwrap_err(),
+            ] {
+                assert!(
+                    err.to_string().contains("max_ngram_work budget of 5"),
+                    "{err}"
+                );
+            }
+        }
+
+        for bytes in [
+            rmp_serde::to_vec_named(&legacy).unwrap(),
+            rmp_serde::to_vec(&legacy).unwrap(),
+        ] {
+            let restored: T = rmp_serde::from_slice(&bytes).unwrap();
+            assert_frames_identical(&expected, &restored.transform(larger.clone()).unwrap());
+            #[derive(Deserialize)]
+            struct Budget {
+                max_ngram_work: usize,
+                count_vectorizer: Option<Box<Budget>>,
+            }
+            let state: Budget =
+                rmp_serde::from_slice(&rmp_serde::to_vec_named(&restored).unwrap()).unwrap();
+            assert_eq!(state.max_ngram_work, DEFAULT_MAX_NGRAM_WORK);
+            if let Some(inner) = state.count_vectorizer {
+                assert_eq!(inner.max_ngram_work, DEFAULT_MAX_NGRAM_WORK);
+            }
+        }
+    }
+
+    check_budget::<_, LegacyCount>(
+        CountVectorizer::new()
+            .column("text")
+            .ngram_range(1, 2)
+            .max_ngram_work(5),
+    );
+    check_budget::<_, LegacyTfidf>(
+        TFIDFVectorizer::new()
+            .column("text")
+            .ngram_range(1, 2)
+            .max_ngram_work(5),
+    );
 }

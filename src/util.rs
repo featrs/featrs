@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use polars::prelude::{
-    ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
+    ChunkApply, ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
 };
 
 use crate::traits::{Error, Result};
@@ -83,23 +83,32 @@ pub const DEFAULT_MAX_TERMS: usize = 1_000_000;
 /// keys. Raise it with the transformer's `max_term_bytes` setter.
 pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
 
-/// The default `max_ngram_work` budget for
-/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer):
-/// the number of characters one document's n-grams may copy while `fit`
-/// enumerates them.
+/// Default per-document n-gram work budget during `fit` or `transform`.
+///
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// counts candidate characters.
+/// [`CountVectorizer`](crate::preprocessing::text::count_vectorizer::CountVectorizer)
+/// and [`TFIDFVectorizer`](crate::preprocessing::text::tfidf_vectorizer::TFIDFVectorizer)
+/// count candidate UTF-8 bytes, including joining spaces. Each occurrence
+/// counts, even when the same n-gram repeats within a document.
 ///
 /// This bounds time, not memory. Memory budgets cannot see a document that
 /// offers few distinct keys but walks a huge number of occurrences:
 /// `"a".repeat(1500)` under `ngram_range(1, 1500)` holds only 1,500 distinct
 /// terms, about 130 KB, yet reaches them through 563,625,500 characters of
 /// hashing. The transformer rejects such a document before generating its
-/// first n-gram, and raises the budget with its `max_ngram_work` setter.
+/// first n-gram. Raise the budget with the `max_ngram_work` setter.
 pub const DEFAULT_MAX_NGRAM_WORK: usize = 256 * 1024 * 1024;
+
+/// Default work limit across all columns in one rolling transform.
+/// See [`RollingAggregator::max_rolling_work`](crate::time_series::rolling::RollingAggregator::max_rolling_work)
+/// for the cost of each statistic.
+pub const DEFAULT_MAX_ROLLING_WORK: usize = 100_000_000;
 
 /// The number of pairs `(i, j)` with `i < j` among `n` items, plus the `n`
 /// pairs with `i == j` when `include_self` is set, or `None` when the count
 /// overflows `usize`.
-pub(crate) fn pair_count(n: usize, include_self: bool) -> Option<usize> {
+fn pair_count(n: usize, include_self: bool) -> Option<usize> {
     let n = n as u128;
     let pairs = if include_self {
         n * (n + 1) / 2
@@ -127,6 +136,72 @@ pub(crate) fn check_term_count(who: &str, terms: Option<usize>, max_terms: usize
              budget of {max_terms}. Reduce the generated terms."
         ))),
     }
+}
+
+/// Check both limits before formatting pair names, including for a
+/// deserialized plan that may never have passed through fit.
+pub(crate) fn check_pair_budgets(
+    who: &str,
+    columns: &[String],
+    separator: &str,
+    include_self: bool,
+    directions: usize,
+    max_terms: usize,
+) -> Result<()> {
+    if columns.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "{who}: expected at least one fitted column."
+        )));
+    }
+    check_term_count(
+        who,
+        pair_count(columns.len(), include_self).and_then(|n| n.checked_mul(directions)),
+        max_terms,
+    )?;
+    check_generated_name_bytes(
+        who,
+        pair_name_bytes(columns, separator, include_self, directions),
+    )?;
+    Ok(())
+}
+
+/// Total UTF-8 bytes for pair names, including separators and reciprocals.
+fn pair_name_bytes(
+    columns: &[String],
+    separator: &str,
+    include_self: bool,
+    directions: usize,
+) -> Option<usize> {
+    let n = columns.len();
+    let pairs = pair_count(n, include_self)?;
+    if pairs == 0 {
+        return Some(0);
+    }
+
+    // Each source name occurs once with every other name, and twice more
+    // when a self pair is included. Reciprocals repeat the entire byte cost.
+    let occurrences = n
+        .saturating_sub(1)
+        .checked_add(if include_self { 2 } else { 0 })?;
+    let source_bytes = columns
+        .iter()
+        .try_fold(0usize, |sum, name| sum.checked_add(name.len()))?;
+    source_bytes
+        .checked_mul(occurrences)?
+        .checked_add(pairs.checked_mul(separator.len())?)?
+        .checked_mul(directions)
+}
+
+/// Reject an overflowing or excessive sum of generated name lengths.
+pub(crate) fn check_generated_name_bytes(who: &str, bytes: Option<usize>) -> Result<usize> {
+    bytes
+        .filter(|&n| n <= DEFAULT_MAX_OUTPUT_NAME_BYTES)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{who}: generated names exceed the {DEFAULT_MAX_OUTPUT_NAME_BYTES}-byte budget. \
+                 Select fewer columns, reduce expansion, or shorten column names."
+            ))
+        })
 }
 
 /// Check names before appending columns because `DataFrame::with_column`
@@ -190,7 +265,94 @@ pub fn replace_f64_column<F>(
 where
     F: Fn(f64) -> f64,
 {
-    replace_f64_column_opt(df, name, who, op, move |v| Some(f(v)))
+    let ca = f64_column(df, name, who, op)?;
+    // `f` never yields a null, so map the value buffers and reuse the input's
+    // validity instead of rebuilding a nullable array element by element.
+    // Null slots hold arbitrary values that `f` also sees, but their results
+    // stay masked, and every caller's `f` is plain arithmetic that cannot
+    // panic.
+    let mapped = ca.apply_values(&f);
+    replace_column(df, name, who, op, mapped)
+}
+
+/// The named `Float64` column of `df`, with the shared not-found and dtype
+/// errors of [`replace_f64_column`] and [`replace_f64_column_opt`].
+fn f64_column<'a>(
+    df: &'a DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+) -> Result<&'a ChunkedArray<Float64Type>> {
+    let s = df
+        .column(name)
+        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
+    s.f64().map_err(|_| {
+        Error::InvalidInput(format!(
+            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
+            s.dtype()
+        ))
+    })
+}
+
+/// Replace the named column of `df` with `mapped`.
+fn replace_column(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    mapped: ChunkedArray<Float64Type>,
+) -> Result<()> {
+    df.replace(name, mapped.into_series().into()).map_err(|e| {
+        Error::Computation(format!(
+            "{who}.{op}: failed to replace column '{name}'. {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Like [`replace_f64_column`], but refuses to turn finite input into `±inf`.
+///
+/// Scalers use this in `transform`: a finite value divided by a small fitted
+/// scale can pass `f64::MAX` and come back as `±inf`. Rather than return that
+/// silently, this returns `Error::InvalidInput` naming the column and the
+/// first offending value, and leaves `df` unchanged. Non-finite input (NaN,
+/// `±inf`) still passes through as before, and so does a NaN result (for
+/// example from parameters fitted on `±inf` input, which is the input policy's
+/// concern rather than an overflow); nulls stay null.
+pub(crate) fn replace_f64_column_finite<F>(
+    df: &mut DataFrame,
+    name: &str,
+    who: &str,
+    op: &str,
+    f: F,
+) -> Result<()>
+where
+    F: Fn(f64) -> f64,
+{
+    let ca = f64_column(df, name, who, op)?;
+    // Map the value buffers as `replace_f64_column` does (#628), then scan
+    // input and output slices together. Null slots hold arbitrary values, so
+    // a hit is confirmed against the validity bitmap before it is reported.
+    let mapped = ca.apply_values(&f);
+    for (input, output) in ca.downcast_iter().zip(mapped.downcast_iter()) {
+        let (vals, outs) = (input.values().as_slice(), output.values().as_slice());
+        let overflowed = |(v, r): (&f64, &f64)| r.is_infinite() && v.is_finite();
+        // Branchless over the output alone, so it vectorizes; an infinite
+        // output is rare and only then are the inputs and validity read.
+        if !outs.iter().fold(false, |acc, r| acc | r.is_infinite()) {
+            continue;
+        }
+        for (i, (v, r)) in vals.iter().zip(outs).enumerate() {
+            if overflowed((v, r)) && input.validity().is_none_or(|bits| bits.get_bit(i)) {
+                return Err(Error::InvalidInput(format!(
+                    "{who}.{op}: column '{name}': finite value {v:e} becomes {r} \
+                     when scaled with the fitted parameters (the result is outside \
+                     the f64 range)"
+                )));
+            }
+        }
+    }
+    replace_column(df, name, who, op, mapped)
 }
 
 /// Apply a per-element optional f64 transform to a single named column of `df`,
@@ -211,22 +373,9 @@ pub fn replace_f64_column_opt<F>(
 where
     F: Fn(f64) -> Option<f64>,
 {
-    let s = df
-        .column(name)
-        .map_err(|_| Error::InvalidInput(format!("{who}.{op}: column '{name}' not found")))?;
-    let ca = s.f64().map_err(|_| {
-        Error::InvalidInput(format!(
-            "{who}.{op}: column '{name}' has dtype {}; expected Float64",
-            s.dtype()
-        ))
-    })?;
+    let ca = f64_column(df, name, who, op)?;
     let mapped: ChunkedArray<Float64Type> = ca.iter().map(|opt| opt.and_then(&f)).collect();
-    df.replace(name, mapped.into_series().into()).map_err(|e| {
-        Error::Computation(format!(
-            "{who}.{op}: failed to replace column '{name}'. {e}"
-        ))
-    })?;
-    Ok(())
+    replace_column(df, name, who, op, mapped)
 }
 
 /// Raise every non-null `f64` element of `s` to the integer power `exp`.
@@ -244,6 +393,145 @@ pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
     let result: ChunkedArray<Float64Type> =
         ca.iter().map(|opt| opt.map(|v| v.powf(exp_f64))).collect();
     Ok(result.into_series())
+}
+
+/// Return `Error::InvalidInput` when a generated term is not finite at a row
+/// where every factor it was computed from is finite: the power or product
+/// overflowed `f64` (#554).
+///
+/// `term` is the computed column and `factors` the input columns it came
+/// from; `who` names the transformer and `term_name` the generated column.
+/// The common case costs one branch-free pass over the term's value buffer.
+/// When that pass finds a non-finite value, rows are ruled out on the raw
+/// value buffers, chunk by chunk, and only a candidate row is checked
+/// against the validity masks, so NaN or inf input that the term carries
+/// through stays cheap.
+/// Nulls, and non-finite input that the term carries through, are left as
+/// they are.
+pub(crate) fn check_term_finite(
+    term: &Series,
+    factors: &[&Series],
+    who: &str,
+    term_name: &str,
+) -> Result<()> {
+    let ca = term.f64().map_err(|e| {
+        Error::Computation(format!(
+            "{who}: expected an f64 term for '{term_name}'. {e}"
+        ))
+    })?;
+    // A value is not finite when its exponent bits are all ones; adding one
+    // to that exponent carries into the sign bit. Integer-only, so it
+    // vectorizes on every target.
+    const EXP: u64 = 0x7ff0_0000_0000_0000;
+    let any_non_finite = ca.downcast_iter().any(|arr| {
+        let carry = arr
+            .values()
+            .as_slice()
+            .iter()
+            .fold(0u64, |acc, v| acc | ((v.to_bits() & EXP) + (1 << 52)));
+        carry >> 63 != 0
+    });
+    if !any_non_finite {
+        return Ok(());
+    }
+    let factor_cas = factors
+        .iter()
+        .map(|f| {
+            f.f64().map_err(|e| {
+                Error::Computation(format!(
+                    "{who}: expected f64 series for column '{}'. {e}",
+                    f.name()
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let hit = first_overflow_row(ca, &factor_cas);
+    let Some(row) = hit else { return Ok(()) };
+    let value = ca.get(row).unwrap_or(f64::NAN);
+    let mut named: Vec<String> = Vec::with_capacity(factors.len());
+    for (f, fca) in factors.iter().zip(&factor_cas) {
+        let entry = format!("'{}' = {:e}", f.name(), fca.get(row).unwrap_or(f64::NAN));
+        if !named.contains(&entry) {
+            named.push(entry);
+        }
+    }
+    Err(Error::InvalidInput(format!(
+        "{who}.transform: term '{term_name}' overflows at row {row}: \
+         finite input ({}) gives {value}, which is outside the f64 range. \
+         Scale the input columns down before generating features.",
+        named.join(", ")
+    )))
+}
+
+/// The first row where `term` is not finite while every factor is finite,
+/// with the term and all factors non-null.
+///
+/// Walks the arrays in segments where no chunk boundary falls, so each
+/// segment compares plain value slices; a row is checked against the
+/// validity masks only when its raw values already match. Chunk boundaries
+/// may differ between the term and the factors (a frame concatenated
+/// without rechunking).
+fn first_overflow_row(
+    term: &ChunkedArray<Float64Type>,
+    factors: &[&ChunkedArray<Float64Type>],
+) -> Option<usize> {
+    struct Cursor<'a> {
+        chunks: Vec<&'a [f64]>,
+        chunk: usize,
+        offset: usize,
+    }
+    impl<'a> Cursor<'a> {
+        fn new(ca: &'a ChunkedArray<Float64Type>) -> Self {
+            let chunks = ca.downcast_iter().map(|a| a.values().as_slice()).collect();
+            Cursor {
+                chunks,
+                chunk: 0,
+                offset: 0,
+            }
+        }
+        /// The rest of the current chunk, skipping empty chunks.
+        fn rest(&mut self) -> &'a [f64] {
+            while self.chunk < self.chunks.len() && self.offset == self.chunks[self.chunk].len() {
+                self.chunk += 1;
+                self.offset = 0;
+            }
+            self.chunks
+                .get(self.chunk)
+                .map_or(&[], |c| &c[self.offset..])
+        }
+    }
+    if factors.iter().any(|f| f.len() != term.len()) {
+        return None;
+    }
+    let mut cursors: Vec<Cursor> = std::iter::once(term)
+        .chain(factors.iter().copied())
+        .map(Cursor::new)
+        .collect();
+    let mut slices: Vec<&[f64]> = Vec::with_capacity(cursors.len());
+    let mut row = 0;
+    while row < term.len() {
+        slices.clear();
+        slices.extend(cursors.iter_mut().map(Cursor::rest));
+        let seg = slices.iter().map(|s| s.len()).min().unwrap_or(0);
+        if seg == 0 {
+            return None;
+        }
+        let (t, fs) = slices.split_first()?;
+        let found = (0..seg).find(|&i| {
+            !t[i].is_finite()
+                && fs.iter().all(|f| f[i].is_finite())
+                && term.get(row + i).is_some()
+                && factors.iter().all(|f| f.get(row + i).is_some())
+        });
+        if let Some(i) = found {
+            return Some(row + i);
+        }
+        for c in &mut cursors {
+            c.offset += seg;
+        }
+        row += seg;
+    }
+    None
 }
 
 /// Element-wise product of two `f64` series.
@@ -296,8 +584,16 @@ pub(crate) fn series_mul(a: &Series, b: &Series, who: &str) -> Result<Series> {
 /// `who` names the calling transformer for error context. The returned
 /// series has no name set yet (callers typically rename it). If either
 /// input is null at a given row, the output is null at that row; NaN
-/// values are propagated by the underlying `f64` division.
-pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Result<Series> {
+/// values are propagated by the underlying `f64` division. A quotient of
+/// finite inputs with a nonzero adjusted divisor returns an error if it
+/// overflows. `output_name` identifies the generated column in that error.
+pub(crate) fn series_div(
+    a: &Series,
+    b: &Series,
+    epsilon: f64,
+    who: &str,
+    output_name: &str,
+) -> Result<Series> {
     let ca_a = a.f64().map_err(|e| {
         Error::InvalidInput(format!(
             "{who}: expected f64 series for column '{}'. {e}",
@@ -313,22 +609,30 @@ pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Res
     let result: ChunkedArray<Float64Type> = ca_a
         .iter()
         .zip(ca_b.iter())
-        .map(|(opt_a, opt_b)| match (opt_a, opt_b) {
+        .enumerate()
+        .map(|(row, (opt_a, opt_b))| match (opt_a, opt_b) {
             (Some(va), Some(vb)) => {
                 let denom = vb + epsilon.copysign(vb);
-                if denom.is_finite() || !vb.is_finite() || !va.is_finite() || epsilon == 0.0 {
-                    Some(va / denom)
-                } else {
-                    // denom overflowed to +/-inf, but both operands are finite and
-                    // epsilon is non-zero: the ratio itself may still be representable.
-                    // Rewrite a/(b + s*e) as (a/b)/(1 + s*e/b) to avoid the overflow.
-                    let sign_eps = epsilon.copysign(vb);
-                    Some((va / vb) / (1.0 + sign_eps / vb))
+                let quotient =
+                    if denom.is_finite() || !vb.is_finite() || !va.is_finite() || epsilon == 0.0 {
+                        va / denom
+                    } else {
+                        // denom overflowed to +/-inf, but both operands are finite and
+                        // epsilon is non-zero: the ratio itself may still be representable.
+                        // Rewrite a/(b + s*e) as (a/b)/(1 + s*e/b) to avoid the overflow.
+                        let sign_eps = epsilon.copysign(vb);
+                        (va / vb) / (1.0 + sign_eps / vb)
+                    };
+                if quotient.is_infinite() && va.is_finite() && vb.is_finite() && denom != 0.0 {
+                    return Err(Error::Computation(format!(
+                        "{who}.transform: ratio column '{output_name}' overflowed at row {row}."
+                    )));
                 }
+                Ok(Some(quotient))
             }
-            _ => None,
+            _ => Ok(None),
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(result.into_series())
 }
 
@@ -343,6 +647,27 @@ pub(crate) fn series_div(a: &Series, b: &Series, epsilon: f64, who: &str) -> Res
 /// anything is allocated. Raise it with each transformer's `max_output_cells`
 /// setter.
 pub const DEFAULT_MAX_OUTPUT_CELLS: usize = 100_000_000;
+
+/// Generated column names may total up to 256 MiB of UTF-8 text by default.
+/// This limit is fixed for interaction, ratio, and polynomial features.
+/// Intermediate copies and collection overhead can increase peak memory use.
+///
+/// [`OneHotEncoder`](crate::preprocessing::encoder::OneHotEncoder) uses this
+/// as its default `max_output_name_bytes` budget.
+///
+/// One-hot output names are `{column}_{category}` strings, one per emitted
+/// column, so a few long categories or many short ones can demand gigabytes of
+/// names before a single cell is written, independently of the
+/// [`DEFAULT_MAX_OUTPUT_CELLS`] budget on the values. The encoder sums the
+/// UTF-8 bytes of every name it would emit during `fit`, `transform`, and
+/// feature-name projection, and rejects a plan over budget with an
+/// [`Error::InvalidInput`] before allocating any name. Raise it with the
+/// encoder's `max_output_name_bytes` setter.
+pub const DEFAULT_MAX_OUTPUT_NAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default limit on UTF-8 bytes added by regex replacements in one
+/// [`StringCleaner`](crate::StringCleaner) transform (256 MiB).
+pub const DEFAULT_MAX_REPLACEMENT_WORK: usize = 256 * 1024 * 1024;
 
 /// Reject a dense output of `rows` by `features` cells that exceeds
 /// `max_cells`, before the caller allocates it.
@@ -372,10 +697,70 @@ pub(crate) fn check_output_cells(
     }
 }
 
+/// Exercise all three entry points, simulating a previously fitted model
+/// that was loaded without running the current fit checks.
+#[cfg(test)]
+pub(crate) fn assert_generated_name_budget<T>(
+    mut transformer: T,
+    set_fitted: impl FnOnce(&mut T, Vec<String>),
+) where
+    T: crate::traits::Fit<DataFrame, Output = ()>
+        + crate::traits::Transform<DataFrame, Output = DataFrame>
+        + crate::traits::FeatureNamesOut,
+{
+    use polars::prelude::{Column, NamedFrom};
+
+    // About 1 MiB of input names, but 32,640 pairs of over 8 KiB each.
+    let prefix = "é".repeat(2100);
+    let names: Vec<_> = (0..256).map(|i| format!("{prefix}{i:03}")).collect();
+    let columns = names
+        .iter()
+        .map(|name| Column::from(Series::new(name.as_str().into(), [1.0_f64])))
+        .collect();
+    let df = DataFrame::new(1, columns).unwrap();
+    let assert_over_budget = |err: Error| {
+        assert!(matches!(err, Error::InvalidInput(msg) if msg.contains("generated names exceed")));
+    };
+    assert_over_budget(transformer.fit(df.clone()).unwrap_err());
+    set_fitted(&mut transformer, names.clone());
+    assert_over_budget(transformer.feature_names_out(&names).unwrap_err());
+    assert_over_budget(transformer.transform(df).unwrap_err());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use polars::prelude::{Column, NamedFrom};
+
+    #[test]
+    fn pair_budgets_reject_empty_plans_but_allow_a_single_column() {
+        assert!(matches!(
+            check_pair_budgets("Test", &[], "_x_", false, 1, 0),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(check_pair_budgets("Test", &["a".into()], "_x_", false, 1, 0).is_ok());
+    }
+
+    #[test]
+    fn pair_name_bytes_counts_utf8_separators_self_pairs_and_reciprocals() {
+        let names = ["é".into(), "abc".into(), "".into()];
+        assert_eq!(pair_name_bytes(&names, "_x_", false, 1), Some(19));
+        assert_eq!(pair_name_bytes(&names, "_x_", true, 1), Some(38));
+        assert_eq!(pair_name_bytes(&names, "_div_", false, 2), Some(50));
+        assert_eq!(pair_name_bytes(&names[..1], "_x_", false, 1), Some(0));
+        assert_eq!(pair_name_bytes(&names, "_x_", false, usize::MAX), None);
+    }
+
+    #[test]
+    fn generated_name_byte_budget_rejects_excess_and_overflow() {
+        assert!(check_generated_name_bytes("Test", Some(DEFAULT_MAX_OUTPUT_NAME_BYTES)).is_ok());
+        for bytes in [Some(DEFAULT_MAX_OUTPUT_NAME_BYTES + 1), None] {
+            assert!(matches!(
+                check_generated_name_bytes("Test", bytes),
+                Err(Error::InvalidInput(msg)) if msg.contains("generated names exceed")
+            ));
+        }
+    }
 
     #[test]
     fn test_pair_count_matches_enumeration_and_detects_overflow() {

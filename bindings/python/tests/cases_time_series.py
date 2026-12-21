@@ -43,7 +43,7 @@ CASES = [
     Case("Lagger", featrs.Lagger, _X, expected_failed_checks=_ORDER),
     Case(
         "Lagger-columns",
-        lambda: featrs.Lagger(columns=["sales"], periods=(1, 24, -1)),
+        lambda: featrs.Lagger(columns=["sales"], periods=(1, 24, 7)),
         _X,
         numpy_ok=False,
         skip_check_estimator=_NAMED,
@@ -56,7 +56,9 @@ CASES = [
     ),
     Case(
         "RollingAggregator-std",
-        lambda: featrs.RollingAggregator(window=6, function="std", columns=["sales"]),
+        lambda: featrs.RollingAggregator(
+            window=6, function="std", columns=["sales"], max_rolling_work=300
+        ),
         _X,
         numpy_ok=False,
         skip_check_estimator=_NAMED,

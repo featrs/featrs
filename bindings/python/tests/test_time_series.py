@@ -45,7 +45,7 @@ def test_time_series_transformers_are_not_row_independent() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("periods", [1, 3, -2, (1, 7, -1)])
+@pytest.mark.parametrize("periods", [1, 3, (1, 7, 2)])
 def test_lagger_matches_pandas_shift(periods, series) -> None:
     s = pd.Series(series)
     est = featrs.Lagger(columns=["v"], periods=periods)
@@ -74,6 +74,10 @@ def test_lagger_numpy_input() -> None:
 @pytest.mark.parametrize(
     ("params", "match"),
     [
+        ({"periods": 0}, "period must be >= 1, got 0"),
+        ({"periods": -2}, "period must be >= 1, got -2"),
+        ({"periods": (1, 7, -1)}, "period must be >= 1, got -1"),
+        ({"periods": (1, 0)}, "period must be >= 1, got 0"),
         ({"periods": (1, 1)}, "unique"),
         ({"periods": ()}, "at least one lag"),
         ({"columns": []}, "at least one column"),
@@ -110,6 +114,33 @@ def test_rolling_missing_values_match_pandas(function, series, rng) -> None:
     roll = pd.Series(x).rolling(4)
     theirs = roll.std(ddof=0) if function == "std" else getattr(roll, function)()
     np.testing.assert_allclose(out, theirs.to_numpy(), rtol=1e-9, atol=1e-9)
+
+
+def test_rolling_work_shared_across_columns() -> None:
+    df = pl.DataFrame({"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0]})
+    est = featrs.RollingAggregator(window=2, max_rolling_work=8)
+    assert est.fit_transform(df).shape == (3, 4)
+    est.set_params(max_rolling_work=7).fit(df)
+    with pytest.raises(InvalidInputError, match="max_rolling_work budget of 7"):
+        est.transform(df)
+
+
+@pytest.mark.parametrize("function", ["min", "max"])
+def test_rolling_extreme_fold_budget(function) -> None:
+    est = featrs.RollingAggregator(window=2, function=function, max_rolling_work=3)
+    assert est.fit_transform(pl.DataFrame({"x": [1.0, 2.0, 3.0]})).shape == (3, 2)
+    with pytest.raises(InvalidInputError, match="max_rolling_work"):
+        est.transform(pl.DataFrame({"x": [np.nan, np.nan, np.nan]}))
+
+
+def test_legacy_rolling_params() -> None:
+    cls = featrs.RollingAggregator
+    state = cls(window=2).__getstate__()
+    del state["max_rolling_work"]
+    restored = cls.__new__(cls)
+    restored.__setstate__(state)
+    assert restored.get_params()["max_rolling_work"] is None
+    assert restored.fit_transform(pl.DataFrame({"x": [1.0, 2.0]})).shape == (2, 2)
 
 
 def test_rolling_polars_nan_is_a_value() -> None:
@@ -160,6 +191,8 @@ def test_aggregators_require_float_columns() -> None:
     [
         (featrs.RollingAggregator(window=1), "window must be >= 2"),
         (featrs.RollingAggregator(window=-3), "negative"),
+        (featrs.RollingAggregator(window=2, max_rolling_work=0), "max_rolling_work must be >= 1"),
+        (featrs.RollingAggregator(window=2, max_rolling_work=-1), "negative"),
         (featrs.RollingAggregator(window=3, function="median"), "function must be one of"),  # type: ignore[arg-type]
         (featrs.ExpandingAggregator(min_periods=0), "min_periods must be >= 1"),
         (featrs.ExpandingAggregator(function="var"), "function must be one of"),  # type: ignore[arg-type]
@@ -247,7 +280,15 @@ def test_ewm_invalid_params(params, match) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("periods", [1, 3, -1])
+@pytest.mark.parametrize("periods", [-1, 0])
+@pytest.mark.parametrize("pct_change", [False, True])
+def test_difference_rejects_non_positive_periods(periods, pct_change) -> None:
+    est = featrs.Difference(periods=periods, pct_change=pct_change)
+    with pytest.raises(InvalidParameterError, match=f"period must be >= 1, got {periods}"):
+        est.fit_transform(pl.DataFrame({"v": [1.0, 2.0]}))
+
+
+@pytest.mark.parametrize("periods", [1, 3])
 @pytest.mark.parametrize("pct_change", [False, True])
 def test_difference_matches_pandas(periods, pct_change, series) -> None:
     est = featrs.Difference(periods=periods, pct_change=pct_change)
@@ -378,7 +419,7 @@ _values = st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infini
 @settings(max_examples=60, deadline=None)
 @given(
     arrays(np.float64, st.integers(1, 40), elements=_values),
-    st.lists(st.integers(-10, 10), min_size=1, max_size=4, unique=True),
+    st.lists(st.integers(1, 10), min_size=1, max_size=4, unique=True),
 )
 def test_property_lag_k_shifts_by_k(x: np.ndarray, lags: list[int]) -> None:
     out = featrs.Lagger(periods=lags).fit_transform(pl.DataFrame({"v": x}))

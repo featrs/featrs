@@ -503,6 +503,10 @@ class StringCleaner(_ColumnSelection):
         literal dollar. An invalid pattern or a reference to a group the
         pattern does not define raises
         :class:`~featrs.exceptions.InvalidParameterError` at ``fit``.
+    max_replacement_work : int or None, default=None
+        Limit the total UTF-8 bytes added by regex replacements per transform.
+        Each match counts only its positive growth across all rules, rows and
+        selected columns. Zero forbids growth. ``None`` uses 256 MiB.
 
     Notes
     -----
@@ -511,6 +515,8 @@ class StringCleaner(_ColumnSelection):
     """
 
     _native_name = "StringCleaner"
+    # Older pickles lack this instance attribute.
+    max_replacement_work: int | None = None
 
     def __init__(
         self,
@@ -520,12 +526,14 @@ class StringCleaner(_ColumnSelection):
         collapse_internal_ws: bool = False,
         case_style: Literal["original", "lower", "upper", "title", "camel"] = "original",
         replacements: Sequence[tuple[str, str]] = (),
+        max_replacement_work: int | None = None,
     ) -> None:
         self.columns = columns
         self.trim = trim
         self.collapse_internal_ws = collapse_internal_ws
         self.case_style = case_style
         self.replacements = replacements
+        self.max_replacement_work = max_replacement_work
 
     def _native_params(self) -> dict[str, Any]:
         if isinstance(self.replacements, str):
@@ -544,4 +552,5 @@ class StringCleaner(_ColumnSelection):
             "collapse_internal_ws": self.collapse_internal_ws,
             "case_style": self.case_style,
             "replacements": pairs,
+            "max_replacement_work": self.max_replacement_work,
         }

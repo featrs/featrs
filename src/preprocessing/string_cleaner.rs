@@ -5,12 +5,15 @@
 //! whitespace, normalize case, then apply regular-expression replacements in
 //! declaration order. Non-selected columns and null values are preserved.
 
+use std::ops::Range;
+
 use polars::prelude::*;
-use regex::Regex;
+use regex::{Captures, Match, Regex};
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::DEFAULT_MAX_REPLACEMENT_WORK;
 
 /// Case normalization applied to each non-null string.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,7 +50,96 @@ pub struct StringReplacement {
 #[derive(Clone, Debug)]
 struct CompiledReplacement {
     regex: Regex,
-    replacement: String,
+    template: String,
+    parts: Vec<ReplacementPart>,
+    needs_captures: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ReplacementPart {
+    Literal(Range<usize>),
+    Capture { index: usize, copies: usize },
+}
+
+struct ReplacementBudget {
+    limit: usize,
+    remaining: usize,
+}
+
+impl ReplacementBudget {
+    fn charge_growth(&mut self, matched: usize, expanded: Option<usize>) -> Result<()> {
+        self.remaining = expanded
+            .and_then(|len| self.remaining.checked_sub(len.saturating_sub(matched)))
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "StringCleaner.transform exceeded the max_replacement_work budget of {}. \
+                     Use fewer replacement rules, transform smaller batches, or raise the budget \
+                     with .max_replacement_work(n).",
+                    self.limit
+                ))
+            })?;
+        Ok(())
+    }
+}
+
+impl CompiledReplacement {
+    fn apply(&self, value: &str, budget: &mut ReplacementBudget) -> Result<Option<String>> {
+        if self.needs_captures {
+            self.replace_matches(
+                value,
+                self.regex.captures_iter(value).filter_map(|captures| {
+                    // A capture set always includes the overall match at index zero.
+                    captures.get(0).map(|matched| (matched, Some(captures)))
+                }),
+                budget,
+            )
+        } else {
+            self.replace_matches(
+                value,
+                self.regex.find_iter(value).map(|m| (m, None)),
+                budget,
+            )
+        }
+    }
+
+    // None means no match: keep the existing value without allocating a copy.
+    fn replace_matches<'h>(
+        &self,
+        value: &'h str,
+        matches: impl Iterator<Item = (Match<'h>, Option<Captures<'h>>)>,
+        budget: &mut ReplacementBudget,
+    ) -> Result<Option<String>> {
+        let mut output = None;
+        let mut end = 0;
+        for (matched, captures) in matches {
+            // Resolve borrowed slices twice so we can check the entire expansion
+            // before writing it, without allocating a temporary string per match.
+            let parts = self.parts.iter().filter_map(|part| match part {
+                ReplacementPart::Literal(range) => Some((&self.template[range.clone()], 1)),
+                ReplacementPart::Capture { index, copies } => {
+                    let group = captures.as_ref()?.get(*index)?;
+                    (!group.is_empty()).then_some((group.as_str(), *copies))
+                }
+            });
+            let expanded = parts.clone().try_fold(0usize, |len, (text, copies)| {
+                len.checked_add(text.len().checked_mul(copies)?)
+            });
+            budget.charge_growth(matched.len(), expanded)?;
+
+            let output = output.get_or_insert_with(String::new);
+            output.push_str(&value[end..matched.start()]);
+            for (text, copies) in parts {
+                for _ in 0..copies {
+                    output.push_str(text);
+                }
+            }
+            end = matched.end();
+        }
+        if let Some(output) = &mut output {
+            output.push_str(&value[end..]);
+        }
+        Ok(output)
+    }
 }
 
 /// Normalize values in selected `String` columns.
@@ -55,6 +147,8 @@ struct CompiledReplacement {
 /// Operations run in this order: trim, collapse internal whitespace, case
 /// normalization, then configured regex replacements in declaration order.
 /// Regexes are validated and compiled once during [`fit`](Fit::fit).
+/// [`transform`](Transform::transform) returns [`Error::InvalidInput`] if
+/// replacements exceed the shared [work budget](Self::max_replacement_work).
 ///
 /// # Example
 ///
@@ -92,6 +186,7 @@ pub struct StringCleaner {
     collapse_ws_regex: Option<Regex>,
     #[cfg_attr(feature = "serde", serde(skip))]
     compiled_replacements: Vec<CompiledReplacement>,
+    max_replacement_work: usize,
 }
 
 /// The serialized fields of a [`StringCleaner`]: everything but the compiled
@@ -106,6 +201,13 @@ struct StringCleanerState {
     collapse_internal_ws: bool,
     case_style: CaseStyle,
     replacements: Vec<StringReplacement>,
+    #[serde(default = "default_max_replacement_work")]
+    max_replacement_work: usize,
+}
+
+#[cfg(feature = "serde")]
+fn default_max_replacement_work() -> usize {
+    DEFAULT_MAX_REPLACEMENT_WORK
 }
 
 #[cfg(feature = "serde")]
@@ -120,6 +222,7 @@ impl TryFrom<StringCleanerState> for StringCleaner {
             collapse_internal_ws: state.collapse_internal_ws,
             case_style: state.case_style,
             replacements: state.replacements,
+            max_replacement_work: state.max_replacement_work,
             collapse_ws_regex: None,
             compiled_replacements: Vec::new(),
         };
@@ -145,6 +248,7 @@ impl StringCleaner {
             replacements: Vec::new(),
             collapse_ws_regex: None,
             compiled_replacements: Vec::new(),
+            max_replacement_work: DEFAULT_MAX_REPLACEMENT_WORK,
         }
     }
 
@@ -201,6 +305,19 @@ impl StringCleaner {
         self
     }
 
+    /// Limit the UTF-8 bytes added by regex replacements per transform.
+    ///
+    /// The default is [`DEFAULT_MAX_REPLACEMENT_WORK`] (256 MiB). Each match
+    /// spends only the bytes by which its expansion exceeds the matched text.
+    /// Unmatched text is free and shorter replacements do not refund earlier
+    /// growth. All rules, rows and selected columns share the limit. Set it
+    /// to zero to forbid growth. Changing this setting requires refitting.
+    pub fn max_replacement_work(mut self, limit: usize) -> Self {
+        self.invalidate_fit();
+        self.max_replacement_work = limit;
+        self
+    }
+
     fn invalidate_fit(&mut self) {
         self.fitted = false;
         self.collapse_ws_regex = None;
@@ -230,10 +347,15 @@ impl StringCleaner {
                     replacement.pattern, error
                 ))
             })?;
-            validate_replacement(&regex, &replacement.pattern, &replacement.replacement)?;
+            let parts = compile_template(&regex, &replacement.pattern, &replacement.replacement)?;
+            let needs_captures = parts
+                .iter()
+                .any(|part| matches!(part, ReplacementPart::Capture { .. }));
             compiled.push(CompiledReplacement {
                 regex,
-                replacement: replacement.replacement.clone(),
+                template: replacement.replacement.clone(),
+                parts,
+                needs_captures,
             });
         }
 
@@ -241,7 +363,7 @@ impl StringCleaner {
         Ok(())
     }
 
-    fn clean_value(&self, value: &str) -> String {
+    fn clean_value(&self, value: &str, budget: &mut ReplacementBudget) -> Result<String> {
         let value = if self.trim { value.trim() } else { value };
         let mut cleaned = match &self.collapse_ws_regex {
             Some(regex) => collapse_internal_whitespace(value, regex),
@@ -257,13 +379,12 @@ impl StringCleaner {
         };
 
         for replacement in &self.compiled_replacements {
-            cleaned = replacement
-                .regex
-                .replace_all(&cleaned, replacement.replacement.as_str())
-                .into_owned();
+            if let Some(output) = replacement.apply(&cleaned, budget)? {
+                cleaned = output;
+            }
         }
 
-        cleaned
+        Ok(cleaned)
     }
 }
 
@@ -307,15 +428,21 @@ fn title_case(value: &str, separator: &str) -> String {
         .join(separator)
 }
 
-/// Reject replacement templates whose capture references cannot be expanded.
+/// Compile replacement templates, rejecting references that cannot be expanded.
 ///
 /// The `regex` crate expands an unknown reference to the empty string, which
 /// silently blanks every matched value. Fit is the documented validation
 /// point, so each `$index`, `$name` and `${...}` reference is checked against
 /// the compiled pattern before it can be used by `transform`.
-fn validate_replacement(regex: &Regex, pattern: &str, replacement: &str) -> Result<()> {
+fn compile_template(
+    regex: &Regex,
+    pattern: &str,
+    replacement: &str,
+) -> Result<Vec<ReplacementPart>> {
     let bytes = replacement.as_bytes();
     let mut index = 0;
+    let mut literal_start = 0;
+    let mut parts = Vec::new();
     // Once a `${` has no closing brace, no later `${` can have one either.
     // Remember the failed search so a replacement full of unclosed braces
     // stays linear instead of rescanning the remaining template each time.
@@ -326,7 +453,9 @@ fn validate_replacement(regex: &Regex, pattern: &str, replacement: &str) -> Resu
             continue;
         }
         if bytes.get(index + 1) == Some(&b'$') {
+            parts.push(ReplacementPart::Literal(literal_start..index + 1));
             index += 2;
+            literal_start = index;
             continue;
         }
 
@@ -360,19 +489,16 @@ fn validate_replacement(regex: &Regex, pattern: &str, replacement: &str) -> Resu
             }
             (&replacement[reference_start..end], end)
         };
-        index = next;
-
         // The `regex` crate parses a reference as a group index first and
         // falls back to a capture name, so numeric forms that its integer
         // parser accepts (such as `${+1}`) are valid when the index exists.
-        let resolves = match reference.parse::<usize>() {
-            Ok(number) => number < regex.captures_len(),
+        let capture = match reference.parse::<usize>() {
+            Ok(number) => (number < regex.captures_len()).then_some(number),
             Err(_) => regex
                 .capture_names()
-                .flatten()
-                .any(|name| name == reference),
+                .position(|name| name == Some(reference)),
         };
-        if !resolves {
+        let Some(capture) = capture else {
             return Err(Error::InvalidInput(format!(
                 "StringCleaner.fit: replacement '{replacement}' for pattern '{pattern}' \
                  references capture '{reference}', which the pattern does not define. \
@@ -380,9 +506,28 @@ fn validate_replacement(regex: &Regex, pattern: &str, replacement: &str) -> Resu
                  a literal dollar sign with '$$'.",
                 regex.captures_len()
             )));
+        };
+        if literal_start < index {
+            parts.push(ReplacementPart::Literal(literal_start..index));
         }
+        // Fold runs such as $0$0... so empty captures take constant time
+        // per run even when the template repeats them thousands of times.
+        match parts.last_mut() {
+            Some(ReplacementPart::Capture { index, copies }) if *index == capture => {
+                *copies += 1;
+            }
+            _ => parts.push(ReplacementPart::Capture {
+                index: capture,
+                copies: 1,
+            }),
+        }
+        index = next;
+        literal_start = next;
     }
-    Ok(())
+    if literal_start < replacement.len() {
+        parts.push(ReplacementPart::Literal(literal_start..replacement.len()));
+    }
+    Ok(parts)
 }
 
 impl Fit<DataFrame> for StringCleaner {
@@ -438,6 +583,10 @@ impl Transform<DataFrame> for StringCleaner {
             ));
         }
 
+        let mut budget = ReplacementBudget {
+            limit: self.max_replacement_work,
+            remaining: self.max_replacement_work,
+        };
         let mut output = x;
         for name in &self.columns {
             let column = output.column(name.as_str()).map_err(|error| {
@@ -453,13 +602,16 @@ impl Transform<DataFrame> for StringCleaner {
                 ))
             })?;
 
-            let mut cleaned: StringChunked = strings
-                .iter()
-                .map(|value| value.map(|value| self.clean_value(value)))
-                .collect();
-            cleaned.rename(name.as_str().into());
+            let mut cleaned = StringChunkedBuilder::new(name.as_str().into(), strings.len());
+            for value in strings.iter() {
+                cleaned.append_option(
+                    value
+                        .map(|value| self.clean_value(value, &mut budget))
+                        .transpose()?,
+                );
+            }
             output
-                .with_column(Column::from(cleaned.into_series()))
+                .with_column(Column::from(cleaned.finish().into_series()))
                 .map_err(|error| {
                     Error::Computation(format!(
                         "StringCleaner.transform: could not replace column '{name}'. {error}"
@@ -768,6 +920,139 @@ mod tests {
         assert_eq!(
             values(&cleaner.transform(df).unwrap()),
             vec![Some("aa".into()), Some("b".into()), Some("c".into())]
+        );
+    }
+
+    #[test]
+    fn test_replacement_budget_checks_expanded_utf8_bytes() {
+        let df = frame(&[Some("é")]);
+        // Doubling a two-byte capture adds exactly two UTF-8 bytes.
+        let mut cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .replace("(é)", "$1$1")
+            .max_replacement_work(2);
+        cleaner.fit(df.clone()).unwrap();
+
+        assert_eq!(
+            values(&cleaner.transform(df.clone()).unwrap()),
+            vec![Some("éé".into())]
+        );
+        let mut tight = cleaner.max_replacement_work(1);
+        assert!(matches!(
+            tight.transform(df.clone()),
+            Err(Error::NotFitted(_))
+        ));
+        tight.fit(df.clone()).unwrap();
+        let error = tight.transform(df).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        assert!(error.to_string().contains("max_replacement_work"));
+    }
+
+    #[test]
+    fn test_replacement_budget_is_shared_by_rules_rows_and_columns() {
+        let first = Column::from(Series::new("first".into(), [Some("a"), Some("a")]));
+        let second = Column::from(Series::new("second".into(), [None, Some("a")]));
+        let df = DataFrame::new(2, vec![first, second]).unwrap();
+        // Each non-null value grows by one byte in each rule.
+        let mut cleaner = StringCleaner::new()
+            .columns(&["first", "second"])
+            .replace("a", "ab")
+            .replace("b", "bc")
+            .max_replacement_work(6);
+        cleaner.fit(df.clone()).unwrap();
+
+        for _ in 0..2 {
+            let cleaned = cleaner.transform(df.clone()).unwrap();
+            let second = cleaned.column("second").unwrap().str().unwrap();
+            assert_eq!(second.get(0), None);
+            assert_eq!(second.get(1), Some("abc"));
+        }
+        let mut tight = cleaner.max_replacement_work(5);
+        tight.fit(df.clone()).unwrap();
+        let error = tight.transform(df).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        assert!(error.to_string().contains("max_replacement_work"));
+    }
+
+    #[test]
+    fn test_replacement_budget_ignores_unmatched_text_and_non_growing_matches() {
+        let input = "a".repeat(4096);
+        let df = frame(&[Some(&input)]);
+        let mut cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .replace("y", "z")
+            .replace("a", "b")
+            .replace("^b", "")
+            .max_replacement_work(0);
+        cleaner.fit(df.clone()).unwrap();
+        assert_eq!(
+            values(&cleaner.transform(df).unwrap()),
+            [Some("b".repeat(4095))]
+        );
+    }
+
+    #[test]
+    fn test_shorter_match_does_not_subsidize_later_growth() {
+        // "aaa" shrinks by one byte and "b" grows by one in the same rule.
+        let df = frame(&[Some("aaab")]);
+        let mut cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .replace("aaa|b", "xx")
+            .max_replacement_work(0);
+        cleaner.fit(df.clone()).unwrap();
+        assert!(matches!(cleaner.transform(df), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn test_replacement_budget_rejects_amplification() {
+        let df = frame(&[Some("a")]);
+        let mut doubling = StringCleaner::new();
+        for _ in 0..12 {
+            doubling = doubling.replace("a", "aa");
+        }
+        for cleaner in [
+            doubling,
+            StringCleaner::new().replace("a", &"$0".repeat(100_000)),
+            StringCleaner::new().replace("", &"x".repeat(1025)),
+        ] {
+            let mut cleaner = cleaner.columns(&["text"]).max_replacement_work(1024);
+            cleaner.fit(df.clone()).unwrap();
+            let error = cleaner.transform(df.clone()).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(_)));
+            assert!(error.to_string().contains("max_replacement_work"));
+        }
+    }
+
+    #[test]
+    fn test_empty_capture_run_costs_no_growth() {
+        let df = frame(&[Some("abc")]);
+        let mut cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .replace("", &"$0".repeat(100_000))
+            .max_replacement_work(0);
+        cleaner.fit(df.clone()).unwrap();
+        assert_eq!(
+            values(&cleaner.transform(df).unwrap()),
+            [Some("abc".into())]
+        );
+    }
+
+    #[test]
+    fn test_replacement_matches_regex_for_optional_captures_and_empty_matches() {
+        let df = frame(&[Some("é"), Some("")]);
+        let pattern = "(?<letter>é)?";
+        let template = "$$${letter}-$0";
+        let mut cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .replace(pattern, template);
+        cleaner.fit(df.clone()).unwrap();
+
+        let regex = Regex::new(pattern).unwrap();
+        assert_eq!(
+            values(&cleaner.transform(df).unwrap()),
+            ["é", ""]
+                .map(|text| Some(regex.replace_all(text, template).into_owned()))
+                .to_vec()
         );
     }
 

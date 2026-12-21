@@ -47,7 +47,11 @@ CASES = [
     Case(
         "CountVectorizer",
         lambda: featrs.CountVectorizer(
-            column="review", ngram_range=(1, 2), stop_words=["a", "the"], min_df=2
+            column="review",
+            ngram_range=(1, 2),
+            stop_words=["a", "the"],
+            min_df=2,
+            max_ngram_work=128,
         ),
         _REVIEWS,
         numpy_ok=False,
@@ -65,7 +69,9 @@ CASES = [
     ),
     Case(
         "TFIDFVectorizer",
-        lambda: featrs.TFIDFVectorizer(column="review", sublinear_tf=True, max_df=0.9),
+        lambda: featrs.TFIDFVectorizer(
+            column="review", sublinear_tf=True, max_df=0.9, max_ngram_work=128
+        ),
         _REVIEWS,
         numpy_ok=False,
         skip_check_estimator=_NAMED.format("TFIDFVectorizer"),

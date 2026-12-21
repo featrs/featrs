@@ -13,6 +13,8 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
 
+const MAX_REPLACEMENT_BYTES: usize = 256 * 1024 * 1024;
+
 /// The threshold that decides which categories are considered rare.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -51,6 +53,10 @@ pub enum Threshold {
 /// | Rare category (below threshold at fit) | `other_label` |
 /// | Category unseen at transform time | `other_label` |
 /// | Null | preserved as null (unless `treat_null_as_rare` is set) |
+///
+/// Fit rejects labels larger than 256 MiB. Transform rejects more than
+/// 256 MiB of replacement label bytes across all selected columns, counting
+/// each rare or unseen value and each null that will be replaced.
 ///
 /// # Chosen semantics
 ///
@@ -162,6 +168,65 @@ impl RareCategoryGrouper {
         self.fitted = false;
         self.kept_sets = None;
     }
+
+    fn should_replace(&self, value: Option<&str>, kept: &HashSet<String>) -> bool {
+        match value {
+            Some(value) => !kept.contains(value),
+            None => self.treat_null_as_rare,
+        }
+    }
+
+    fn transform_strings<'a>(frame: &'a DataFrame, name: &str) -> Result<&'a StringChunked> {
+        let column = frame.column(name).map_err(|error| {
+            Error::InvalidInput(format!(
+                "RareCategoryGrouper.transform: fitted column '{name}' was not found. {error}"
+            ))
+        })?;
+        column.as_materialized_series().str().map_err(|error| {
+            Error::InvalidInput(format!(
+                "RareCategoryGrouper.transform: column '{name}' has dtype {}; expected String. {error}",
+                column.dtype()
+            ))
+        })
+    }
+
+    fn check_replacement_bytes(
+        &self,
+        frame: &DataFrame,
+        kept_sets: &[HashSet<String>],
+    ) -> Result<()> {
+        let label_bytes = self.other_label.len();
+        // Skip the extra scan when even replacing every selected value fits.
+        if label_bytes == 0
+            || frame
+                .height()
+                .checked_mul(self.columns.len())
+                .and_then(|cells| cells.checked_mul(label_bytes))
+                .is_some_and(|bytes| bytes <= MAX_REPLACEMENT_BYTES)
+        {
+            return Ok(());
+        }
+
+        let mut remaining = MAX_REPLACEMENT_BYTES;
+        for (name, kept) in self.columns.iter().zip(kept_sets) {
+            let strings = Self::transform_strings(frame, name)?;
+            let replacements = strings
+                .iter()
+                .filter(|&value| self.should_replace(value, kept))
+                .count();
+            remaining = replacements
+                .checked_mul(label_bytes)
+                .and_then(|bytes| remaining.checked_sub(bytes))
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "RareCategoryGrouper.transform: replacement labels exceed the \
+                         {MAX_REPLACEMENT_BYTES}-byte budget across selected columns. \
+                         Use a shorter label or transform fewer rows at once."
+                    ))
+                })?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for RareCategoryGrouper {
@@ -197,6 +262,12 @@ impl Fit<DataFrame> for RareCategoryGrouper {
             return Err(Error::InvalidInput(format!(
                 "RareCategoryGrouper.fit: MinFrequency threshold {p} is out of range. \
                  Use a finite value in [0, 1]."
+            )));
+        }
+        if self.other_label.len() > MAX_REPLACEMENT_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "RareCategoryGrouper.fit: other_label exceeds {MAX_REPLACEMENT_BYTES} bytes. \
+                 Use a shorter label."
             )));
         }
 
@@ -261,41 +332,25 @@ impl Transform<DataFrame> for RareCategoryGrouper {
             )
         })?;
 
-        let mut output = x;
-        for (name, kept) in self.columns.iter().zip(kept_sets) {
-            let column = output.column(name.as_str()).map_err(|error| {
-                Error::InvalidInput(format!(
-                    "RareCategoryGrouper.transform: fitted column '{name}' was not found. {error}"
-                ))
-            })?;
-            let strings = column.as_materialized_series().str().map_err(|error| {
-                Error::InvalidInput(format!(
-                    "RareCategoryGrouper.transform: column '{name}' has dtype {}; expected String. {error}",
-                    column.dtype()
-                ))
-            })?;
+        self.check_replacement_bytes(&x, kept_sets)?;
 
-            let other = self.other_label.as_str();
+        // Replace each column immediately so its old buffers can be released
+        // before the next grouped column is built.
+        let mut output = x;
+        let other = self.other_label.as_str();
+        for (name, kept) in self.columns.iter().zip(kept_sets) {
+            let strings = Self::transform_strings(&output, name)?;
             let mut grouped: StringChunked = strings
                 .iter()
-                .map(|value| match value {
-                    Some(value) => {
-                        if kept.contains(value) {
-                            Some(value.to_owned())
-                        } else {
-                            Some(other.to_owned())
-                        }
-                    }
-                    None => {
-                        if self.treat_null_as_rare {
-                            Some(other.to_owned())
-                        } else {
-                            None
-                        }
+                .map(|value| {
+                    if self.should_replace(value, kept) {
+                        Some(other)
+                    } else {
+                        value
                     }
                 })
                 .collect();
-            grouped.rename(name.as_str().into());
+            grouped.rename(strings.name().clone());
             output
                 .with_column(Column::from(grouped.into_series()))
                 .map_err(|error| {
@@ -448,6 +503,59 @@ mod tests {
 
         let out = values(&result);
         assert_eq!(out[1].as_deref(), Some("Other"));
+    }
+
+    #[test]
+    fn test_replacement_budget_counts_all_columns_and_replaced_nulls() {
+        // Either column's replacements would fit on its own. Together the
+        // unseen cities and replaced nulls exceed the budget by one label.
+        let label = "é".repeat(64 * 1024);
+        let rows = MAX_REPLACEMENT_BYTES / label.len() / 2 + 1;
+        let make_frame = |cities: &[Option<&str>], regions: &[Option<&str>]| {
+            let mut df = frame(cities);
+            df.with_column(Column::new("region".into(), regions))
+                .unwrap();
+            df
+        };
+        let training = make_frame(&[Some("known")], &[Some("known")]);
+        let mut grouper = RareCategoryGrouper::new()
+            .columns(&["city", "region"])
+            .threshold(Threshold::MinCount(1))
+            .other_label(&label)
+            .treat_null_as_rare(true);
+        grouper.fit(training).unwrap();
+
+        let cities = vec![Some("unseen"); rows];
+        let mut regions = vec![None; rows];
+        regions[0] = Some("known");
+        let err = grouper
+            .transform(make_frame(&cities, &regions))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(
+            err.to_string().contains("replacement labels exceed"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_replacement_budget_ignores_kept_values_and_preserved_nulls() {
+        let label = "é".repeat(64 * 1024);
+        let rows = MAX_REPLACEMENT_BYTES / label.len() + 1;
+        let mut grouper = RareCategoryGrouper::new()
+            .columns(&["city"])
+            .threshold(Threshold::MinCount(1))
+            .other_label(&label);
+        grouper.fit(frame(&[Some("known")])).unwrap();
+
+        let mut cities = vec![Some("known"); rows];
+        cities[0] = Some("unseen");
+        cities[1] = None;
+        let out = grouper.transform(frame(&cities)).unwrap();
+        let strings = out.column("city").unwrap().str().unwrap();
+        assert_eq!(strings.get(0), Some(label.as_str()));
+        assert_eq!(strings.get(1), None);
+        assert_eq!(strings.get(2), Some("known"));
     }
 
     #[test]

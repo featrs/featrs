@@ -21,7 +21,9 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{
+    DEFAULT_MAX_OUTPUT_CELLS, check_output_cells, replace_f64_column, require_f64_columns,
+};
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -90,6 +92,9 @@ struct BinEdges {
 /// consumers should read [`effective_bins`](Self::effective_bins) per fitted
 /// column rather than sizing inputs by `n_bins`.
 ///
+/// One-hot transforms return [`Error::InvalidInput`] before allocating bin
+/// columns if their combined size exceeds [`max_output_cells`](Self::max_output_cells).
+///
 /// # Example
 ///
 /// ```rust
@@ -116,9 +121,18 @@ pub struct KBinsDiscretizer {
     strategy: BinStrategy,
     encode: EncodeMode,
     bin_edges: Option<Vec<BinEdges>>,
+    /// Last serialized field, so state saved before this budget existed loads
+    /// with the default in both map and positional formats.
+    #[cfg_attr(feature = "serde", serde(default = "default_max_output_cells"))]
+    max_output_cells: usize,
     /// Running statistics of a batched fit ([`FitPartial`]).
     #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<KBinsPartial>,
+}
+
+#[cfg(feature = "serde")]
+fn default_max_output_cells() -> usize {
+    DEFAULT_MAX_OUTPUT_CELLS
 }
 
 /// The running statistics of a batched fit, and the column names of the first
@@ -149,6 +163,7 @@ impl KBinsDiscretizer {
             strategy: BinStrategy::Uniform,
             encode: EncodeMode::Ordinal,
             bin_edges: None,
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             partial: None,
         }
     }
@@ -158,36 +173,66 @@ impl KBinsDiscretizer {
     /// Must be at least `2`, and at most [`MAX_N_BINS`](Self::MAX_N_BINS) for
     /// [`BinStrategy::Uniform`] and [`BinStrategy::Quantile`]; an
     /// [`Error::InvalidInput`] is returned from [`fit`](Fit::fit) otherwise.
-    /// A batched fit in progress keeps its batches, and the next
-    /// `finalize_fit` uses the new value.
+    ///
+    /// Calling this after `fit` clears the fitted state, so the discretizer
+    /// must be refit before `transform`, and
+    /// [`effective_bins`](Self::effective_bins) returns `None` until then. A
+    /// batched fit in progress keeps its batches, and the next `finalize_fit`
+    /// uses the new value.
     pub fn n_bins(mut self, k: usize) -> Self {
         self.n_bins = k;
+        self.clear_fitted();
         self
     }
 
     /// Set the bin-boundary strategy (default: [`BinStrategy::Uniform`]).
     ///
-    /// Calling this drops a batched fit in progress and the fitted state when
-    /// the strategy needs other running statistics: [`BinStrategy::Quantile`]
-    /// keeps a t-digest per column and [`BinStrategy::Uniform`] only the
-    /// minimum and maximum.
+    /// Calling this after `fit` clears the fitted state, so the discretizer
+    /// must be refit before `transform`, and
+    /// [`effective_bins`](Self::effective_bins) returns `None` until then. A
+    /// batched fit in progress drops its batches when switching to or from
+    /// [`BinStrategy::Quantile`] (which keeps a t-digest per column rather
+    /// than only min/max); switching between [`BinStrategy::Uniform`] and
+    /// [`BinStrategy::KMeans`] preserves the batches, though `finalize_fit`
+    /// still rejects `KMeans`.
     pub fn strategy(mut self, s: BinStrategy) -> Self {
         if (s == BinStrategy::Quantile) != (self.strategy == BinStrategy::Quantile) {
-            self.fitted = false;
-            self.bin_edges = None;
             self.partial = None;
         }
         self.strategy = s;
+        self.clear_fitted();
         self
     }
 
     /// Set how bins are encoded (default: [`EncodeMode::Ordinal`]).
     ///
-    /// A batched fit in progress keeps its batches, and the next
-    /// `finalize_fit` uses the new mode.
+    /// Calling this after `fit` clears the fitted state, so the discretizer
+    /// must be refit before `transform`, and
+    /// [`effective_bins`](Self::effective_bins) returns `None` until then:
+    /// `fit` checks the edges against the encoding, rejecting a single-bin
+    /// column under [`EncodeMode::OneHotDropFirst`] and one-hot names that
+    /// collide with a pass-through column. A batched fit in progress keeps its
+    /// batches, and the next `finalize_fit` uses the new mode.
     pub fn encode(mut self, e: EncodeMode) -> Self {
         self.encode = e;
+        self.clear_fitted();
         self
+    }
+
+    /// Set the maximum number of new `Float64` cells a one-hot transform
+    /// may allocate (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// Only emitted bin columns count toward the limit. This applies per
+    /// transform call and does not affect fitting or ordinal encoding.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        self.max_output_cells = n;
+        self
+    }
+
+    /// Discard the bin edges learned by the previous fit.
+    fn clear_fitted(&mut self) {
+        self.fitted = false;
+        self.bin_edges = None;
     }
 
     /// Reject an `n_bins` that `fit` and a batched fit cannot use. `who` names
@@ -466,13 +511,131 @@ fn edges_from_centers(values: &[f64], centers: &[f64]) -> Vec<f64> {
     edges
 }
 
+/// Distance from `v` to center `c`, as k-means ranks it.
+///
+/// The exact distance when it is finite. When `v - c` overflows, the halved
+/// distance, ranked after every finite one (halving would round subnormals,
+/// so it is only the fallback). For a fixed `v` the rank never increases as
+/// `c` rises toward `v` and never decreases as `c` moves past it, because
+/// rounded subtraction and halving are monotone; [`NearestCenter`] relies on
+/// that.
+fn center_distance(v: f64, c: f64) -> (bool, f64) {
+    let full = (v - c).abs();
+    if full.is_finite() {
+        (false, full)
+    } else {
+        (true, (v / 2.0 - c / 2.0).abs())
+    }
+}
+
+/// Nearest-center lookup for one Lloyd iteration in `O(log k)` per value.
+///
+/// It returns what a scan of every center in index order with a strict `<`
+/// returns: the lowest-index center among those at the smallest
+/// [`center_distance`]. The centers are searched in ascending order. The
+/// smallest distance is at the last center below `v` or the first one at or
+/// above it, and every center tied with it sits in one contiguous run of the
+/// ascending order, found by binary search. Lloyd updates usually keep the
+/// centers ascending, so the run's first position is the answer. Rounded means
+/// can still leave a center past its neighbor (many copies of `0.1` average to
+/// a few ulps above a neighboring singleton `0.1 + 1 ulp`), and then a
+/// min-index segment tree over the sort order finds the lowest index in the run.
+struct NearestCenter {
+    /// Center values, ascending.
+    sorted: Vec<f64>,
+    /// Bottom-up segment tree of the minimum original center index over
+    /// positions of `sorted`: leaves at `k..2k`. Empty when the centers were
+    /// already ascending, so position and index agree.
+    min_index: Vec<usize>,
+}
+
+impl NearestCenter {
+    fn new(centers: &[f64]) -> Self {
+        if centers.windows(2).all(|w| w[0] <= w[1]) {
+            return Self {
+                sorted: centers.to_vec(),
+                min_index: Vec::new(),
+            };
+        }
+        let k = centers.len();
+        let mut order: Vec<usize> = (0..k).collect();
+        order.sort_by(|&a, &b| centers[a].total_cmp(&centers[b]));
+        let mut min_index = vec![0; 2 * k];
+        min_index[k..].copy_from_slice(&order);
+        for p in (1..k).rev() {
+            min_index[p] = min_index[2 * p].min(min_index[2 * p + 1]);
+        }
+        Self {
+            sorted: order.iter().map(|&i| centers[i]).collect(),
+            min_index,
+        }
+    }
+
+    /// Index of the center nearest to `v`, ties to the lowest index.
+    fn nearest(&self, v: f64) -> usize {
+        let sorted = &self.sorted;
+        // Distances fall over `sorted[..split]` and rise over `sorted[split..]`.
+        let split = sorted.partition_point(|&c| c < v);
+        let below = split.checked_sub(1).map(|p| center_distance(v, sorted[p]));
+        let above = sorted.get(split).map(|&c| center_distance(v, c));
+        let best = match (below, above) {
+            (Some(b), Some(a)) => {
+                if a < b {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(d), None) | (None, Some(d)) => d,
+            // `NearestCenter` is never built without centers.
+            (None, None) => return 0,
+        };
+        let first = if below == Some(best) {
+            sorted[..split].partition_point(|&c| center_distance(v, c) > best)
+        } else {
+            split
+        };
+        if self.min_index.is_empty() {
+            return first;
+        }
+        let end = if above == Some(best) {
+            split + sorted[split..].partition_point(|&c| center_distance(v, c) <= best)
+        } else {
+            split
+        };
+        self.min_index_in(first, end)
+    }
+
+    /// Lowest original index over sorted positions `lo..hi` (non-empty).
+    fn min_index_in(&self, lo: usize, hi: usize) -> usize {
+        let k = self.sorted.len();
+        let (mut lo, mut hi) = (lo + k, hi + k);
+        let mut best = usize::MAX;
+        while lo < hi {
+            if lo & 1 == 1 {
+                best = best.min(self.min_index[lo]);
+                lo += 1;
+            }
+            if hi & 1 == 1 {
+                hi -= 1;
+                best = best.min(self.min_index[hi]);
+            }
+            lo /= 2;
+            hi /= 2;
+        }
+        best
+    }
+}
+
 /// Run 1-D Lloyd k-means over sorted `values` and return the resulting bin
 /// edges.
 ///
 /// If the data has fewer distinct values than `k` requested centers, one bin
-/// per distinct value is produced. Convergence is bounded by `max_iter`
-/// iterations; centers that collapse together (possible when values are
-/// tightly clustered) are merged via deduplication of the final sorted
+/// per distinct value is produced, so the iteration only runs with fewer
+/// centers than values and allocates nothing larger than `values`.
+/// Convergence is bounded by `max_iter` iterations, each `O(n log k)` (see
+/// [`NearestCenter`]); centers that collapse together (possible when values
+/// are tightly clustered) are merged via deduplication of the final sorted
 /// centers, so the effective number of bins may be less than `k`.
 fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
     let mut distinct: Vec<f64> = Vec::new();
@@ -489,68 +652,25 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
         return edges_from_centers(values, &distinct);
     }
 
-    // Seed centers at evenly spaced ranks within the distinct values.
-    let mut centers: Vec<f64> = (0..k).map(|i| distinct[(i * (nd - 1)) / (k - 1)]).collect();
+    // Seed centers at evenly spaced ranks within the distinct values. The rank
+    // is computed in `u128` so `i * (nd - 1)` cannot overflow.
+    let mut centers: Vec<f64> = (0..k)
+        .map(|i| distinct[((i as u128 * (nd - 1) as u128) / (k - 1) as u128) as usize])
+        .collect();
 
     let mut assignment: Vec<usize> = Vec::new();
     for iter in 0..max_iter {
-        let mut next = vec![0usize; values.len()];
+        let nearest = NearestCenter::new(&centers);
+        let next: Vec<usize> = values.iter().map(|&v| nearest.nearest(v)).collect();
         // The initial `assignment` is empty; the first iteration must always
         // be treated as a change (otherwise an all-center-0 first pass would
         // look "converged" and skip the center update entirely).
-        let mut changed = iter == 0;
-        for (i, &v) in values.iter().enumerate() {
-            let mut best = 0;
-            let mut best_d = (true, f64::INFINITY);
-            for (ci, &c) in centers.iter().enumerate() {
-                // Exact distance when finite. When `v - c` overflows, compare halved
-                // distances instead, ranked after every finite one (halving would
-                // round subnormals, so it is only the fallback).
-                let full = (v - c).abs();
-                let d = if full.is_finite() {
-                    (false, full)
-                } else {
-                    (true, (v / 2.0 - c / 2.0).abs())
-                };
-                if d < best_d {
-                    best_d = d;
-                    best = ci;
-                }
-            }
-            next[i] = best;
-            if iter > 0 && next[i] != assignment[i] {
-                changed = true;
-            }
-        }
+        let changed = iter == 0 || next != assignment;
         assignment = next;
         if !changed {
             break;
         }
-        let mut sums = vec![0.0f64; k];
-        let mut counts = vec![0usize; k];
-        for (i, &v) in values.iter().enumerate() {
-            sums[assignment[i]] += v;
-            counts[assignment[i]] += 1;
-        }
-        for (ci, c) in centers.iter_mut().enumerate() {
-            if counts[ci] == 0 {
-                continue;
-            }
-            *c = sums[ci] / counts[ci] as f64;
-            if !c.is_finite() {
-                // The sum of finite values overflowed: take the mean as a running
-                // convex combination, which stays finite.
-                let mut mean = 0.0;
-                let mut n = 0.0;
-                for (i, &v) in values.iter().enumerate() {
-                    if assignment[i] == ci {
-                        n += 1.0;
-                        mean = mean * ((n - 1.0) / n) + v / n;
-                    }
-                }
-                *c = mean;
-            }
-        }
+        update_centers(values, &assignment, &mut centers);
     }
 
     let mut sorted = centers.clone();
@@ -562,6 +682,48 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
         }
     }
     edges_from_centers(values, &final_centers)
+}
+
+/// Move each non-empty cluster's center to the mean of its values; an empty
+/// cluster keeps its center. `O(n + k)`.
+fn update_centers(values: &[f64], assignment: &[usize], centers: &mut [f64]) {
+    let k = centers.len();
+    let mut sums = vec![0.0f64; k];
+    let mut counts = vec![0usize; k];
+    for (&v, &ci) in values.iter().zip(assignment) {
+        sums[ci] += v;
+        counts[ci] += 1;
+    }
+    let mut overflowed = vec![false; k];
+    let mut any_overflowed = false;
+    for (ci, c) in centers.iter_mut().enumerate() {
+        if counts[ci] == 0 {
+            continue;
+        }
+        *c = sums[ci] / counts[ci] as f64;
+        if !c.is_finite() {
+            overflowed[ci] = true;
+            any_overflowed = true;
+        }
+    }
+    if !any_overflowed {
+        return;
+    }
+    // The sum of finite values overflowed: take the mean as a running convex
+    // combination, which stays finite. One pass serves every such cluster.
+    let mut running = vec![(0.0f64, 0.0f64); k];
+    for (&v, &ci) in values.iter().zip(assignment) {
+        if overflowed[ci] {
+            let (mean, n) = &mut running[ci];
+            *n += 1.0;
+            *mean = *mean * ((*n - 1.0) / *n) + v / *n;
+        }
+    }
+    for (ci, c) in centers.iter_mut().enumerate() {
+        if overflowed[ci] {
+            *c = running[ci].0;
+        }
+    }
 }
 
 impl Fit<DataFrame> for KBinsDiscretizer {
@@ -805,6 +967,20 @@ impl Transform<DataFrame> for KBinsDiscretizer {
             EncodeMode::OneHot | EncodeMode::OneHotDropFirst => {
                 let by_name: HashMap<&str, &BinEdges> =
                     bins.iter().map(|b| (b.column.as_str(), b)).collect();
+                let start = usize::from(self.encode == EncodeMode::OneHotDropFirst);
+                // Every fitted column is present (checked above), so the
+                // emitted width follows from the fitted edges alone.
+                let width = bins
+                    .iter()
+                    .try_fold(0usize, |width, be| {
+                        width.checked_add(be.edges.len().saturating_sub(1 + start))
+                    })
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "KBinsDiscretizer: one-hot output column count overflows.".into(),
+                        )
+                    })?;
+                check_output_cells("KBinsDiscretizer", x.height(), width, self.max_output_cells)?;
                 let mut out_cols: Vec<Column> = Vec::new();
 
                 for col in x.columns() {
@@ -821,21 +997,23 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                         ))
                     })?;
                     let n_bins = be.edges.len() - 1;
-                    let start = if self.encode == EncodeMode::OneHotDropFirst {
-                        1
-                    } else {
-                        0
-                    };
-                    for j in start..n_bins {
-                        let vals: Vec<f64> = ca
-                            .iter()
-                            .map(|opt| match opt {
-                                Some(v) if v.is_finite() && bin_index(&be.edges, v) == j => 1.0,
-                                _ => 0.0,
-                            })
-                            .collect();
+                    // Bin each row once and set its indicator, instead of
+                    // one binary search per row for every output bin.
+                    let mut indicators = vec![vec![0.0f64; ca.len()]; n_bins.saturating_sub(start)];
+                    for (i, value) in ca.iter().enumerate() {
+                        if let Some(v) = value
+                            && v.is_finite()
+                        {
+                            let j = bin_index(&be.edges, v);
+                            if j >= start {
+                                indicators[j - start][i] = 1.0;
+                            }
+                        }
+                    }
+                    for (j, values) in (start..n_bins).zip(indicators) {
                         let col_name = format!("{name}_bin_{j}");
-                        out_cols.push(Column::from(Series::new(col_name.as_str().into(), &vals)));
+                        out_cols
+                            .push(Float64Chunked::from_vec(col_name.into(), values).into_column());
                     }
                 }
 
@@ -887,6 +1065,49 @@ impl FeatureNamesOut for KBinsDiscretizer {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    proptest::proptest! {
+        /// Each one-hot row sets exactly the indicator of the bin that
+        /// ordinal mode assigns, and no indicator for a null or a non-finite
+        /// value.
+        #[test]
+        fn prop_onehot_agrees_with_ordinal(
+            df in crate::property_test_support::any_dataframe(1usize..3, 2usize..40),
+            n_bins in 2usize..6,
+            drop_first in proptest::bool::ANY,
+        ) {
+            let mut ordinal = KBinsDiscretizer::new().n_bins(n_bins);
+            if ordinal.fit(df.clone()).is_err() {
+                return Ok(());
+            }
+            let mode = if drop_first { EncodeMode::OneHotDropFirst } else { EncodeMode::OneHot };
+            let mut onehot = KBinsDiscretizer::new().n_bins(n_bins).encode(mode);
+            let Ok(()) = onehot.fit(df.clone()) else {
+                return Ok(());
+            };
+            let ordinal_out = ordinal.transform(df.clone()).unwrap();
+            let onehot_out = onehot.transform(df.clone()).unwrap();
+            let start = usize::from(drop_first);
+            for name in df.get_column_names() {
+                let bins = ordinal_out.column(name).unwrap().f64().unwrap();
+                let indicators: Vec<(usize, Vec<Option<f64>>)> = onehot_out
+                    .columns()
+                    .iter()
+                    .filter_map(|c| {
+                        let j = c.name().strip_prefix(&format!("{name}_bin_"))?.parse().ok()?;
+                        Some((j, c.f64().unwrap().iter().collect()))
+                    })
+                    .collect();
+                proptest::prop_assert!(indicators.iter().all(|(j, _)| *j >= start));
+                for (i, bin) in bins.iter().enumerate() {
+                    for (j, values) in &indicators {
+                        let hot = bin.is_some_and(|b| b.is_finite() && b as usize == *j);
+                        proptest::prop_assert_eq!(values[i], Some(if hot { 1.0 } else { 0.0 }));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_uniform_edges_stay_ascending_when_the_scaled_span_overflows() {
@@ -1125,6 +1346,77 @@ mod tests {
         assert!(out.column("x_bin_0").is_err()); // first bin dropped
         assert!(out.column("x_bin_1").is_ok());
         assert!(out.column("x_bin_2").is_ok());
+    }
+
+    #[test]
+    fn test_onehot_budget_counts_all_emitted_bins() {
+        let train = df!("x" => [0.0, 1.0], "y" => [0.0, 1.0]).unwrap();
+        let input = df!(
+            "x" => [0.0, 0.5, 1.0],
+            "y" => [0.0, 0.5, 1.0],
+            "label" => ["a", "b", "c"],
+        )
+        .unwrap();
+
+        for (mode, emitted_per_column) in
+            [(EncodeMode::OneHot, 3), (EncodeMode::OneHotDropFirst, 2)]
+        {
+            let cells = input.height() * 2 * emitted_per_column;
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(3)
+                .encode(mode)
+                .max_output_cells(cells - 1);
+            kb.fit(train.clone()).unwrap();
+            assert!(matches!(
+                kb.transform(input.clone()),
+                Err(Error::InvalidInput(msg)) if msg.contains("max_output_cells")
+            ));
+
+            let kb = kb.max_output_cells(cells);
+            assert_eq!(
+                kb.transform(input.clone()).unwrap().width(),
+                2 * emitted_per_column + 1
+            );
+        }
+    }
+
+    /// State serialized before `max_output_cells` existed still loads, with
+    /// the default budget, from both map and positional MessagePack.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_legacy_state_without_max_output_cells_loads_default() {
+        #[derive(serde::Serialize)]
+        struct Legacy<'a> {
+            fitted: bool,
+            n_bins: usize,
+            strategy: BinStrategy,
+            encode: EncodeMode,
+            bin_edges: &'a Option<Vec<BinEdges>>,
+        }
+
+        let df = df!("x" => [0.0, 0.5, 1.0]).unwrap();
+        let mut kb = KBinsDiscretizer::new().n_bins(3).encode(EncodeMode::OneHot);
+        kb.fit(df.clone()).unwrap();
+        let legacy = Legacy {
+            fitted: kb.fitted,
+            n_bins: kb.n_bins,
+            strategy: kb.strategy,
+            encode: kb.encode,
+            bin_edges: &kb.bin_edges,
+        };
+        for bytes in [
+            rmp_serde::to_vec_named(&legacy).unwrap(),
+            rmp_serde::to_vec(&legacy).unwrap(),
+        ] {
+            let loaded: KBinsDiscretizer = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(loaded.max_output_cells, DEFAULT_MAX_OUTPUT_CELLS);
+            assert!(
+                loaded
+                    .transform(df.clone())
+                    .unwrap()
+                    .equals(&kb.transform(df.clone()).unwrap())
+            );
+        }
     }
 
     #[test]
@@ -1467,5 +1759,394 @@ mod tests {
         // Centers -1.4e308 and 1.4e308 meet at a finite midpoint, so 0 is in the upper bin.
         let probe = bins.transform(make_df(&[-1.0, 0.0])).unwrap();
         assert_eq!(col_vals(&probe, "x"), [Some(0.0), Some(1.0)]);
+    }
+
+    /// `kmeans_edges` as it was before the `O(n log k)` assignment: every value
+    /// scans every center, and an overflowed mean rescans every value.
+    fn kmeans_edges_reference(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
+        let mut distinct: Vec<f64> = Vec::new();
+        for &v in values {
+            if distinct.last().is_none_or(|&l| l != v) {
+                distinct.push(v);
+            }
+        }
+        let nd = distinct.len();
+        if nd <= k {
+            return edges_from_centers(values, &distinct);
+        }
+        let mut centers: Vec<f64> = (0..k).map(|i| distinct[(i * (nd - 1)) / (k - 1)]).collect();
+        let mut assignment: Vec<usize> = Vec::new();
+        for iter in 0..max_iter {
+            let next: Vec<usize> = values
+                .iter()
+                .map(|&v| nearest_reference(&centers, v))
+                .collect();
+            let changed = iter == 0 || next != assignment;
+            assignment = next;
+            if !changed {
+                break;
+            }
+            let mut sums = vec![0.0f64; k];
+            let mut counts = vec![0usize; k];
+            for (i, &v) in values.iter().enumerate() {
+                sums[assignment[i]] += v;
+                counts[assignment[i]] += 1;
+            }
+            for (ci, c) in centers.iter_mut().enumerate() {
+                if counts[ci] == 0 {
+                    continue;
+                }
+                *c = sums[ci] / counts[ci] as f64;
+                if !c.is_finite() {
+                    let mut mean = 0.0;
+                    let mut n = 0.0;
+                    for (i, &v) in values.iter().enumerate() {
+                        if assignment[i] == ci {
+                            n += 1.0;
+                            mean = mean * ((n - 1.0) / n) + v / n;
+                        }
+                    }
+                    *c = mean;
+                }
+            }
+        }
+        let mut sorted = centers.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let mut final_centers: Vec<f64> = Vec::new();
+        for &c in &sorted {
+            if final_centers.last().is_none_or(|&l| l != c) {
+                final_centers.push(c);
+            }
+        }
+        edges_from_centers(values, &final_centers)
+    }
+
+    /// Scan every center in index order; strict `<` keeps the lowest index.
+    fn nearest_reference(centers: &[f64], v: f64) -> usize {
+        let mut best = 0;
+        let mut best_d = (true, f64::INFINITY);
+        for (ci, &c) in centers.iter().enumerate() {
+            let d = center_distance(v, c);
+            if d < best_d {
+                best_d = d;
+                best = ci;
+            }
+        }
+        best
+    }
+
+    /// SplitMix64, so the randomized tests are reproducible without a dependency.
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        /// A finite value from a mix of scales: small integers (many ties),
+        /// signed zeros, subnormals, neighbors of `0.1`, values whose
+        /// differences round together, and values whose differences overflow.
+        fn value(&mut self) -> f64 {
+            let tiny = f64::from_bits(1);
+            match self.below(10) {
+                0 => self.below(7) as f64 - 3.0,
+                1 => [0.0, -0.0][self.below(2)],
+                2 => f64::from_bits(self.below(8) as u64) * [1.0, -1.0][self.below(2)],
+                3 => f64::from_bits(0.1f64.to_bits() + self.below(4) as u64),
+                4 => 1e20 + self.below(5) as f64 * 1e4,
+                5 => [f64::MAX, -f64::MAX, f64::MIN_POSITIVE, tiny][self.below(4)],
+                6 => (self.below(9) as f64 - 4.0) * 0.25e308,
+                7 => f64::from_bits(f64::MAX.to_bits() - self.below(3) as u64),
+                _ => (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 200.0 - 100.0,
+            }
+        }
+    }
+
+    #[test]
+    fn test_nearest_center_matches_full_scan() {
+        let mut rng = SplitMix(0x5EED);
+        for round in 0..3000 {
+            let k = 1 + rng.below(if round % 10 == 0 { 64 } else { 8 });
+            let mut centers: Vec<f64> = (0..k).map(|_| rng.value()).collect();
+            match round % 4 {
+                // Ascending, as Lloyd updates usually leave them, with duplicates.
+                0 => centers.sort_by(|a, b| a.total_cmp(b)),
+                1 => {
+                    centers.sort_by(|a, b| a.total_cmp(b));
+                    let i = rng.below(k);
+                    let j = rng.below(k);
+                    centers[i.max(j)] = centers[i.min(j)];
+                    centers.sort_by(|a, b| a.total_cmp(b));
+                }
+                // Out of order, including duplicates out of order.
+                _ => {
+                    if k > 1 {
+                        let i = rng.below(k);
+                        centers[i] = centers[rng.below(k)];
+                    }
+                }
+            }
+            let fast = NearestCenter::new(&centers);
+            for _ in 0..40 {
+                let v = if rng.below(4) == 0 {
+                    // Exactly at, or midway between, two centers.
+                    let a = centers[rng.below(k)];
+                    let b = centers[rng.below(k)];
+                    [
+                        a,
+                        edges_from_centers(&[a.min(b), a.max(b)], &[a.min(b), a.max(b)])[1],
+                    ][rng.below(2)]
+                } else {
+                    rng.value()
+                };
+                assert_eq!(
+                    fast.nearest(v),
+                    nearest_reference(&centers, v),
+                    "v = {v:e} ({:#x}), centers = {centers:?}",
+                    v.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_nearest_center_ties_go_to_the_lowest_index() {
+        // Equal distances on both sides, and duplicates in and out of order.
+        for (centers, v, want) in [
+            (vec![0.0, 2.0], 1.0, 0),
+            (vec![2.0, 0.0], 1.0, 0),
+            (vec![1.0, 1.0, 1.0], 1.0, 0),
+            (vec![0.0, 1.0, 1.0, 2.0], 1.4, 1),
+            (vec![3.0, 1.0, 1.0, 0.0], 1.4, 1),
+            (vec![5.0, -0.0, 0.0], 0.0, 1),
+            (vec![5.0, 0.0, -0.0], -0.0, 1),
+            // `1e20 - 1` and `1e20 - 2` both round to `1e20`.
+            (vec![9.0, 1.0, 2.0], 1e20, 0),
+            (vec![1.0, 2.0, 9.0], 1e20, 0),
+            // Both differences overflow; the halved ones tie.
+            (vec![-f64::MAX, f64::MAX], 0.0, 0),
+            (vec![f64::MAX, -f64::MAX], 0.0, 0),
+        ] {
+            assert_eq!(
+                NearestCenter::new(&centers).nearest(v),
+                want,
+                "{centers:?} {v}"
+            );
+            assert_eq!(nearest_reference(&centers, v), want, "{centers:?} {v}");
+        }
+    }
+
+    #[test]
+    fn test_kmeans_edges_match_full_scan_reference() {
+        let mut rng = SplitMix(0xC0FFEE);
+        let mut cases: Vec<(Vec<f64>, usize)> = Vec::new();
+        for round in 0..400 {
+            let n = 2 + rng.below(if round % 8 == 0 { 400 } else { 40 });
+            let k = 2 + rng.below(n.min(30));
+            cases.push(((0..n).map(|_| rng.value()).collect(), k));
+        }
+        // Rounded means can overtake a neighboring center: many copies of 0.1
+        // average above `0.1 + 1 ulp`.
+        let tenth = 0.1f64;
+        let next = f64::from_bits(tenth.to_bits() + 1);
+        for copies in [3, 7, 17, 40, 333] {
+            let mut v = vec![tenth; copies];
+            v.extend([next, 5.0, 5.0 + 1e-9, 6.0]);
+            for k in 2..5 {
+                cases.push((v.clone(), k));
+            }
+        }
+        // Large k against n, with many empty clusters.
+        cases.push(((0..2000).map(|_| rng.value()).collect(), 500));
+        cases.push(((0..2000).map(|i| (i % 700) as f64).collect(), 500));
+        // Clusters whose sums overflow.
+        cases.push((
+            (0..300)
+                .map(|i| f64::MAX * (1.0 - (i % 50) as f64 * 1e-3) * [1.0, -1.0][i % 2])
+                .collect(),
+            40,
+        ));
+        for (mut values, k) in cases {
+            values.sort_by(|a, b| a.total_cmp(b));
+            if values.first() == values.last() {
+                continue;
+            }
+            let fast = kmeans_edges(&values, k, 100);
+            let reference = kmeans_edges_reference(&values, k, 100);
+            let bits = |e: &[f64]| e.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&fast),
+                bits(&reference),
+                "k = {k}, values = {values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_kmeans_fits_300k_rows_with_default_n_bins() {
+        // A per-fit budget of `2 * n * k * 100` comparisons against 2^28 used
+        // to reject any column of more than about 268k rows at n_bins = 5.
+        let values: Vec<f64> = (0..300_000u32)
+            .map(|i| (i % 1000) as f64 + (i / 1000) as f64 * 1e-3)
+            .collect();
+        let mut kb = KBinsDiscretizer::new().strategy(BinStrategy::KMeans);
+        kb.fit(make_df(&values)).unwrap();
+        assert_eq!(kb.effective_bins("x"), Some(5));
+    }
+
+    #[test]
+    fn test_kmeans_large_n_bins_is_not_quadratic() {
+        // A full scan of the centers costs n * k per iteration: 4e6 here and
+        // 1e10 for the second column, for up to 100 iterations.
+        for (n, k) in [(4_000u32, 1_000), (200_000, 50_000)] {
+            let values: Vec<f64> = (0..n).map(|i| f64::from(i).powf(1.5)).collect();
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(k)
+                .strategy(BinStrategy::KMeans);
+            kb.fit(make_df(&values)).unwrap();
+            let bins = kb.effective_bins("x").unwrap();
+            assert!(bins > 1 && bins <= k, "{bins}");
+        }
+    }
+
+    #[test]
+    fn test_kmeans_overflowed_means_are_one_pass() {
+        // Every cluster's sum overflows; recomputing each one's mean with its
+        // own pass over the values would be n * k per iteration.
+        let values: Vec<f64> = (0..100_000u32)
+            .map(|i| f64::MAX * (0.5 + f64::from(i) / 200_000.0))
+            .collect();
+        let mut kb = KBinsDiscretizer::new()
+            .n_bins(10_000)
+            .strategy(BinStrategy::KMeans);
+        kb.fit(make_df(&values)).unwrap();
+        let edges = &kb.bin_edges.as_ref().unwrap()[0].edges;
+        assert!(edges.iter().all(|e| e.is_finite()), "{edges:?}");
+        assert!(edges.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[track_caller]
+    fn assert_unfitted(kb: &KBinsDiscretizer, df: &DataFrame) {
+        let err = kb.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let names: Vec<String> = df
+            .get_column_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        let err = kb.feature_names_out(&names).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        assert_eq!(kb.effective_bins("x"), None);
+    }
+
+    /// #266: a builder call after `fit` must drop the edges learned for the
+    /// old configuration, including a strategy that keeps the same
+    /// batched-fit statistics and an encoding change, and a refit matches a
+    /// freshly built discretizer.
+    #[test]
+    fn test_builders_after_fit_clear_fitted_state() {
+        let df = make_df(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 20.0]);
+        let make = || KBinsDiscretizer::new().n_bins(2);
+        type Builder = fn(KBinsDiscretizer) -> KBinsDiscretizer;
+        let builders: [Builder; 6] = [
+            |kb| kb.n_bins(3),
+            |kb| kb.strategy(BinStrategy::KMeans),
+            |kb| kb.strategy(BinStrategy::Quantile),
+            |kb| kb.encode(EncodeMode::OneHot),
+            |kb| kb.encode(EncodeMode::OneHotDropFirst),
+            |kb| kb.encode(EncodeMode::Ordinal),
+        ];
+        for builder in builders {
+            let mut kb = make();
+            kb.fit(df.clone()).unwrap();
+            let mut kb = builder(kb);
+            assert_unfitted(&kb, &df);
+
+            kb.fit(df.clone()).unwrap();
+            let mut fresh = builder(make());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                kb.transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap())
+            );
+            assert_eq!(kb.effective_bins("x"), fresh.effective_bins("x"));
+        }
+    }
+
+    /// #266: `fit` checks the edges against the encoding, so switching to a
+    /// one-hot mode after an `Ordinal` fit must not skip those checks; the
+    /// failed refit leaves the discretizer unfitted.
+    #[test]
+    fn test_encode_after_fit_rechecks_the_new_encoding() {
+        // A constant column has a single bin, which OneHotDropFirst rejects.
+        let constant = make_df(&[3.0, 3.0, 3.0]);
+        let mut kb = KBinsDiscretizer::new();
+        kb.fit(constant.clone()).unwrap();
+        let mut kb = kb.encode(EncodeMode::OneHotDropFirst);
+        assert_unfitted(&kb, &constant);
+        let err = kb.fit(constant.clone()).unwrap_err();
+        assert!(err.to_string().contains("single bin"), "{err}");
+        assert_unfitted(&kb, &constant);
+
+        // `x_bin_0` is passed through, so the one-hot output would repeat it.
+        let x = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 3.0, 4.0]));
+        let passthrough = Column::from(Series::new("x_bin_0".into(), &["a", "b", "c", "d"]));
+        let df = DataFrame::new(4, vec![x, passthrough]).unwrap();
+        let mut kb = KBinsDiscretizer::new().n_bins(2);
+        kb.fit(df.clone()).unwrap();
+        let mut kb = kb.encode(EncodeMode::OneHot);
+        assert_unfitted(&kb, &df);
+        let err = kb.fit(df.clone()).unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        assert_unfitted(&kb, &df);
+
+        let mut kb = kb.encode(EncodeMode::Ordinal);
+        kb.fit(df.clone()).unwrap();
+        assert_eq!(kb.effective_bins("x"), Some(2));
+    }
+
+    /// #266: a builder call after `finalize_fit` clears the fit until the next
+    /// `finalize_fit`, which uses the new configuration from the retained
+    /// batches.
+    #[test]
+    fn test_builders_after_finalize_fit_require_refinalize() {
+        let parts = [
+            make_df(&[0.0, 1.0, 2.0, 3.0]),
+            make_df(&[4.0, 5.0, 6.0, 7.0]),
+        ];
+        let whole = make_df(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let mut want = KBinsDiscretizer::new().n_bins(4).encode(EncodeMode::OneHot);
+        want.fit(whole.clone()).unwrap();
+        let want = want.transform(whole.clone()).unwrap();
+
+        let mut kb = KBinsDiscretizer::new().n_bins(2);
+        kb.fit_batches(parts).unwrap();
+        let mut kb = kb.n_bins(4);
+        assert_unfitted(&kb, &whole);
+        kb.finalize_fit().unwrap();
+        let mut kb = kb.encode(EncodeMode::OneHot);
+        assert_unfitted(&kb, &whole);
+        kb.finalize_fit().unwrap();
+        assert!(kb.transform(whole.clone()).unwrap().equals(&want));
+
+        // Switching to `KMeans` clears the fit while keeping the batches;
+        // `finalize_fit` rejects `KMeans`, and switching back finalizes them.
+        let mut kb = kb.strategy(BinStrategy::KMeans);
+        assert_unfitted(&kb, &whole);
+        let err = kb.finalize_fit().unwrap_err();
+        assert!(err.to_string().contains("KMeans"), "{err}");
+        assert_unfitted(&kb, &whole);
+        let mut kb = kb.strategy(BinStrategy::Uniform);
+        kb.finalize_fit().unwrap();
+        assert!(kb.transform(whole).unwrap().equals(&want));
     }
 }
