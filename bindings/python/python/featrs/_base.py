@@ -245,7 +245,7 @@ class FeatrsTransformer:
         df, container = self._input(X, reset=False)
         return self._output(core.transform(df), container, df)
 
-    def fit_transform(self, X: Any, y: Any = None, **fit_params: Any) -> Any:
+    def fit_transform(self, X: Any, y: Any = None) -> Any:
         """Fit on ``X``, then transform it, in one native call."""
         df, container = self._input(X, reset=True)
         native = self._make_native()
@@ -393,7 +393,7 @@ class SupervisedMixin:
         self._core = native
         return self
 
-    def fit_transform(self: Any, X: Any, y: Any = None, **fit_params: Any) -> Any:
+    def fit_transform(self: Any, X: Any, y: Any = None) -> Any:
         """Fit on ``X`` and ``y``, then transform ``X``, in one native call."""
         if y is None:
             raise InvalidInputError(
