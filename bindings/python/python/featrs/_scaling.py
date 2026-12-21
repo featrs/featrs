@@ -27,7 +27,9 @@ class StandardScaler(InverseTransformMixin, FeatrsTransformer):
     Notes
     -----
     With ``with_std=True``, fitting a constant ``Float64`` column raises
-    ``ComputationError`` instead of using a scale of 1. Set
+    ``ComputationError`` instead of using a scale of 1. If the column sum
+    overflows and produces a non-finite mean, fitting raises
+    ``InvalidInputError`` before the zero-variance check. Set
     ``with_std=False`` to disable standard-deviation scaling.
     """
 
