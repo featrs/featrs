@@ -87,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[1e155, 1e155]` under L2) by first dividing by their largest absolute value,
   instead of rejecting them. Only a row with an infinite value is still
   rejected (#651).
+- `SelectPercentile` treats `-0.0` and `0.0` scores as equal, as
+  `SelectKBest` does, so the column name breaks the tie between them (#658).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
   values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `RatioFeatures` reports the generated column when finite inputs overflow
@@ -852,6 +854,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.4.0] - 2026-08-25
 
 ### Added
+
+- `PowerTransformer` for Yeo-Johnson and Box-Cox power transformations,
+  with per-column maximum-likelihood lambda estimation and optional
+  standardization (#130).
 
 - `ExpandingAggregator` for computing expanding (cumulative) window
   statistics — mean, sum, min, max, and population standard deviation — where
