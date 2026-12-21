@@ -232,6 +232,182 @@ fn feature_generators_match() {
 }
 
 #[test]
+fn time_series_collisions_report_the_rejecting_phase() {
+    fn check(mut t: impl DataFrameTransformer, who: &str, generated: &str) {
+        let input = frame(
+            2,
+            vec![f64_col(generated, &[3.0, 4.0]), f64_col("a", &[1.0, 2.0])],
+        );
+        let check_error = |error: Error, phase: &str| {
+            let Error::InvalidInput(message) = error else {
+                panic!("unexpected error: {error:?}");
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "{who}.{phase}: generated column '{generated}' collides with an existing column. \
+                     Rename the input column or remove the repeated configured column."
+                )
+            );
+        };
+
+        check_error(t.fit(input.clone()).unwrap_err(), "fit");
+        t.fit(numeric_df()).unwrap();
+        check_error(
+            t.feature_names_out(&names(&input)).unwrap_err(),
+            "feature_names_out",
+        );
+        check_error(t.transform(input).unwrap_err(), "transform");
+    }
+
+    check(CyclicalEncoder::new(&["a"], 24), "CyclicalEncoder", "a_cos");
+    check(Difference::diff(&["a"], 1), "Difference", "a_diff_1");
+    check(
+        ExpandingAggregator::new(&["a"], ExpandingFn::Mean),
+        "ExpandingAggregator",
+        "a_expanding_mean",
+    );
+    // The second period's name is the one already in the input.
+    check(Lagger::new(&["a"], &[1, 2]), "Lagger", "a_lag_2");
+    check(
+        RollingAggregator::new(&["a"], 2, RollingFn::Mean),
+        "RollingAggregator",
+        "a_mean_2",
+    );
+}
+
+/// A repeated configured column generates the same name twice, so `fit`
+/// rejects it and leaves the transformer unfitted for later phases.
+#[test]
+fn time_series_repeated_configured_columns_are_rejected_at_fit() {
+    fn check(mut t: impl DataFrameTransformer, who: &str, generated: &str) {
+        let Error::InvalidInput(message) = t.fit(numeric_df()).unwrap_err() else {
+            panic!("expected InvalidInput");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "{who}.fit: generated column '{generated}' collides with an existing column. \
+                 Rename the input column or remove the repeated configured column."
+            )
+        );
+        assert!(matches!(
+            t.feature_names_out(&names(&numeric_df())),
+            Err(Error::NotFitted(_))
+        ));
+        assert!(matches!(
+            t.transform(numeric_df()),
+            Err(Error::NotFitted(_))
+        ));
+    }
+
+    check(Lagger::new(&["a", "b", "a"], &[1]), "Lagger", "a_lag_1");
+    check(
+        RollingAggregator::new(&["a", "b", "a"], 2, RollingFn::Mean),
+        "RollingAggregator",
+        "a_mean_2",
+    );
+}
+
+#[test]
+fn time_series_plans_report_the_first_missing_configured_source() {
+    fn check(mut t: impl DataFrameTransformer, who: &str) {
+        t.fit(numeric_df()).unwrap();
+        // Expanding checks every source before checking generated names.
+        let input = ["a".to_owned(), "a_expanding_mean".to_owned()];
+        let error = t.feature_names_out(&input).unwrap_err();
+        let Error::InvalidInput(message) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            message,
+            format!("{who}.feature_names_out: column 'c' not found in the input columns.")
+        );
+    }
+
+    let columns = ["a", "c", "b"];
+    check(CyclicalEncoder::new(&columns, 24), "CyclicalEncoder");
+    check(Difference::diff(&columns, 1), "Difference");
+    check(
+        ExpandingAggregator::new(&columns, ExpandingFn::Mean),
+        "ExpandingAggregator",
+    );
+    check(Lagger::new(&columns, &[1, 2]), "Lagger");
+    check(
+        RollingAggregator::new(&columns, 2, RollingFn::Mean),
+        "RollingAggregator",
+    );
+}
+
+#[test]
+fn time_series_wide_plans_keep_input_and_generation_order() {
+    let columns: Vec<_> = (0..512).map(|i| format!("x{i}")).collect();
+    let input = frame(
+        2,
+        columns
+            .iter()
+            .map(|col| f64_col(col, &[1.0, 2.0]))
+            .collect(),
+    );
+    let sources: Vec<_> = columns
+        .iter()
+        .rev()
+        .step_by(2)
+        .map(String::as_str)
+        .collect();
+    let check = |t: &mut dyn DataFrameTransformer, suffixes: &[&str]| {
+        t.fit(input.clone()).unwrap();
+        let mut expected = columns.clone();
+        for source in &sources {
+            for suffix in suffixes {
+                expected.push(format!("{source}_{suffix}"));
+            }
+        }
+        assert_eq!(t.feature_names_out(&columns).unwrap(), expected);
+        assert_eq!(names(&t.transform(input.clone()).unwrap()), expected);
+    };
+
+    check(&mut CyclicalEncoder::new(&sources, 24), &["sin", "cos"]);
+    check(&mut Difference::diff(&sources, 1), &["diff_1"]);
+    check(&mut Difference::pct_change(&sources, 1), &["pct_1"]);
+    check(
+        &mut ExpandingAggregator::new(&sources, ExpandingFn::Mean),
+        &["expanding_mean"],
+    );
+    check(&mut Lagger::new(&sources, &[1, 2]), &["lag_1", "lag_2"]);
+    check(
+        &mut RollingAggregator::new(&sources, 2, RollingFn::Mean),
+        &["mean_2"],
+    );
+}
+
+/// Lag and rolling plans index the growing schema, so a very wide schema is
+/// planned in time linear in its width instead of rescanning the names for
+/// every source and generated column.
+#[test]
+fn lag_and_rolling_plan_very_wide_schemas_in_order() {
+    let columns: Vec<_> = (0..20_000).map(|i| format!("x{i}")).collect();
+    let input = frame(1, columns.iter().map(|col| f64_col(col, &[1.0])).collect());
+    let sources: Vec<_> = columns.iter().map(String::as_str).collect();
+    let check = |t: &mut dyn DataFrameTransformer, suffixes: &[&str]| {
+        t.fit(input.clone()).unwrap();
+        let mut expected = columns.clone();
+        for source in &sources {
+            for suffix in suffixes {
+                expected.push(format!("{source}_{suffix}"));
+            }
+        }
+        assert_eq!(t.feature_names_out(&columns).unwrap(), expected);
+    };
+
+    check(&mut Lagger::new(&sources, &[1, 2]), &["lag_1", "lag_2"]);
+    check(
+        &mut RollingAggregator::new(&sources, 2, RollingFn::Mean),
+        &["mean_2"],
+    );
+}
+
+#[test]
 fn polynomial_schema_rejects_passthrough_name_collisions() {
     let mut polynomial = PolynomialFeatures::new(2).unwrap().include_bias(true);
     polynomial.fit(numeric_df()).unwrap();

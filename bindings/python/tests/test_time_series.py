@@ -116,6 +116,33 @@ def test_rolling_missing_values_match_pandas(function, series, rng) -> None:
     np.testing.assert_allclose(out, theirs.to_numpy(), rtol=1e-9, atol=1e-9)
 
 
+def test_rolling_work_shared_across_columns() -> None:
+    df = pl.DataFrame({"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0]})
+    est = featrs.RollingAggregator(window=2, max_rolling_work=8)
+    assert est.fit_transform(df).shape == (3, 4)
+    est.set_params(max_rolling_work=7).fit(df)
+    with pytest.raises(InvalidInputError, match="max_rolling_work budget of 7"):
+        est.transform(df)
+
+
+@pytest.mark.parametrize("function", ["min", "max"])
+def test_rolling_extreme_fold_budget(function) -> None:
+    est = featrs.RollingAggregator(window=2, function=function, max_rolling_work=3)
+    assert est.fit_transform(pl.DataFrame({"x": [1.0, 2.0, 3.0]})).shape == (3, 2)
+    with pytest.raises(InvalidInputError, match="max_rolling_work"):
+        est.transform(pl.DataFrame({"x": [np.nan, np.nan, np.nan]}))
+
+
+def test_legacy_rolling_params() -> None:
+    cls = featrs.RollingAggregator
+    state = cls(window=2).__getstate__()
+    del state["max_rolling_work"]
+    restored = cls.__new__(cls)
+    restored.__setstate__(state)
+    assert restored.get_params()["max_rolling_work"] is None
+    assert restored.fit_transform(pl.DataFrame({"x": [1.0, 2.0]})).shape == (2, 2)
+
+
 def test_rolling_polars_nan_is_a_value() -> None:
     x = [1.0, np.nan, 3.0, 4.0]
     assert _out(featrs.RollingAggregator(window=2, function="max"), np.array(x)).tolist()[1:] == [
@@ -164,6 +191,8 @@ def test_aggregators_require_float_columns() -> None:
     [
         (featrs.RollingAggregator(window=1), "window must be >= 2"),
         (featrs.RollingAggregator(window=-3), "negative"),
+        (featrs.RollingAggregator(window=2, max_rolling_work=0), "max_rolling_work must be >= 1"),
+        (featrs.RollingAggregator(window=2, max_rolling_work=-1), "negative"),
         (featrs.RollingAggregator(window=3, function="median"), "function must be one of"),  # type: ignore[arg-type]
         (featrs.ExpandingAggregator(min_periods=0), "min_periods must be >= 1"),
         (featrs.ExpandingAggregator(function="var"), "function must be one of"),  # type: ignore[arg-type]

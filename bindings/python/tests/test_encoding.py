@@ -549,6 +549,24 @@ def test_string_cleaner_invalid_replacements_are_parameter_errors(replacements) 
         featrs.StringCleaner(replacements=replacements).fit(pl.DataFrame({"t": ["a"]}))
 
 
+def test_string_cleaner_replacement_growth_budget() -> None:
+    df = pl.DataFrame({"t": ["a", "a"]})
+    cleaner = featrs.StringCleaner(replacements=[("a", "$0$0")], max_replacement_work=1)
+    with pytest.raises(InvalidInputError, match="max_replacement_work"):
+        cleaner.fit_transform(df)
+    same_size = featrs.StringCleaner(replacements=[("a", "b")], max_replacement_work=0)
+    assert same_size.fit_transform(df)["t"].to_list() == ["b", "b"]
+
+
+def test_string_cleaner_legacy_pickle_defaults_to_native_budget() -> None:
+    state = featrs.StringCleaner(replacements=[("a", "aa")]).__getstate__()
+    del state["max_replacement_work"]
+    restored = featrs.StringCleaner.__new__(featrs.StringCleaner)
+    restored.__setstate__(state)
+    assert restored.get_params()["max_replacement_work"] is None
+    assert restored.fit_transform(pl.DataFrame({"t": ["a"]}))["t"].to_list() == ["aa"]
+
+
 def test_string_cleaner_errors() -> None:
     with pytest.raises(InvalidParameterError, match="case_style"):
         featrs.StringCleaner(case_style="snake").fit(pl.DataFrame({"t": ["a"]}))  # type: ignore[arg-type]

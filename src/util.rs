@@ -83,23 +83,32 @@ pub const DEFAULT_MAX_TERMS: usize = 1_000_000;
 /// keys. Raise it with the transformer's `max_term_bytes` setter.
 pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
 
-/// The default `max_ngram_work` budget for
-/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer):
-/// the sum of candidate n-gram lengths allowed per document during `fit`
-/// or `transform`.
+/// Default per-document n-gram work budget during `fit` or `transform`.
+///
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// counts candidate characters.
+/// [`CountVectorizer`](crate::preprocessing::text::count_vectorizer::CountVectorizer)
+/// and [`TFIDFVectorizer`](crate::preprocessing::text::tfidf_vectorizer::TFIDFVectorizer)
+/// count candidate UTF-8 bytes, including joining spaces. Each occurrence
+/// counts, even when the same n-gram repeats within a document.
 ///
 /// This bounds time, not memory. Memory budgets cannot see a document that
 /// offers few distinct keys but walks a huge number of occurrences:
 /// `"a".repeat(1500)` under `ngram_range(1, 1500)` holds only 1,500 distinct
 /// terms, about 130 KB, yet reaches them through 563,625,500 characters of
 /// hashing. The transformer rejects such a document before generating its
-/// first n-gram, and raises the budget with its `max_ngram_work` setter.
+/// first n-gram. Raise the budget with the `max_ngram_work` setter.
 pub const DEFAULT_MAX_NGRAM_WORK: usize = 256 * 1024 * 1024;
+
+/// Default work limit across all columns in one rolling transform.
+/// See [`RollingAggregator::max_rolling_work`](crate::time_series::rolling::RollingAggregator::max_rolling_work)
+/// for the cost of each statistic.
+pub const DEFAULT_MAX_ROLLING_WORK: usize = 100_000_000;
 
 /// The number of pairs `(i, j)` with `i < j` among `n` items, plus the `n`
 /// pairs with `i == j` when `include_self` is set, or `None` when the count
 /// overflows `usize`.
-pub(crate) fn pair_count(n: usize, include_self: bool) -> Option<usize> {
+fn pair_count(n: usize, include_self: bool) -> Option<usize> {
     let n = n as u128;
     let pairs = if include_self {
         n * (n + 1) / 2
@@ -127,6 +136,72 @@ pub(crate) fn check_term_count(who: &str, terms: Option<usize>, max_terms: usize
              budget of {max_terms}. Reduce the generated terms."
         ))),
     }
+}
+
+/// Check both limits before formatting pair names, including for a
+/// deserialized plan that may never have passed through fit.
+pub(crate) fn check_pair_budgets(
+    who: &str,
+    columns: &[String],
+    separator: &str,
+    include_self: bool,
+    directions: usize,
+    max_terms: usize,
+) -> Result<()> {
+    if columns.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "{who}: expected at least one fitted column."
+        )));
+    }
+    check_term_count(
+        who,
+        pair_count(columns.len(), include_self).and_then(|n| n.checked_mul(directions)),
+        max_terms,
+    )?;
+    check_generated_name_bytes(
+        who,
+        pair_name_bytes(columns, separator, include_self, directions),
+    )?;
+    Ok(())
+}
+
+/// Total UTF-8 bytes for pair names, including separators and reciprocals.
+fn pair_name_bytes(
+    columns: &[String],
+    separator: &str,
+    include_self: bool,
+    directions: usize,
+) -> Option<usize> {
+    let n = columns.len();
+    let pairs = pair_count(n, include_self)?;
+    if pairs == 0 {
+        return Some(0);
+    }
+
+    // Each source name occurs once with every other name, and twice more
+    // when a self pair is included. Reciprocals repeat the entire byte cost.
+    let occurrences = n
+        .saturating_sub(1)
+        .checked_add(if include_self { 2 } else { 0 })?;
+    let source_bytes = columns
+        .iter()
+        .try_fold(0usize, |sum, name| sum.checked_add(name.len()))?;
+    source_bytes
+        .checked_mul(occurrences)?
+        .checked_add(pairs.checked_mul(separator.len())?)?
+        .checked_mul(directions)
+}
+
+/// Reject an overflowing or excessive sum of generated name lengths.
+pub(crate) fn check_generated_name_bytes(who: &str, bytes: Option<usize>) -> Result<usize> {
+    bytes
+        .filter(|&n| n <= DEFAULT_MAX_OUTPUT_NAME_BYTES)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{who}: generated names exceed the {DEFAULT_MAX_OUTPUT_NAME_BYTES}-byte budget. \
+                 Select fewer columns, reduce expansion, or shorten column names."
+            ))
+        })
 }
 
 /// Check names before appending columns because `DataFrame::with_column`
@@ -573,6 +648,27 @@ pub(crate) fn series_div(
 /// setter.
 pub const DEFAULT_MAX_OUTPUT_CELLS: usize = 100_000_000;
 
+/// Generated column names may total up to 256 MiB of UTF-8 text by default.
+/// This limit is fixed for interaction, ratio, and polynomial features.
+/// Intermediate copies and collection overhead can increase peak memory use.
+///
+/// [`OneHotEncoder`](crate::preprocessing::encoder::OneHotEncoder) uses this
+/// as its default `max_output_name_bytes` budget.
+///
+/// One-hot output names are `{column}_{category}` strings, one per emitted
+/// column, so a few long categories or many short ones can demand gigabytes of
+/// names before a single cell is written, independently of the
+/// [`DEFAULT_MAX_OUTPUT_CELLS`] budget on the values. The encoder sums the
+/// UTF-8 bytes of every name it would emit during `fit`, `transform`, and
+/// feature-name projection, and rejects a plan over budget with an
+/// [`Error::InvalidInput`] before allocating any name. Raise it with the
+/// encoder's `max_output_name_bytes` setter.
+pub const DEFAULT_MAX_OUTPUT_NAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default limit on UTF-8 bytes added by regex replacements in one
+/// [`StringCleaner`](crate::StringCleaner) transform (256 MiB).
+pub const DEFAULT_MAX_REPLACEMENT_WORK: usize = 256 * 1024 * 1024;
+
 /// Reject a dense output of `rows` by `features` cells that exceeds
 /// `max_cells`, before the caller allocates it.
 ///
@@ -601,10 +697,70 @@ pub(crate) fn check_output_cells(
     }
 }
 
+/// Exercise all three entry points, simulating a previously fitted model
+/// that was loaded without running the current fit checks.
+#[cfg(test)]
+pub(crate) fn assert_generated_name_budget<T>(
+    mut transformer: T,
+    set_fitted: impl FnOnce(&mut T, Vec<String>),
+) where
+    T: crate::traits::Fit<DataFrame, Output = ()>
+        + crate::traits::Transform<DataFrame, Output = DataFrame>
+        + crate::traits::FeatureNamesOut,
+{
+    use polars::prelude::{Column, NamedFrom};
+
+    // About 1 MiB of input names, but 32,640 pairs of over 8 KiB each.
+    let prefix = "é".repeat(2100);
+    let names: Vec<_> = (0..256).map(|i| format!("{prefix}{i:03}")).collect();
+    let columns = names
+        .iter()
+        .map(|name| Column::from(Series::new(name.as_str().into(), [1.0_f64])))
+        .collect();
+    let df = DataFrame::new(1, columns).unwrap();
+    let assert_over_budget = |err: Error| {
+        assert!(matches!(err, Error::InvalidInput(msg) if msg.contains("generated names exceed")));
+    };
+    assert_over_budget(transformer.fit(df.clone()).unwrap_err());
+    set_fitted(&mut transformer, names.clone());
+    assert_over_budget(transformer.feature_names_out(&names).unwrap_err());
+    assert_over_budget(transformer.transform(df).unwrap_err());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use polars::prelude::{Column, NamedFrom};
+
+    #[test]
+    fn pair_budgets_reject_empty_plans_but_allow_a_single_column() {
+        assert!(matches!(
+            check_pair_budgets("Test", &[], "_x_", false, 1, 0),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(check_pair_budgets("Test", &["a".into()], "_x_", false, 1, 0).is_ok());
+    }
+
+    #[test]
+    fn pair_name_bytes_counts_utf8_separators_self_pairs_and_reciprocals() {
+        let names = ["é".into(), "abc".into(), "".into()];
+        assert_eq!(pair_name_bytes(&names, "_x_", false, 1), Some(19));
+        assert_eq!(pair_name_bytes(&names, "_x_", true, 1), Some(38));
+        assert_eq!(pair_name_bytes(&names, "_div_", false, 2), Some(50));
+        assert_eq!(pair_name_bytes(&names[..1], "_x_", false, 1), Some(0));
+        assert_eq!(pair_name_bytes(&names, "_x_", false, usize::MAX), None);
+    }
+
+    #[test]
+    fn generated_name_byte_budget_rejects_excess_and_overflow() {
+        assert!(check_generated_name_bytes("Test", Some(DEFAULT_MAX_OUTPUT_NAME_BYTES)).is_ok());
+        for bytes in [Some(DEFAULT_MAX_OUTPUT_NAME_BYTES + 1), None] {
+            assert!(matches!(
+                check_generated_name_bytes("Test", bytes),
+                Err(Error::InvalidInput(msg)) if msg.contains("generated names exceed")
+            ));
+        }
+    }
 
     #[test]
     fn test_pair_count_matches_enumeration_and_detects_overflow() {

@@ -5,11 +5,12 @@
 
 use super::statistics::{window_mean, window_std_dev};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::DEFAULT_MAX_ROLLING_WORK;
 use polars::prelude::*;
 
-use super::{column_names, ensure_new_column, push_generated};
+use super::{OutputNamePlanner, column_names, ensure_new_column};
 
 /// Rolling window function to apply.
 #[derive(Clone, Copy)]
@@ -40,6 +41,9 @@ pub enum RollingFn {
 /// and `feature_names_out` also return [`Error::InvalidInput`] when a
 /// generated name already exists, instead of overwriting that column.
 ///
+/// Each `transform` shares a [work budget](Self::max_rolling_work) across
+/// columns and returns [`Error::InvalidInput`] if the limit is exceeded.
+///
 /// # Example
 ///
 /// ```rust
@@ -62,6 +66,33 @@ pub struct RollingAggregator {
     columns: Vec<String>,
     window_size: usize,
     function: RollingFn,
+    #[cfg_attr(feature = "serde", serde(default = "default_max_rolling_work"))]
+    max_rolling_work: usize,
+}
+
+#[cfg(feature = "serde")]
+fn default_max_rolling_work() -> usize {
+    DEFAULT_MAX_ROLLING_WORK
+}
+
+/// Local to one transform, including any full-window folds in the deque path.
+struct WorkBudget {
+    limit: usize,
+    remaining: usize,
+}
+
+impl WorkBudget {
+    fn charge(&mut self, count: usize, cost: usize) -> Result<()> {
+        self.remaining = count
+            .checked_mul(cost)
+            .and_then(|work| self.remaining.checked_sub(work))
+            .ok_or_else(|| Error::InvalidInput(format!(
+                "RollingAggregator.transform: exceeded the max_rolling_work budget of {}. \
+                 Reduce the rows, columns or window size, or raise the limit with .max_rolling_work(n).",
+                self.limit
+            )))?;
+        Ok(())
+    }
 }
 
 impl RollingAggregator {
@@ -73,10 +104,70 @@ impl RollingAggregator {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             window_size,
             function,
+            max_rolling_work: DEFAULT_MAX_ROLLING_WORK,
         }
     }
 
-    fn rolling_series(&self, s: &Series) -> Result<Series> {
+    /// Set the work limit per transform (default [`DEFAULT_MAX_ROLLING_WORK`]).
+    ///
+    /// Mean, sum and standard deviation charge the window size once for each
+    /// complete, null-free window, even if the statistic takes multiple passes.
+    /// Min and max charge one unit per row per column, plus the window size
+    /// for each fallback fold (all NaNs, or both signs of zero tied for the
+    /// extreme). All configured columns share the limit.
+    ///
+    /// This clears fitted state. Call `fit` again after changing the limit.
+    pub fn max_rolling_work(mut self, n: usize) -> Self {
+        self.max_rolling_work = n;
+        self.fitted = false;
+        self
+    }
+
+    fn source<'a>(frame: &'a DataFrame, col: &str) -> Result<&'a Column> {
+        frame.column(col).map_err(|e| {
+            Error::InvalidInput(format!(
+                "RollingAggregator.transform: column '{col}' not found. {e}"
+            ))
+        })
+    }
+
+    // Reserve all predictable work before computing the first output column.
+    // Only extrema fallback folds depend on the values themselves.
+    fn reserve_work(&self, x: &DataFrame) -> Result<WorkBudget> {
+        let mut budget = WorkBudget {
+            limit: self.max_rolling_work,
+            remaining: self.max_rolling_work,
+        };
+        if matches!(self.function, RollingFn::Min | RollingFn::Max) {
+            budget.charge(self.columns.len(), x.height())?;
+        } else if x.height() >= self.window_size {
+            for name in &self.columns {
+                let col = Self::source(x, name)?;
+                let nulls = col.null_count();
+                let windows = if nulls == 0 {
+                    x.height() - self.window_size + 1
+                } else if x.height() - nulls < self.window_size {
+                    0
+                } else {
+                    // A window can end at each row with at least window_size
+                    // consecutive non-nulls, including across chunk boundaries.
+                    let mut run = 0;
+                    col.f64()
+                        .map_err(|_| Error::InvalidInput("column must be f64".into()))?
+                        .iter()
+                        .filter(|value| {
+                            run = if value.is_some() { run + 1 } else { 0 };
+                            run >= self.window_size
+                        })
+                        .count()
+                };
+                budget.charge(windows, self.window_size)?;
+            }
+        }
+        Ok(budget)
+    }
+
+    fn rolling_series(&self, s: &Series, budget: &mut WorkBudget) -> Result<Series> {
         let ca = s
             .f64()
             .map_err(|_| Error::InvalidInput("column must be f64".into()))?;
@@ -87,12 +178,12 @@ impl RollingAggregator {
             // NaN values are ignored for Min and Max, matching
             // `ExpandingAggregator`. A window whose values are all NaN
             // therefore yields NaN, not an infinite fold seed.
-            RollingFn::Min => {
-                rolling_extreme(&vals, w, f64::min, |candidate, kept| candidate < kept)
-            }
-            RollingFn::Max => {
-                rolling_extreme(&vals, w, f64::max, |candidate, kept| candidate > kept)
-            }
+            RollingFn::Min => rolling_extreme(&vals, w, budget, f64::min, |candidate, kept| {
+                candidate < kept
+            })?,
+            RollingFn::Max => rolling_extreme(&vals, w, budget, f64::max, |candidate, kept| {
+                candidate > kept
+            })?,
             function => {
                 // The newest null at or before the current row. A window holds a
                 // null exactly when that row falls inside it, so the check is
@@ -128,7 +219,7 @@ impl RollingAggregator {
     }
 }
 
-/// Rolling minimum or maximum in O(n) with a monotonic deque.
+/// Rolling minimum or maximum with a linear deque pass plus fallback folds.
 ///
 /// `fold` is `f64::min` or `f64::max`, and `better(candidate, kept)` is the
 /// matching `<` or `>`.
@@ -143,9 +234,10 @@ impl RollingAggregator {
 fn rolling_extreme(
     vals: &[Option<f64>],
     w: usize,
+    budget: &mut WorkBudget,
     fold: fn(f64, f64) -> f64,
     better: impl Fn(f64, f64) -> bool,
-) -> Vec<Option<f64>> {
+) -> Result<Vec<Option<f64>>> {
     let mut deque = std::collections::VecDeque::with_capacity(w.min(vals.len()));
     let mut last_null = None;
     // Zeros of each sign inside the current window.
@@ -193,20 +285,17 @@ fn rolling_extreme(
             out.push(None);
             continue;
         }
-        let window = &vals[start..=i];
-        match deque.front().and_then(|&j| vals[j]) {
-            // Two signed zeros tie as the extreme, and the fold decides which
-            // one it returns.
-            Some(extreme) if extreme == 0.0 && negative_zeros > 0 && positive_zeros > 0 => {
-                out.push(window.iter().flatten().copied().reduce(fold));
-            }
-            Some(extreme) => out.push(Some(extreme)),
-            // Every value is NaN: the fold returns one of them, keeping its
-            // sign and payload.
-            None => out.push(window.iter().flatten().copied().reduce(fold)),
+        if let Some(extreme) = deque.front().and_then(|&j| vals[j])
+            && !(extreme == 0.0 && negative_zeros > 0 && positive_zeros > 0)
+        {
+            out.push(Some(extreme));
+            continue;
         }
+        // Only the fold can choose the exact NaN payload or sign of zero.
+        budget.charge(1, w)?;
+        out.push(vals[start..=i].iter().flatten().copied().reduce(fold));
     }
-    out
+    Ok(out)
 }
 
 impl RollingAggregator {
@@ -221,13 +310,12 @@ impl RollingAggregator {
             RollingFn::Sum => "sum",
         };
         // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
+        let mut plan = OutputNamePlanner::new(input_columns, "RollingAggregator", phase);
         for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "RollingAggregator")?;
-            let generated = format!("{col}_{fn_name}_{}", self.window_size);
-            push_generated(&mut names, generated, "RollingAggregator", phase)?;
+            plan.require(col)?;
+            plan.push_generated(format!("{col}_{fn_name}_{}", self.window_size))?;
         }
-        Ok(names)
+        Ok(plan.into_names())
     }
 }
 
@@ -279,19 +367,11 @@ impl Transform<DataFrame> for RollingAggregator {
         if !self.fitted {
             return Err(Error::NotFitted("RollingAggregator".into()));
         }
+        let mut budget = self.reserve_work(&x)?;
         let mut out = x.clone();
 
         for col in &self.columns {
-            let s = out
-                .column(col.as_str())
-                .map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "RollingAggregator.transform: column '{}' not found. {}",
-                        col, e
-                    ))
-                })?
-                .as_materialized_series()
-                .clone();
+            let s = Self::source(&out, col)?.as_materialized_series();
             let fn_name = match self.function {
                 RollingFn::Mean => "mean",
                 RollingFn::Std => "std",
@@ -301,7 +381,7 @@ impl Transform<DataFrame> for RollingAggregator {
             };
             let rolled_name = format!("{}_{}_{}", col, fn_name, self.window_size);
             ensure_new_column(&out, &rolled_name, "RollingAggregator")?;
-            let rolled = self.rolling_series(&s)?;
+            let rolled = self.rolling_series(s, &mut budget)?;
             out.with_column(rolled.with_name(rolled_name.as_str().into()).into())
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
@@ -419,6 +499,132 @@ mod tests {
             .unwrap()
             .iter()
             .collect()
+    }
+
+    #[test]
+    fn output_names_reject_repeated_columns_in_each_phase() {
+        let rolling = RollingAggregator::new(&["x", "y", "x"], 2, RollingFn::Mean);
+        let input = ["x".to_string(), "y".to_string()];
+        for phase in ["fit", "transform", "feature_names_out"] {
+            let err = rolling.output_names(&input, phase).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput(m)
+                    if m.starts_with(&format!("RollingAggregator.{phase}: generated column 'x_mean_2' collides"))),
+                "{phase}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_names_require_sources_from_the_growing_schema() {
+        // A later source may name an earlier generated column, as in `transform`.
+        let rolling = RollingAggregator::new(&["x", "x_sum_3", "z", "w"], 3, RollingFn::Sum);
+        let err = rolling
+            .output_names(&["x".to_string()], "feature_names_out")
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(m)
+                if m == "RollingAggregator.feature_names_out: column 'z' not found in the input columns."),
+            "{err:?}"
+        );
+        let names = RollingAggregator::new(&["x", "x_sum_3"], 3, RollingFn::Sum)
+            .output_names(&["x".to_string()], "feature_names_out")
+            .unwrap();
+        assert_eq!(names, ["x", "x_sum_3", "x_sum_3_sum_3"]);
+    }
+
+    fn assert_work_boundary(df: &DataFrame, function: RollingFn, window: usize, work: usize) {
+        let cols: Vec<_> = df
+            .get_column_names()
+            .into_iter()
+            .map(|name| name.as_str())
+            .collect();
+        let mut rolling = RollingAggregator::new(&cols, window, function).max_rolling_work(work);
+        rolling.fit(df.head(Some(1))).unwrap();
+        // Work depends on the transform input and resets between calls.
+        for _ in 0..2 {
+            rolling.transform(df.clone()).unwrap();
+        }
+        let mut tight = rolling.max_rolling_work(work - 1);
+        assert!(matches!(
+            tight.transform(df.clone()),
+            Err(Error::NotFitted(_))
+        ));
+        tight.fit(df.clone()).unwrap();
+        assert!(matches!(
+            tight.transform(df.clone()),
+            Err(Error::InvalidInput(msg)) if msg.contains("max_rolling_work")
+        ));
+    }
+
+    #[test]
+    fn work_counts_only_complete_null_free_windows_across_columns() {
+        let df = df!(
+            "x" => [1.0, 2.0, 3.0, 4.0, 5.0],
+            "y" => [Some(1.0), Some(2.0), None, Some(4.0), Some(5.0)],
+        )
+        .unwrap();
+        for function in [RollingFn::Mean, RollingFn::Sum, RollingFn::Std] {
+            // Four windows in x and two in y, including both sides of the null.
+            assert_work_boundary(&df, function, 2, 12);
+            let mut rolling = RollingAggregator::new(&["y"], 3, function).max_rolling_work(0);
+            rolling.fit(df.clone()).unwrap();
+            rolling.transform(df.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn oversized_window_costs_nothing_when_no_window_is_complete() {
+        let df = df!("x" => [1.0, 2.0]).unwrap();
+        let mut rolling =
+            RollingAggregator::new(&["x"], usize::MAX, RollingFn::Sum).max_rolling_work(0);
+        rolling.fit(df.clone()).unwrap();
+        let out = rolling.transform(df).unwrap();
+        assert_eq!(
+            out.column(&format!("x_sum_{}", usize::MAX))
+                .unwrap()
+                .null_count(),
+            2
+        );
+    }
+
+    #[test]
+    fn ordinary_extrema_charge_linear_work_even_for_large_windows() {
+        let df = df!("x" => vec![1.0; 20_100]).unwrap();
+        for (function, name) in [
+            (RollingFn::Min, "x_min_10000"),
+            (RollingFn::Max, "x_max_10000"),
+        ] {
+            let mut rolling = RollingAggregator::new(&["x"], 10_000, function);
+            rolling.fit(df.clone()).unwrap();
+            let out = rolling.transform(df.clone()).unwrap();
+            assert_eq!(out.column(name).unwrap().null_count(), 9_999);
+            assert_work_boundary(&df, function, 10_000, df.height());
+        }
+    }
+
+    #[test]
+    fn extrema_charge_each_fallback_fold_across_columns() {
+        let df = df!("nan" => [f64::NAN; 4], "zeros" => [0.0, -0.0, 0.0, -0.0]).unwrap();
+        for function in [RollingFn::Min, RollingFn::Max] {
+            // Two traversals of four rows, plus three folds per column.
+            assert_work_boundary(&df, function, 2, 8 + 6 * 2);
+            // Mixed zeros only require a fold when zero is the extreme.
+            let ordinary = df!("x" => [-1.0, 0.0, -0.0, 1.0]).unwrap();
+            assert_work_boundary(&ordinary, function, 4, 4);
+        }
+    }
+
+    #[test]
+    fn rolling_work_rejects_overflow_even_at_the_largest_limit() {
+        let mut budget = WorkBudget {
+            limit: usize::MAX,
+            remaining: usize::MAX,
+        };
+        assert!(matches!(
+            budget.charge(usize::MAX, 2),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]

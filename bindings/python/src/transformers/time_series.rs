@@ -77,18 +77,26 @@ native_transformer! {
         kind: unsupervised,
         inverse: no,
         serde: yes,
-        #[pyo3(signature = (columns, window, function = "mean".to_owned()))]
+        #[pyo3(signature = (columns, window, function = "mean".to_owned(), max_rolling_work = None))]
         fn new(
             columns: Vec<String>,
             window: usize,
             function: String,
+            max_rolling_work: Option<usize>,
         ) -> PyResult<featrs::RollingAggregator> {
             non_empty(&columns)?;
             let function = choice("function", &function, ROLLING_FNS)?;
             if window < 2 {
                 return Err(invalid_param(format!("window must be >= 2, got {window}")));
             }
-            Ok(featrs::RollingAggregator::new(&strs(&columns), window, function))
+            let mut rolling = featrs::RollingAggregator::new(&strs(&columns), window, function);
+            if let Some(n) = max_rolling_work {
+                if n == 0 {
+                    return Err(invalid_param("max_rolling_work must be >= 1, got 0"));
+                }
+                rolling = rolling.max_rolling_work(n);
+            }
+            Ok(rolling)
         }
     }
 }
