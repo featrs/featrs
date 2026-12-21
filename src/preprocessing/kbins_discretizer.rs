@@ -470,9 +470,12 @@ fn exact_uniform_edge(min: f64, max: f64, span: f64, i: f64, k: f64) -> Option<f
     if !product.is_finite() {
         return None;
     }
-    let span_err = {
-        let b = span - max;
-        (max - (span - b)) + (-min - b)
+    // Fast2Sum ordered by magnitude: the two-sum's `span - max` overflows when `min` is
+    // near `-f64::MAX`, this form does not.
+    let span_err = if max.abs() >= min.abs() {
+        -min - (span - max)
+    } else {
+        max - (span + min)
     };
     let product_err = span.mul_add(i, -product) + span_err * i;
     let quotient = product / k;
@@ -482,7 +485,7 @@ fn exact_uniform_edge(min: f64, max: f64, span: f64, i: f64, k: f64) -> Option<f
     let head = min + quotient;
     let b = head - min;
     let head_err = (min - (head - b)) + (quotient - b);
-    Some(head + (head_err + correction))
+    Some(head + (head_err + correction)).filter(|edge| edge.is_finite())
 }
 
 /// Build equal-population bin edges over sorted `values`.
@@ -1792,6 +1795,16 @@ mod tests {
                 col_vals(&streamed.transform(make_df(&vals)).unwrap(), "x"),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn test_uniform_edges_are_finite_for_a_minimum_near_minus_f64_max() {
+        // The two-sum of max - min overflowed here and left a NaN interior edge.
+        for (max, k) in [(-2.9937604643020797e292, 2), (-6.942564059100029e307, 10)] {
+            let edges = uniform_edges_between(-f64::MAX, max, k);
+            assert!(edges.iter().all(|e| e.is_finite()), "{edges:?}");
+            assert!(edges.windows(2).all(|w| w[0] <= w[1]), "{edges:?}");
         }
     }
 
