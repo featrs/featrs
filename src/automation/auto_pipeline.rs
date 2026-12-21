@@ -1203,7 +1203,10 @@ impl FeatureNamesOut for DropColumns {
 struct TargetEncoderStep {
     encoder: TargetEncoder,
     columns: Vec<String>,
-    target: DataFrame,
+    /// Training target, held only until `fit` succeeds: the fitted encoder
+    /// keeps per-category statistics, so retaining the rows afterwards would
+    /// keep the full target column alive for the pipeline's lifetime.
+    target: Option<DataFrame>,
     fitted: bool,
 }
 
@@ -1212,7 +1215,7 @@ impl TargetEncoderStep {
         Self {
             encoder: TargetEncoder::new(),
             columns,
-            target,
+            target: Some(target),
             fitted: false,
         }
     }
@@ -1222,11 +1225,29 @@ impl Fit<DataFrame> for TargetEncoderStep {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
+        // Check the consumed-target guard before touching any state, so a
+        // rejected re-fit leaves the fitted encoder usable.
+        let target = self.target.take().ok_or_else(|| {
+            Error::InvalidInput(
+                "TargetEncoderStep.fit: the training target was already consumed by a \
+                 previous fit; build a new step to fit again."
+                    .to_string(),
+            )
+        })?;
         self.fitted = false;
-        let subset = select_columns(&x, &self.columns, "TargetEncoderStep.fit")?;
-        self.encoder.fit(subset, self.target.clone())?;
-        self.fitted = true;
-        Ok(())
+        let result = select_columns(&x, &self.columns, "TargetEncoderStep.fit")
+            .and_then(|subset| self.encoder.fit(subset, target.clone()));
+        match result {
+            Ok(()) => {
+                self.fitted = true;
+                Ok(())
+            }
+            Err(error) => {
+                // Keep the target so a failed fit can be retried.
+                self.target = Some(target);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1483,6 +1504,39 @@ mod tests {
         let mut huge = AutoPipeline::new(config.hash_buckets(usize::MAX)).max_output_cells(11);
         huge.fit(x.clone()).unwrap();
         assert_eq!(huge.transform(x).unwrap().get_column_names(), ["user"]);
+    }
+
+    /// #668: the step drops the training target once fitted, keeping only
+    /// the encoder's per-category statistics, and still transforms both
+    /// seen and unseen categories.
+    #[test]
+    fn target_encoder_step_drops_the_target_after_fit() {
+        let x = frame(vec![str_column("user", &["a", "b", "a", "b"])]);
+        let y = frame(vec![f64_column("y", &[0.0, 1.0, 0.0, 1.0])]);
+        let mut step = TargetEncoderStep::new(vec!["user".to_string()], y);
+        step.fit(x.clone()).unwrap();
+        assert!(
+            step.target.is_none(),
+            "the fitted step must not retain training target rows"
+        );
+
+        let trained = step.transform(x.clone()).unwrap();
+        let unseen = step
+            .transform(frame(vec![str_column("user", &["a", "unseen"])]))
+            .unwrap();
+        assert_eq!(trained.get_column_names(), ["user"]);
+        assert_eq!(unseen.height(), 2);
+
+        // The target is consumed, so fitting the same step again is an
+        // error rather than silently reusing stale rows.
+        let err = step
+            .fit(frame(vec![str_column("user", &["a", "b"])]))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+
+        // The rejected re-fit must not change any state: the fitted encoder
+        // still transforms exactly as before.
+        assert!(step.transform(x).unwrap().equals_missing(&trained));
     }
 
     /// #404: the pipeline forwards its one-hot budget to the automatic encoder,

@@ -14,8 +14,9 @@ use crate::traits::output_names::{
 };
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
+use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, DEFAULT_MAX_OUTPUT_NAME_BYTES, check_output_cells};
 use polars::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// The distinct non-null values of a `String` column, ascending by byte order.
@@ -98,6 +99,8 @@ pub enum HandleUnknown {
 /// grows as rows times categories. `transform` rejects an output larger than
 /// [`max_output_cells`](Self::max_output_cells) with [`Error::InvalidInput`]
 /// before allocating it.
+/// Fitting, transforming, and projecting feature names also reject generated
+/// names that exceed [`max_output_name_bytes`](Self::max_output_name_bytes).
 ///
 /// # Example
 ///
@@ -138,6 +141,14 @@ pub struct OneHotEncoder {
     drop_first: bool,
     handle_unknown: HandleUnknown,
     max_output_cells: usize,
+    // State serialized before this budget existed restores the default.
+    #[cfg_attr(feature = "serde", serde(default = "default_max_output_name_bytes"))]
+    max_output_name_bytes: usize,
+}
+
+#[cfg(feature = "serde")]
+fn default_max_output_name_bytes() -> usize {
+    DEFAULT_MAX_OUTPUT_NAME_BYTES
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -150,24 +161,24 @@ struct OneHotCategory {
 /// `drop_first`.
 ///
 /// This is the single source of truth for what `transform` emits: the
-/// fit-time name-collision guard derives its names from it, and `transform`
-/// sizes its output from it and asserts in debug builds that it emitted
-/// exactly these columns, so the two can never drift apart.
-fn planned_pairs(cats: &[OneHotCategory], drop_first: bool) -> Vec<(String, String)> {
-    let start = if drop_first { 1 } else { 0 };
-    cats.iter()
-        .flat_map(|cat| {
-            cat.categories
-                .iter()
-                .skip(start)
-                .map(move |category| (cat.column.clone(), category.clone()))
-        })
-        .collect()
+/// fit-time name-collision guard and the name budget derive their names from
+/// it, and `transform` sizes its output from it and asserts in debug builds
+/// that it emitted exactly these columns, so the two can never drift apart.
+/// It borrows the fitted strings, so checking the plan does not allocate its
+/// names.
+fn planned_pairs(cats: &[OneHotCategory], drop_first: bool) -> impl Iterator<Item = (&str, &str)> {
+    let start = usize::from(drop_first);
+    cats.iter().flat_map(move |cat| {
+        cat.categories
+            .iter()
+            .skip(start)
+            .map(|category| (cat.column.as_str(), category.as_str()))
+    })
 }
 
 /// Resolve a fitted column from the `transform` input as a string series,
 /// with the encoder's standard "missing column" / "wrong dtype" errors.
-fn fitted_series<'a>(x: &'a DataFrame, col: &str, fitted: &[String]) -> Result<&'a StringChunked> {
+fn fitted_series<'a>(x: &'a DataFrame, col: &str, fitted: &[&str]) -> Result<&'a StringChunked> {
     let s = x.column(col).map_err(|e| {
         Error::InvalidInput(format!(
             "OneHotEncoder.transform: column '{}' not found in input. \
@@ -199,6 +210,7 @@ impl OneHotEncoder {
             drop_first: false,
             handle_unknown: HandleUnknown::default(),
             max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
+            max_output_name_bytes: DEFAULT_MAX_OUTPUT_NAME_BYTES,
         }
     }
 
@@ -240,6 +252,40 @@ impl OneHotEncoder {
     pub fn max_output_cells(mut self, n: usize) -> Self {
         self.max_output_cells = n;
         self
+    }
+
+    /// The maximum total UTF-8 bytes of the emitted names (default
+    /// [`DEFAULT_MAX_OUTPUT_NAME_BYTES`]).
+    ///
+    /// Each emitted name counts its column prefix, underscore, and category.
+    /// This limit applies to fit, transform, and feature name projection,
+    /// independently of the dense output cell budget.
+    pub fn max_output_name_bytes(mut self, n: usize) -> Self {
+        self.max_output_name_bytes = n;
+        self
+    }
+
+    /// Check the name budget before allocating any generated names and return
+    /// the output width. Every emitted name consumes at least one byte.
+    fn check_output_names(&self, cats: &[OneHotCategory]) -> Result<usize> {
+        let limit = self.max_output_name_bytes;
+        let mut remaining = limit;
+        let mut width = 0;
+        for (column, category) in planned_pairs(cats, self.drop_first) {
+            remaining = remaining
+                .checked_sub(column.len())
+                .and_then(|left| left.checked_sub(1))
+                .and_then(|left| left.checked_sub(category.len()))
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "OneHotEncoder: generated names exceed the max_output_name_bytes \
+                         budget of {limit}. Shorten names or categories, reduce the number of \
+                         output columns, or raise the budget with .max_output_name_bytes(n)."
+                    ))
+                })?;
+            width += 1;
+        }
+        Ok(width)
     }
 }
 
@@ -297,10 +343,14 @@ impl Fit<DataFrame> for OneHotEncoder {
         // data. Columns skipped above never reach the output, so their names
         // cannot collide. Mirror the plan `transform` will produce so the two
         // can never drift.
-        let mut seen: HashSet<String> = cats.iter().map(|c| c.column.clone()).collect();
+        self.check_output_names(&cats)?;
+        let mut seen: HashSet<Cow<'_, str>> = cats
+            .iter()
+            .map(|c| Cow::Borrowed(c.column.as_str()))
+            .collect();
         for (col, category) in planned_pairs(&cats, self.drop_first) {
-            let out_name = format!("{col}_{category}");
-            if !seen.insert(out_name.clone()) {
+            let out_name = [col, "_", category].concat();
+            if let Some(out_name) = seen.replace(Cow::Owned(out_name)) {
                 return Err(Error::InvalidInput(format!(
                     "OneHotEncoder: generated column '{out_name}' collides with an \
                      existing input column or another generated column. Rename the \
@@ -333,7 +383,7 @@ impl Transform<DataFrame> for OneHotEncoder {
                     .into(),
             )
         })?;
-        let fitted_columns: Vec<String> = cats.iter().map(|c| c.column.clone()).collect();
+        let fitted_columns: Vec<&str> = cats.iter().map(|c| c.column.as_str()).collect();
         let start = if self.drop_first { 1 } else { 0 };
 
         // An unseen category would encode to an all-zeros row: under the
@@ -376,18 +426,13 @@ impl Transform<DataFrame> for OneHotEncoder {
         }
 
         let n_rows = x.height();
-        let planned = planned_pairs(cats, self.drop_first);
-        check_output_cells(
-            "OneHotEncoder",
-            n_rows,
-            planned.len(),
-            self.max_output_cells,
-        )?;
+        let width = self.check_output_names(cats)?;
+        check_output_cells("OneHotEncoder", n_rows, width, self.max_output_cells)?;
 
         // One pass per input column: each row finds its category by binary
         // search in the sorted fitted categories and sets a single cell,
         // instead of one full string-comparing pass per output column.
-        let mut new_cols: Vec<Column> = Vec::with_capacity(planned.len());
+        let mut new_cols: Vec<Column> = Vec::with_capacity(width);
         for cat in cats {
             let kept = &cat.categories[start.min(cat.categories.len())..];
             if kept.is_empty() {
@@ -416,14 +461,15 @@ impl Transform<DataFrame> for OneHotEncoder {
                 }
             }
             for (category, values) in kept.iter().zip(indicators) {
-                let col_name = format!("{}_{category}", cat.column);
+                let col_name = [cat.column.as_str(), "_", category].concat();
                 new_cols.push(Float64Chunked::from_vec(col_name.into(), values).into_column());
             }
         }
         debug_assert!(
-            new_cols.iter().map(|c| c.name().to_string()).eq(planned
+            new_cols
                 .iter()
-                .map(|(col, category)| format!("{col}_{category}"))),
+                .map(|c| c.name().as_str())
+                .eq(planned_pairs(cats, self.drop_first).map(|(c, k)| [c, "_", k].concat())),
             "OneHotEncoder.transform must emit exactly the planned columns"
         );
 
@@ -1478,9 +1524,9 @@ impl FeatureNamesOut for OneHotEncoder {
             .map(|cat| cat.column.clone())
             .collect();
         ensure_required_present(input_columns, &required, "OneHotEncoder")?;
+        self.check_output_names(cats)?;
         Ok(planned_pairs(cats, self.drop_first)
-            .into_iter()
-            .map(|(column, category)| format!("{column}_{category}"))
+            .map(|(column, category)| [column, "_", category].concat())
             .collect())
     }
 }
@@ -3339,5 +3385,47 @@ mod tests {
         let mut enc = OneHotEncoder::new().drop_first(true).max_output_cells(16);
         enc.fit(df.clone()).unwrap();
         assert_eq!(enc.transform(df).unwrap().width(), 4);
+    }
+
+    #[test]
+    fn test_one_hot_name_budget_applies_to_fit_transform_and_projection() {
+        let df = DataFrame::new(
+            2,
+            vec![Column::from(Series::new("été".into(), &["猫", "a"]))],
+        )
+        .unwrap();
+        let input = ["été".to_owned()];
+        // "été_a" is 7 bytes and "été_猫" is 9 bytes; either fits alone.
+        let mut enc = OneHotEncoder::new().max_output_name_bytes(16);
+        enc.fit(df.clone()).unwrap();
+        assert_eq!(enc.feature_names_out(&input).unwrap(), ["été_a", "été_猫"]);
+        let out = enc.transform(df.clone()).unwrap();
+        assert_eq!(out.get_column_names(), &["été_a", "été_猫"]);
+
+        let mut limited = enc.max_output_name_bytes(15);
+        for err in [
+            limited.transform(df.clone()).unwrap_err(),
+            limited.feature_names_out(&input).unwrap_err(),
+            limited.fit(df.clone()).unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("max_output_name_bytes budget of 15"),
+                "{err}"
+            );
+        }
+        assert!(matches!(
+            limited.feature_names_out(&input),
+            Err(Error::NotFitted(_))
+        ));
+
+        let mut dropped = limited.drop_first(true).max_output_name_bytes(9);
+        dropped.fit(df.clone()).unwrap();
+        assert_eq!(dropped.feature_names_out(&input).unwrap(), ["été_猫"]);
+        assert_eq!(
+            dropped.transform(df).unwrap().get_column_names(),
+            &["été_猫"]
+        );
     }
 }

@@ -6,11 +6,11 @@
 
 use super::statistics::RunningStdDev;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
-use super::{column_names, ensure_new_column, push_generated};
+use super::{OutputNamePlanner, column_names, ensure_new_column};
 
 /// Expanding window function to apply.
 #[derive(Clone, Copy)]
@@ -173,7 +173,10 @@ impl ExpandingAggregator {
     /// A generated name that already exists is an error.
     fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
         // `transform` snapshots each source from the immutable input frame.
-        ensure_required_present(input_columns, &self.columns, "ExpandingAggregator")?;
+        let mut plan = OutputNamePlanner::new(input_columns, "ExpandingAggregator", phase);
+        for col in &self.columns {
+            plan.require(col)?;
+        }
         let fn_name = match self.function {
             ExpandingFn::Mean => "mean",
             ExpandingFn::Sum => "sum",
@@ -181,12 +184,11 @@ impl ExpandingAggregator {
             ExpandingFn::Max => "max",
             ExpandingFn::Std => "std",
         };
-        let mut names = input_columns.to_vec();
         for col in &self.columns {
             let generated = format!("{col}_expanding_{fn_name}");
-            push_generated(&mut names, generated, "ExpandingAggregator", phase)?;
+            plan.push_generated(generated)?;
         }
-        Ok(names)
+        Ok(plan.into_names())
     }
 }
 
@@ -602,6 +604,18 @@ mod tests {
         let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
         let err = e.fit(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn output_names_requires_sources_in_the_original_input() {
+        let e = ExpandingAggregator::new(&["x", "x_expanding_mean"], ExpandingFn::Mean);
+        let error = e
+            .output_names(&["x".into()], "feature_names_out")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput(message) if message.contains("column 'x_expanding_mean' not found")
+        ));
     }
 
     /// #592: a configured column whose generated name already exists (here
