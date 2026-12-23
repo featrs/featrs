@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CorrelationThreshold` with `threshold(1.0)` keeps a pair whose Pearson
+  correlation is close to but below 1, such as `[0, 1, 2]` and
+  `[0, 1.000001, 2]`. Only a gap within the rounding error of the sums
+  (`4 * n * EPSILON`, at most the old `1e-12`) still counts as a perfect
+  correlation (#656).
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
