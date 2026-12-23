@@ -98,6 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its rounding error (a two-sum pair), so a large constant shift no longer
   rounds it away: `[1e16, 1e16 + 2, 1e16]` gave variance 0.5 instead of the
   0.75 of `[0, 2, 0]` (#649).
+- `KBinsDiscretizer` uniform edges recover the rounding errors of `max - min`,
+  `span * i` and `/ k`, so a boundary that falls exactly on a value is that
+  value and the value lands in its own bin: 7 over `0..=25` with 25 bins was in
+  bin 6. Spans where `span * i` would overflow keep the previous form (#643).
 - `SelectPercentile` treats `-0.0` and `0.0` scores as equal, as
   `SelectKBest` does, so the column name breaks the tie between them (#658).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
