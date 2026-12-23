@@ -103,3 +103,20 @@ def test_missing_column_and_refit(frame: pl.DataFrame) -> None:
     assert est.column_types_ == {"customer": "categorical"}
     with pytest.raises(InvalidInputError, match="0 sample"):
         est.fit(frame.head(0))
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Categorical, pl.Enum(["blue", "red"])], ids=["Categorical", "Enum"]
+)
+def test_categorical_columns_are_detected_as_categorical(dtype) -> None:
+    # They used to be classified as numeric (#647).
+    X = pl.DataFrame(
+        {"color": pl.Series(["red", "blue", "red"], dtype=dtype), "x": [1.0, 2.0, 3.0]}
+    )
+    assert featrs.AutoTypeDetector().fit(X).column_types_["color"] == "categorical"
+
+
+def test_pandas_categorical_column_is_detected_as_categorical() -> None:
+    pd = pytest.importorskip("pandas")
+    X = pd.DataFrame({"color": pd.Categorical(["red", "blue", "red"]), "x": [1.0, 2.0, 3.0]})
+    assert featrs.AutoTypeDetector().fit(X).column_types_["color"] == "categorical"

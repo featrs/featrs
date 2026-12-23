@@ -26,6 +26,7 @@ from ._io import (
     Container,
     OutputKind,
     array_names,
+    categoricals_as_strings,
     from_polars,
     target_to_polars,
     to_polars,
@@ -152,10 +153,17 @@ class FeatrsTransformer:
             )
         return core
 
+    def _to_polars(self, X: Any) -> tuple[pl.DataFrame, Container]:
+        df, container = to_polars(X, array_dtype=self._array_dtype)
+        if self._accepts_strings:
+            # These estimators advertise categorical input: read it as strings (#647).
+            df = categoricals_as_strings(df)
+        return df, container
+
     def _input(self, X: Any, *, reset: bool) -> tuple[pl.DataFrame, Container]:
         """Convert ``X``; on ``reset`` (fit) record the input schema."""
         if reset:
-            df, container = to_polars(X, array_dtype=self._array_dtype)
+            df, container = self._to_polars(X)
             cls = type(self).__name__
             if df.width == 0:
                 raise InvalidInputError(
@@ -175,7 +183,7 @@ class FeatrsTransformer:
                 self.feature_names_in_ = np.asarray(df.columns, dtype=object)
             return df, container
 
-        df, container = to_polars(X, array_dtype=self._array_dtype)
+        df, container = self._to_polars(X)
         fitted_named = "feature_names_in_" in self.__dict__
         cls = type(self).__name__
         if container.named and not fitted_named:

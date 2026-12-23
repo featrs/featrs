@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python: the encoders, `AutoTypeDetector` and the other estimators that
+  accept string columns read pandas `Categorical`, Polars `Categorical` and
+  `Enum`, and Arrow dictionary columns as strings. They were dropped,
+  rejected or classified as numeric (#647).
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
