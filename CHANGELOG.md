@@ -83,6 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python: a numeric or nullable boolean target with `None` or `pd.NA` (such as
+  `[1.0, None, 0.0]` or a pandas `boolean` Series) is a `Float64` target with
+  nulls instead of a `String` one that supervised estimators reject, and
+  `pd.NA` or `pd.NaT` in an object array is missing instead of the category
+  `"<NA>"` (#660).
+
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
