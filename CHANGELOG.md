@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python `TimeSince(reference=...)` rejects `NaT` (`np.datetime64("NaT")` or
+  `pd.NaT`) with `InvalidParameterError`. A NumPy `NaT` was read as
+  `i64::MIN` microseconds, so every duration came out about 1e8 days (#661).
+
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for

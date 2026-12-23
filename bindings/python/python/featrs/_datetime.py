@@ -91,6 +91,10 @@ class DatetimeFeatures(FeatrsTransformer):
 
 def _epoch_microseconds(value: object) -> int:
     """A reference instant as microseconds since 1970-01-01 (naive = UTC)."""
+    # NaT (NumPy's or pandas') is the only value that differs from itself. It
+    # would otherwise become i64::MIN or NaN (issue #661).
+    if isinstance(value, (np.datetime64, dt.date)) and value != value:
+        raise InvalidParameterError(f"reference must not be NaT, got {value!r}")
     if isinstance(value, np.datetime64):
         return int(value.astype("datetime64[us]").astype(np.int64))
     if isinstance(value, dt.datetime):
@@ -102,7 +106,7 @@ def _epoch_microseconds(value: object) -> int:
             microseconds=1
         )
     raise InvalidParameterError(
-        f"TimeSince: reference must be 'min', 'max', a datetime.datetime, a datetime.date "
+        f"reference must be 'min', 'max', a datetime.datetime, a datetime.date "
         f"or a numpy.datetime64, got {value!r}"
     )
 
