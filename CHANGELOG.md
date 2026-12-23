@@ -87,6 +87,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
   such columns, as the fill it checks is the imputer's own mean (#652).
+- `Normalizer` scales finite rows whose L1 or L2 total overflows (such as
+  `[1e155, 1e155]` under L2) by first dividing by their largest absolute value,
+  instead of rejecting them. Only a row with an infinite value is still
+  rejected (#651).
+- `VarianceThreshold::fit` no longer keeps a column whose variance is
+  representable but whose sum of squared deviations overflows, so it agrees
+  with `fit_batches` (#648).
+- `ExponentiallyWeightedMovingAverage` `Var` and `Std` keep the running mean
+  with its rounding error (a two-sum pair), so a large constant shift no longer
+  rounds it away: `[1e16, 1e16 + 2, 1e16]` gave variance 0.5 instead of the
+  0.75 of `[0, 2, 0]` (#649).
+- `KBinsDiscretizer` uniform edges recover the rounding errors of `max - min`,
+  `span * i` and `/ k`, so a boundary that falls exactly on a value is that
+  value and the value lands in its own bin: 7 over `0..=25` with 25 bins was in
+  bin 6. Spans where `span * i` would overflow keep the previous form (#643).
 - `SelectPercentile` treats `-0.0` and `0.0` scores as equal, as
   `SelectKBest` does, so the column name breaks the tie between them (#658).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
