@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `DataQualityReport` no longer misses outliers at extreme scales: a column
+  whose squared deviations underflow (eleven zeros and one `1e-200`) now gets
+  its true standard deviation and z-score outlier, and the MAD rule compares
+  deviations past `f64::MAX` at half scale instead of as `inf > inf` (#657).
+
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
