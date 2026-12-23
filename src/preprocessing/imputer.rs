@@ -13,7 +13,7 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::require_f64_columns;
+use crate::util::{require_f64_columns, require_finite};
 use polars::prelude::*;
 use std::collections::HashMap;
 
@@ -368,15 +368,11 @@ impl SimpleImputer {
     /// the Median non-finite only when it is one of the middle values.
     /// `MostFrequent` and `Constant` do not call this and remain unchanged.
     fn finite_fill(&self, column: &str, statistic: &str, value: f64) -> Result<f64> {
-        if !value.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "SimpleImputer({}): column '{}' {} overflowed or is not finite",
-                self.strategy.label(),
-                column,
-                statistic
-            )));
-        }
-        Ok(value)
+        require_finite(
+            value,
+            &format!("SimpleImputer({})", self.strategy.label()),
+            &format!("column '{column}' {statistic}"),
+        )
     }
 }
 

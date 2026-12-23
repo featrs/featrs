@@ -50,6 +50,28 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
     Ok(cols)
 }
 
+/// The `InvalidInput` error for a computed statistic that is not finite.
+///
+/// `who` names the transformer, as in [`require_f64_columns`], and `what`
+/// names the statistic and where it was computed (e.g. `"column 'x' mean"`).
+/// Every estimator that rejects an overflowed statistic uses this one message,
+/// so callers can match on it (#373).
+pub(crate) fn not_finite_error(who: &str, what: &str) -> Error {
+    Error::InvalidInput(format!(
+        "{who}: {what} overflowed or is not finite. \
+         Input values are too large for f64 computation."
+    ))
+}
+
+/// `Ok(value)` when `value` is finite, else [`not_finite_error`].
+pub(crate) fn require_finite(value: f64, who: &str, what: &str) -> Result<f64> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(not_finite_error(who, what))
+    }
+}
+
 /// The default `max_terms` budget for transformers that generate one output
 /// column per combination of input columns: one million **distinct** terms.
 ///
@@ -731,6 +753,19 @@ pub(crate) fn assert_generated_name_budget<T>(
 mod tests {
     use super::*;
     use polars::prelude::{Column, NamedFrom};
+
+    #[test]
+    fn test_require_finite_passes_finite_values_and_names_the_statistic_otherwise() {
+        assert_eq!(
+            require_finite(1.5, "StandardScaler", "column 'x' mean").unwrap(),
+            1.5
+        );
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let err = require_finite(value, "StandardScaler", "column 'x' mean").unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(ref m)
+                if m.starts_with("StandardScaler: column 'x' mean overflowed or is not finite.")));
+        }
+    }
 
     #[test]
     fn pair_budgets_reject_empty_plans_but_allow_a_single_column() {

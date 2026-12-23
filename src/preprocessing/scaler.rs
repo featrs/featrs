@@ -20,7 +20,8 @@ use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
 use crate::util::{
-    finite_f64_values, replace_f64_column, replace_f64_column_finite, require_f64_columns,
+    finite_f64_values, not_finite_error, replace_f64_column, replace_f64_column_finite,
+    require_f64_columns, require_finite,
 };
 
 /// Standardize features by removing the mean and scaling to unit variance.
@@ -143,13 +144,11 @@ impl StandardScaler {
         };
 
         let (col_mean, col_std) = if self.with_mean || self.with_std {
-            if !fitted_mean.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "StandardScaler: column '{}' mean overflowed or is not finite. \
-                     Input values are too large for f64 computation.",
-                    name
-                )));
-            }
+            require_finite(
+                fitted_mean,
+                "StandardScaler",
+                &format!("column '{name}' mean"),
+            )?;
             let mean = if self.with_mean { fitted_mean } else { 0.0 };
 
             let std = if self.with_std {
@@ -164,19 +163,16 @@ impl StandardScaler {
                     }
                 };
                 if !var.is_finite() || var < 0.0 {
-                    return Err(Error::InvalidInput(format!(
-                        "StandardScaler: column '{}' variance overflowed or is not finite. \
-                         Input values are too large for f64 computation.",
-                        name
-                    )));
+                    return Err(not_finite_error(
+                        "StandardScaler",
+                        &format!("column '{name}' variance"),
+                    ));
                 }
-                let s = var.sqrt();
-                if !s.is_finite() {
-                    return Err(Error::InvalidInput(format!(
-                        "StandardScaler: column '{}' standard deviation overflowed or is not finite.",
-                        name
-                    )));
-                }
+                let s = require_finite(
+                    var.sqrt(),
+                    "StandardScaler",
+                    &format!("column '{name}' standard deviation"),
+                )?;
                 if constant || s == 0.0 {
                     return Err(Error::Computation(format!(
                         "StandardScaler: column '{}' has zero variance. \
@@ -678,11 +674,10 @@ impl MinMaxScaler {
         // ±inf input values are left to the input policy in #183; only a
         // finite min and max whose difference overflows is rejected here.
         if col_min.is_finite() && col_max.is_finite() && !span.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "MinMaxScaler: column '{}' span (max - min) overflowed or is not finite. \
-                 Input values are too large for f64 computation.",
-                name
-            )));
+            return Err(not_finite_error(
+                "MinMaxScaler",
+                &format!("column '{name}' span (max - min)"),
+            ));
         }
 
         // Exact: a scale-free threshold cannot tell genuine spread at `1e-17`
@@ -1077,19 +1072,11 @@ impl RobustScaler {
 
         let iqr = q3 - q1;
 
-        if self.with_centering && !median.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "RobustScaler: column '{}' median is not finite.",
-                name
-            )));
+        if self.with_centering {
+            require_finite(median, "RobustScaler", &format!("column '{name}' median"))?;
         }
-
-        if self.with_scaling && !iqr.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "RobustScaler: column '{}' IQR overflowed or is not finite. \
-                 Input values are too large for f64 computation.",
-                name
-            )));
+        if self.with_scaling {
+            require_finite(iqr, "RobustScaler", &format!("column '{name}' IQR"))?;
         }
 
         // Exact, as for `MinMaxScaler`: only a column whose middle half is
