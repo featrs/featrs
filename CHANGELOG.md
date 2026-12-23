@@ -87,6 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
   such columns, as the fill it checks is the imputer's own mean (#652).
+- `Normalizer` scales finite rows whose L1 or L2 total overflows (such as
+  `[1e155, 1e155]` under L2) by first dividing by their largest absolute value,
+  instead of rejecting them. Only a row with an infinite value is still
+  rejected (#651).
 - `SelectPercentile` treats `-0.0` and `0.0` scores as equal, as
   `SelectKBest` does, so the column name breaks the tie between them (#658).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
