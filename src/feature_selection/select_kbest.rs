@@ -589,7 +589,8 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
         });
 
         let k = self.k.min(scores.len());
-        let selected: Vec<String> = scores.iter().take(k).map(|(n, _)| n.clone()).collect();
+        let top: Vec<String> = scores.iter().take(k).map(|(n, _)| n.clone()).collect();
+        let selected = super::in_input_order(&x, &top);
 
         self.scores = Some(scores);
         self.selected_columns = Some(selected);
@@ -1142,6 +1143,52 @@ mod tests {
         let error = FClassif::new().score(&features, &target).unwrap_err();
 
         assert!(error.to_string().contains("only one target class"));
+    }
+
+    #[test]
+    fn test_score_selectors_emit_selected_columns_in_input_order() {
+        // "perfect" scores highest but comes last, so a score-ordered output
+        // would put it first (#687).
+        let features = df!(
+            "weak" => [0.0f64, 0.4, 0.2, 0.9, 1.0, 0.6],
+            "flat" => [1.0f64, 2.0, 1.0, 2.0, 1.0, 2.0],
+            "perfect" => [0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0]
+        )
+        .unwrap();
+        let y = DataFrame::new(6, vec![make_target_col()]).unwrap();
+        let names = |df: DataFrame| -> Vec<String> {
+            df.get_column_names()
+                .iter()
+                .map(|n| n.to_string())
+                .collect()
+        };
+
+        let mut skb = SelectKBest::new(2, Box::new(FClassif::new()));
+        skb.fit(features.clone(), y.clone()).unwrap();
+        assert_eq!(skb.scores().unwrap()[0].0, "perfect");
+        assert_eq!(
+            names(skb.transform(features.clone()).unwrap()),
+            ["weak", "perfect"]
+        );
+
+        let mut sp = crate::feature_selection::SelectPercentile::new().percentile(50.0);
+        sp.fit(features.clone(), y.clone()).unwrap();
+        assert_eq!(
+            names(sp.transform(features.clone()).unwrap()),
+            ["weak", "perfect"]
+        );
+
+        let mut mi = crate::feature_selection::MutualInformationSelector::new().k(2);
+        mi.fit(features.clone(), y).unwrap();
+        let top: Vec<&str> = mi.scores().unwrap()[..2]
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let expected: Vec<&str> = ["weak", "flat", "perfect"]
+            .into_iter()
+            .filter(|n| top.contains(n))
+            .collect();
+        assert_eq!(names(mi.transform(features).unwrap()), expected);
     }
 
     #[test]
