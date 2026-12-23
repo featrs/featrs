@@ -82,7 +82,10 @@ impl VarianceThreshold {
     /// positive `f64`, so it exceeds a threshold of `0.0` or less and no
     /// positive one.
     fn retains(&self, var: f64, constant: bool) -> bool {
-        var.is_nan() || var > self.threshold || (var == 0.0 && !constant && self.threshold <= 0.0)
+        var.is_nan()
+            || var == f64::INFINITY
+            || var > self.threshold
+            || (var == 0.0 && !constant && self.threshold <= 0.0)
     }
 
     /// The error for a fit that keeps no column out of `n_columns`.
@@ -549,6 +552,27 @@ mod tests {
         let mut vt = VarianceThreshold::new(1.5e308);
         vt.fit(y.clone()).unwrap();
         assert_eq!(vt.transform(y).unwrap().get_column_names(), &["y"]);
+    }
+
+    /// An overflowed variance is unbounded, so its column is kept even at an
+    /// infinite threshold, by both fits. A representable variance is not.
+    #[test]
+    fn test_variance_threshold_infinite_threshold_keeps_overflowed_variance() {
+        let x = df!("huge" => [-1.5e154_f64, 1.5e154], "small" => [1.0, 5.0]).unwrap();
+        let mut eager = VarianceThreshold::new(f64::INFINITY);
+        eager.fit(x.clone()).unwrap();
+        assert_eq!(
+            eager.transform(x.clone()).unwrap().get_column_names(),
+            &["huge"]
+        );
+
+        let wide = df!("huge" => [-1e200_f64, 1e200], "small" => [1.0, 5.0]).unwrap();
+        let mut batched = VarianceThreshold::new(f64::INFINITY);
+        batched.fit_batches([wide.clone()]).unwrap();
+        assert_eq!(
+            batched.transform(wide).unwrap().get_column_names(),
+            &["huge"]
+        );
     }
 
     /// The two observations of `a` are one unit apart, so their population
