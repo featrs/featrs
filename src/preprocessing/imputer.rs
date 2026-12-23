@@ -51,10 +51,31 @@ impl Strategy {
 /// correction keeps the rounding error, so the small value survives. `fit`
 /// and the batched fit both add their values through this type in row
 /// order, so they give the same mean bit for bit.
+///
+/// A second sum of the values times `2^-64` (exact for all but the tiniest
+/// values) gives the mean when the plain sum overflows although every value
+/// is finite (#652).
 #[derive(Debug, Clone, Copy)]
 struct CompensatedSum {
     sum: f64,
     correction: f64,
+    scaled_sum: f64,
+    scaled_correction: f64,
+}
+
+/// `2^-64`: the values are multiplied by it in [`CompensatedSum`]'s
+/// overflow fallback.
+const OVERFLOW_SCALE: f64 = 1.0 / 18_446_744_073_709_551_616.0;
+
+/// Add `value` to a Neumaier sum and its correction.
+fn neumaier_add(sum: &mut f64, correction: &mut f64, value: f64) {
+    let next = *sum + value;
+    *correction += if sum.abs() >= value.abs() {
+        (*sum - next) + value
+    } else {
+        (value - next) + *sum
+    };
+    *sum = next;
 }
 
 impl CompensatedSum {
@@ -64,17 +85,18 @@ impl CompensatedSum {
         Self {
             sum: -0.0,
             correction: 0.0,
+            scaled_sum: 0.0,
+            scaled_correction: 0.0,
         }
     }
 
     fn add(&mut self, value: f64) {
-        let next = self.sum + value;
-        self.correction += if self.sum.abs() >= value.abs() {
-            (self.sum - next) + value
-        } else {
-            (value - next) + self.sum
-        };
-        self.sum = next;
+        neumaier_add(&mut self.sum, &mut self.correction, value);
+        neumaier_add(
+            &mut self.scaled_sum,
+            &mut self.scaled_correction,
+            value * OVERFLOW_SCALE,
+        );
     }
 
     /// The mean of the `count` values added so far.
@@ -85,7 +107,16 @@ impl CompensatedSum {
     /// and correction `3t` for `[M, -M, M, t, t, t]` with `M = f64::MAX`), so
     /// an overflowing total divides each part by the count before adding.
     fn mean(&self, count: f64) -> f64 {
-        let Self { sum, correction } = *self;
+        let Self {
+            sum,
+            correction,
+            scaled_sum,
+            scaled_correction,
+        } = *self;
+        if sum.is_infinite() && scaled_sum.is_finite() {
+            // The plain sum overflowed, though every value was finite.
+            return (scaled_sum / count + scaled_correction / count) / OVERFLOW_SCALE;
+        }
         if !sum.is_finite() || correction == 0.0 {
             return sum / count;
         }
@@ -99,7 +130,7 @@ impl CompensatedSum {
 }
 
 /// Mean of a nonempty slice using Neumaier-compensated summation.
-fn compensated_mean(values: &[f64]) -> f64 {
+pub(crate) fn compensated_mean(values: &[f64]) -> f64 {
     let mut sum = CompensatedSum::new();
     for &value in values {
         sum.add(value);
@@ -111,7 +142,15 @@ fn compensated_mean(values: &[f64]) -> f64 {
 pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
     let mid = values.len() / 2;
     if values.len().is_multiple_of(2) {
-        (values[mid - 1] + values[mid]) / 2.0
+        let (a, b) = (values[mid - 1], values[mid]);
+        let midpoint = (a + b) / 2.0;
+        // `a + b` can overflow although both values and their midpoint are
+        // finite (#652).
+        if midpoint.is_infinite() && a.is_finite() && b.is_finite() {
+            a / 2.0 + b / 2.0
+        } else {
+            midpoint
+        }
     } else {
         values[mid]
     }
@@ -1139,12 +1178,31 @@ mod tests {
     /// Regression for #287: a Mean or even-length Median of finite values
     /// near the top of the f64 range can overflow to +inf. Fit must reject
     /// that non-finite statistic instead of writing inf into every null cell.
+    /// A column whose mean and median are infinite: finite values can no
+    /// longer overflow either statistic (#652).
     fn overflowing_frame() -> DataFrame {
         let x = Column::from(Series::new(
             "x".into(),
-            &[Some(1.7e308_f64), Some(1.7e308), None],
+            &[Some(f64::INFINITY), Some(f64::INFINITY), None],
         ));
         DataFrame::new(3, vec![x]).unwrap()
+    }
+
+    /// #652: finite values whose sum overflows still have a representable
+    /// mean and median, which fill the missing cell.
+    #[test]
+    fn test_imputer_large_finite_values_fit() {
+        for (values, want) in [
+            ([Some(1e308_f64), Some(1.5e308), None], 1.25e308),
+            ([Some(1.7e308_f64), Some(1.7e308), None], 1.7e308),
+        ] {
+            let df = df!("x" => values).unwrap();
+            for mut imp in [SimpleImputer::mean(), SimpleImputer::median()] {
+                imp.fit(df.clone()).unwrap();
+                let out = imp.transform(df.clone()).unwrap();
+                assert_eq!(out.column("x").unwrap().f64().unwrap().get(2), Some(want));
+            }
+        }
     }
 
     #[test]
