@@ -537,19 +537,13 @@ fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q
     }
 
     let lo = match references.binary_search_by(|r| r.partial_cmp(&v).unwrap_or(Ordering::Equal)) {
-        Ok(i) => {
+        Ok(_) => {
             // Tied training values repeat a reference. Use the middle of the
             // run, so the result does not depend on which duplicate the
             // search lands on (issue #201).
-            let first = references[..i]
-                .iter()
-                .rposition(|r| *r != v)
-                .map_or(0, |j| j + 1);
-            let last = i + references[i..]
-                .iter()
-                .position(|r| *r != v)
-                .unwrap_or(n_q - i)
-                - 1;
+            // Two binary searches: a long run of ties costs no more than a short one.
+            let first = references.partition_point(|r| *r < v);
+            let last = references.partition_point(|r| *r <= v) - 1;
             return (first + last) as f64 / 2.0 / (n_q - 1) as f64;
         }
         Err(i) => {
