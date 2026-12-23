@@ -112,8 +112,8 @@ LINE_START = re.compile(r"\s*(?:" + PROPERTY + r"\s+)*")
 # The `---` that starts a document, which can be followed by its first node,
 # as in `--- { ... }`.
 DOCUMENT_START = re.compile(r"---(?:\s+|$)")
-COMMIT_SHA = re.compile(r"@[0-9a-f]{40}$")
-IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+COMMIT_SHA = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+IMAGE_DIGEST = re.compile(r"^docker://[^@]+@sha256:[0-9a-f]{64}$")
 
 
 def decode(text):
@@ -329,7 +329,7 @@ def unpinned_refs(path):
             elif ref.startswith("./"):
                 continue
             elif ref.startswith("docker://"):
-                if not IMAGE_DIGEST.search(ref):
+                if not IMAGE_DIGEST.fullmatch(ref):
                     yield number, f"{ref} is not pinned to a sha256 image digest"
             elif not COMMIT_SHA.search(ref):
                 yield number, f"{ref} is not pinned to a full-length commit SHA"
