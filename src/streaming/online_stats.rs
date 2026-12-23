@@ -649,11 +649,9 @@ mod tests {
         b.merge(&cancelled).unwrap();
         assert_relative_eq!(b.mean(), third, epsilon = 1e-15);
         // Variance needs no rebasing: 2e32 / 3 either way.
-        assert_relative_eq!(
-            a.population_variance(),
-            b.population_variance(),
-            max_relative = 1e-15
-        );
+        assert_relative_eq!(a.population_variance(), 2e32 / 3.0, max_relative = 1e-15);
+        assert_relative_eq!(b.population_variance(), 2e32 / 3.0, max_relative = 1e-15);
+        assert_relative_eq!(seq.population_variance(), 2e32 / 3.0, max_relative = 1e-15);
     }
 
     #[test]
