@@ -82,7 +82,10 @@ impl VarianceThreshold {
     /// positive `f64`, so it exceeds a threshold of `0.0` or less and no
     /// positive one.
     fn retains(&self, var: f64, constant: bool) -> bool {
-        var.is_nan() || var > self.threshold || (var == 0.0 && !constant && self.threshold <= 0.0)
+        var.is_nan()
+            || var == f64::INFINITY
+            || var > self.threshold
+            || (var == 0.0 && !constant && self.threshold <= 0.0)
     }
 
     /// The error for a fit that keeps no column out of `n_columns`.
@@ -290,7 +293,9 @@ impl FeatureNamesOut for VarianceThreshold {
 /// small spread survives, whereas the one-pass `E[x^2] - E[x]^2` form cancels
 /// it away and can report a variance of zero. Both the mean and the sum of
 /// squared deviations use Neumaier-compensated summation, so a large number of
-/// terms does not accumulate rounding either.
+/// terms does not accumulate rounding either. The deviations are divided by a
+/// power of two near the largest one before squaring (exact), so the sum of
+/// squares cannot overflow when the variance itself is representable (#648).
 fn population_variance(ca: &ChunkedArray<Float64Type>) -> Option<f64> {
     let mut values = ca.iter().flatten();
     let origin = values.next()?;
@@ -302,11 +307,18 @@ fn population_variance(ca: &ChunkedArray<Float64Type>) -> Option<f64> {
     let n = shifted.len();
 
     let mean = compensated_sum(shifted.iter().copied()) / n as f64;
+    let max_dev = shifted.iter().fold(0.0_f64, |m, v| m.max((v - mean).abs()));
+    // 2^floor(log2(max_dev)); 1.0 when max_dev is zero, subnormal or not finite.
+    let scale = if max_dev.is_normal() {
+        f64::from_bits(max_dev.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        1.0
+    };
     let squared_deviations = shifted.iter().map(|v| {
-        let d = v - mean;
+        let d = (v - mean) / scale;
         d * d
     });
-    Some(compensated_sum(squared_deviations) / n as f64)
+    Some(compensated_sum(squared_deviations) / n as f64 * scale * scale)
 }
 
 /// Neumaier-compensated sum of `values`.
@@ -524,6 +536,43 @@ mod tests {
         let result = vt.transform(df).unwrap();
 
         assert_eq!(result.get_column_names(), &["huge"]);
+    }
+
+    /// #648: the variance of `[-1e154, 1e154]` is 1e308, but the sum of the
+    /// squared deviations, 2e308, overflows. `fit` must reject the column at a
+    /// threshold of 1.5e308 as `fit_batches` does, and still keep a column whose
+    /// variance (2.25e308) really overflows.
+    #[test]
+    fn test_variance_threshold_large_spread_agrees_with_fit_batches() {
+        let x = df!("x" => [-1e154_f64, 1e154]).unwrap();
+        assert!(VarianceThreshold::new(1.5e308).fit(x.clone()).is_err());
+        assert!(VarianceThreshold::new(1.5e308).fit_batches([x]).is_err());
+
+        let y = df!("y" => [-1.5e154_f64, 1.5e154]).unwrap();
+        let mut vt = VarianceThreshold::new(1.5e308);
+        vt.fit(y.clone()).unwrap();
+        assert_eq!(vt.transform(y).unwrap().get_column_names(), &["y"]);
+    }
+
+    /// An overflowed variance is unbounded, so its column is kept even at an
+    /// infinite threshold, by both fits. A representable variance is not.
+    #[test]
+    fn test_variance_threshold_infinite_threshold_keeps_overflowed_variance() {
+        let x = df!("huge" => [-1.5e154_f64, 1.5e154], "small" => [1.0, 5.0]).unwrap();
+        let mut eager = VarianceThreshold::new(f64::INFINITY);
+        eager.fit(x.clone()).unwrap();
+        assert_eq!(
+            eager.transform(x.clone()).unwrap().get_column_names(),
+            &["huge"]
+        );
+
+        let wide = df!("huge" => [-1e200_f64, 1e200], "small" => [1.0, 5.0]).unwrap();
+        let mut batched = VarianceThreshold::new(f64::INFINITY);
+        batched.fit_batches([wide.clone()]).unwrap();
+        assert_eq!(
+            batched.transform(wide).unwrap().get_column_names(),
+            &["huge"]
+        );
     }
 
     /// The two observations of `a` are one unit apart, so their population
