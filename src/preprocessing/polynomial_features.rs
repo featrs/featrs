@@ -17,13 +17,18 @@ use std::collections::HashSet;
 const BIAS_NAME: &str = "bias";
 const NAME_SEP: &str = "_";
 const INTERACTION_SUFFIX: &str = "_inter";
-const POWER_SUFFIX: &str = "^";
+const POWER_SEP: &str = "^";
 
 /// Generate polynomial and interaction features.
 ///
 /// Creates new features that are polynomial combinations of the original
 /// features. For example, with `degree=2` and inputs `[a, b]`, the output
 /// includes `[a, b, a², a·b, b²]` plus an optional bias term.
+///
+/// A generated column is named after its factors in input column order, each
+/// followed by `^{exponent}` above 1, and ends in `_inter` when it has more
+/// than one factor: `a^2`, `a_b_inter`, `a^2_b_inter`. Every degree is
+/// supported, with or without `interaction_only`.
 ///
 /// Only the `Float64` columns seen at fit are expanded. Every other column
 /// (an identifier, a label, or a column that only appears at transform) is
@@ -183,12 +188,8 @@ impl PolynomialFeatures {
     /// Reject a configuration over the `max_terms` budget before any term is
     /// generated.
     fn check_term_budget(&self, n_features: usize) -> Result<()> {
-        // A deserialized plan can bypass both construction and fit. Ordinary
-        // cubes always collide with squares, so only fit may visit one.
-        if n_features == 0
-            || self.degree == 0
-            || (self.fitted && !self.interaction_only && self.degree > 2)
-        {
+        // A deserialized plan can bypass both construction and fit.
+        if n_features == 0 || self.degree == 0 {
             return Err(Error::InvalidInput(format!(
                 "PolynomialFeatures: invalid plan with {n_features} columns, degree {} and interaction_only={}.",
                 self.degree, self.interaction_only
@@ -202,21 +203,35 @@ impl PolynomialFeatures {
     }
 
     fn term_suffix(factors: &[(usize, usize)]) -> &'static str {
-        match factors {
-            [(_, exponent)] if *exponent > 1 => POWER_SUFFIX,
-            [_] => "",
-            _ => INTERACTION_SUFFIX,
+        if factors.len() > 1 {
+            INTERACTION_SUFFIX
+        } else {
+            ""
         }
     }
 
-    /// Name a nonempty term from its factors, in input column order.
+    /// The bytes `^{exponent}` adds after a factor's name: none for `1`.
+    fn exponent_bytes(exponent: usize) -> usize {
+        if exponent > 1 {
+            POWER_SEP.len() + exponent.ilog10() as usize + 1
+        } else {
+            0
+        }
+    }
+
+    /// Name a nonempty term from its factors, in input column order: each
+    /// factor is its column name, followed by `^{exponent}` above 1.
     fn term_name(factors: &[(usize, usize)], input_columns: &[String]) -> String {
         let mut name = String::new();
-        for (i, &(index, _)) in factors.iter().enumerate() {
+        for (i, &(index, exponent)) in factors.iter().enumerate() {
             if i != 0 {
                 name.push_str(NAME_SEP);
             }
             name.push_str(&input_columns[index]);
+            if exponent > 1 {
+                name.push_str(POWER_SEP);
+                name.push_str(&exponent.to_string());
+            }
         }
         name.push_str(Self::term_suffix(factors));
         name
@@ -226,9 +241,13 @@ impl PolynomialFeatures {
     fn term_name_bytes(factors: &[(usize, usize)], columns: &[String]) -> Option<usize> {
         let separators = factors.len().checked_sub(1)?.checked_mul(NAME_SEP.len())?;
         let overhead = separators.checked_add(Self::term_suffix(factors).len())?;
-        factors.iter().try_fold(overhead, |bytes, &(index, _)| {
-            bytes.checked_add(columns[index].len())
-        })
+        factors
+            .iter()
+            .try_fold(overhead, |bytes, &(index, exponent)| {
+                bytes
+                    .checked_add(columns[index].len())?
+                    .checked_add(Self::exponent_bytes(exponent))
+            })
     }
 
     fn check_name_budget(&self, columns: &[String]) -> Result<()> {
@@ -244,23 +263,13 @@ impl PolynomialFeatures {
         })
     }
 
-    /// Fit formats at most the first cube, which always collides with its
-    /// square. Count and check exactly that prefix in the same order.
+    /// Visit every term of the fitted plan in output order.
     fn for_each_planned_term(
         &self,
         n_features: usize,
-        mut visit: impl FnMut(&[(usize, usize)]) -> Result<()>,
+        visit: impl FnMut(&[(usize, usize)]) -> Result<()>,
     ) -> Result<()> {
-        let degree = if self.interaction_only {
-            self.degree
-        } else {
-            self.degree.min(2)
-        };
-        Self::for_each_term(n_features, degree, self.interaction_only, &mut visit)?;
-        if degree < self.degree {
-            visit(&[(n_features - 1, 3)])?;
-        }
-        Ok(())
+        Self::for_each_term(n_features, self.degree, self.interaction_only, visit)
     }
 
     /// Visit each term as a slice of (column index, exponent) pairs.
@@ -281,8 +290,7 @@ impl PolynomialFeatures {
 
         // The checked term cap also bounds factor visits: a k-way interaction
         // implies all 2^k - 1 nonempty subsets are counted, so k is at most
-        // log2(max_terms + 1). Ordinary powers only reach degree two in a
-        // fitted plan; fit checks at most one additional term (the first cube).
+        // log2(max_terms + 1).
         if interaction_only {
             fn combinations(
                 factors: &mut [(usize, usize)],
@@ -489,9 +497,7 @@ impl Fit<DataFrame> for PolynomialFeatures {
             if !seen.insert(out_name.clone()) {
                 return Err(Error::InvalidInput(format!(
                     "PolynomialFeatures.fit: generated column '{out_name}' collides with \
-                     another generated column. Output names do not encode exponents, so \
-                     degree >= 3 without interaction_only(true) always collides; otherwise \
-                     rename the conflicting input column."
+                     another generated column. Rename the conflicting input column."
                 )));
             }
             Ok(())
@@ -697,10 +703,6 @@ mod tests {
                 return Ok(());
             }
             let mut poly = PolynomialFeatures::new(degree).unwrap();
-            if degree >= 3 {
-                proptest::prop_assert!(poly.fit(df).is_err());
-                return Ok(());
-            }
             poly.fit(df.clone()).unwrap();
             let out = poly.transform(df).unwrap();
             let expected = (1..=degree).fold(1usize, |acc, i| acc * (n + i) / i);
@@ -724,8 +726,10 @@ mod tests {
         for (factors, expected) in [
             (&[(1, 1)][..], ""),
             (&[(0, 1)], "é"),
-            (&[(0, 2)], "é^"),
-            (&[(0, 2), (1, 1)], "é__inter"),
+            (&[(0, 2)], "é^2"),
+            (&[(0, 12)], "é^12"),
+            (&[(0, 2), (1, 1)], "é^2__inter"),
+            (&[(0, 10), (2, 3)], "é^10_abc^3_inter"),
             (&[(0, 1), (1, 1), (2, 1)], "é__abc_inter"),
         ] {
             assert_eq!(PolynomialFeatures::term_name(factors, &names), expected);
@@ -739,12 +743,7 @@ mod tests {
     #[test]
     fn invalid_fitted_plan_is_rejected_before_traversal() {
         let names = vec!["a".into(), "b".into()];
-        for (degree, columns) in [
-            (2, vec![]),
-            (3, vec![]),
-            (0, names.clone()),
-            (3, names.clone()),
-        ] {
+        for (degree, columns) in [(2, vec![]), (3, vec![]), (0, names.clone())] {
             let pf = PolynomialFeatures {
                 fitted: true,
                 degree,
@@ -854,35 +853,52 @@ mod tests {
     }
 
     #[test]
-    fn test_fit_rejects_degree3_power_name_collision() {
-        // `a^2` and `a^3` are both named `a^`; fit says so instead of
-        // transform failing on a duplicate column.
-        let df = DataFrame::new(3, vec![make_test_df().column("a").unwrap().clone()]).unwrap();
-        let mut pf = PolynomialFeatures::new(3).unwrap();
-        let err = pf.fit(df).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(ref m) if m.contains("degree >= 3")),
-            "{err}"
+    fn test_degree_three_and_four_name_every_term_once() {
+        let df = DataFrame::new(
+            1,
+            vec![
+                Column::from(Series::new("a".into(), &[2.0_f64])),
+                Column::from(Series::new("b".into(), &[3.0_f64])),
+            ],
+        )
+        .unwrap();
+        let mut pf = PolynomialFeatures::new(3).unwrap().include_bias(false);
+        pf.fit(df.clone()).unwrap();
+        let out = pf.transform(df.clone()).unwrap();
+        let names: Vec<&str> = out.get_column_names().iter().map(|n| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "b",
+                "a",
+                "b^2",
+                "a_b_inter",
+                "a^2",
+                "b^3",
+                "a_b^2_inter",
+                "a^2_b_inter",
+                "a^3"
+            ]
         );
-    }
-
-    #[test]
-    fn test_fit_reports_first_power_name_collision_for_wide_frame() {
-        let columns = (0..60)
-            .map(|i| Column::from(Series::new(format!("c{i}").into(), &[1.0_f64])))
+        let row: Vec<f64> = out
+            .columns()
+            .iter()
+            .map(|c| c.f64().unwrap().get(0).unwrap())
             .collect();
-        let df = DataFrame::new(1, columns).unwrap();
+        assert_eq!(row, [3.0, 2.0, 9.0, 6.0, 4.0, 27.0, 18.0, 12.0, 8.0]);
+
+        let wide = make_test_df();
         let mut pf = PolynomialFeatures::new(4).unwrap();
-        let err = pf.fit(df).unwrap_err();
-        assert!(
-            matches!(&err, Error::InvalidInput(msg) if msg.contains("generated column 'c59^' collides")),
-            "{err}"
-        );
+        pf.fit(wide.clone()).unwrap();
+        let out = pf.transform(wide).unwrap();
+        let names: HashSet<_> = out.get_column_names().into_iter().collect();
+        assert_eq!(names.len(), out.width());
+        assert_eq!(out.width(), 15); // C(2 + 4, 4)
     }
 
     #[test]
-    fn test_fit_reports_degree_two_name_collision_before_cube() {
-        let columns = ["a", "a^", "b", "b^", "last"]
+    fn test_fit_rejects_a_square_named_like_an_input() {
+        let columns = ["a", "a^2", "b", "b^2", "last"]
             .into_iter()
             .map(|name| Column::from(Series::new(name.into(), &[1.0_f64])))
             .collect();
@@ -890,7 +906,7 @@ mod tests {
         let mut pf = PolynomialFeatures::new(3).unwrap();
         let err = pf.fit(df).unwrap_err();
         assert!(
-            matches!(&err, Error::InvalidInput(msg) if msg.contains("generated column 'b^' collides")),
+            matches!(&err, Error::InvalidInput(msg) if msg.contains("generated column 'b^2' collides")),
             "{err}"
         );
     }
@@ -902,7 +918,7 @@ mod tests {
         pf.fit(df.clone()).unwrap();
         let out = pf.transform(df).unwrap();
         let names: Vec<&str> = out.get_column_names().iter().map(|n| n.as_str()).collect();
-        assert_eq!(names, ["bias", "b", "a", "b^", "a_b_inter", "a^"]);
+        assert_eq!(names, ["bias", "b", "a", "b^2", "a_b_inter", "a^2"]);
     }
 
     fn df_with_label() -> DataFrame {
@@ -919,7 +935,7 @@ mod tests {
         pf.fit(df.clone()).unwrap();
         let out = pf.transform(df.clone()).unwrap();
         let names: Vec<&str> = out.get_column_names().iter().map(|n| n.as_str()).collect();
-        assert_eq!(names, ["a", "a^", "label", "id"]);
+        assert_eq!(names, ["a", "a^2", "label", "id"]);
         assert!(
             out.column("label")
                 .unwrap()
@@ -932,12 +948,12 @@ mod tests {
     #[test]
     fn test_fit_rejects_passthrough_name_colliding_with_generated() {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0]));
-        let clash = Column::from(Series::new("a^".into(), &["x", "y", "z"]));
+        let clash = Column::from(Series::new("a^2".into(), &["x", "y", "z"]));
         let df = DataFrame::new(3, vec![a, clash]).unwrap();
         let mut pf = PolynomialFeatures::new(2).unwrap().include_bias(false);
         let err = pf.fit(df).unwrap_err();
         assert!(
-            matches!(err, Error::InvalidInput(ref m) if m.contains("'a^'") && m.contains("collides")),
+            matches!(err, Error::InvalidInput(ref m) if m.contains("'a^2'") && m.contains("collides")),
             "{err}"
         );
     }
@@ -966,7 +982,7 @@ mod tests {
             .unwrap();
         let out = pf.transform(df.clone()).unwrap();
         let names: Vec<&str> = out.get_column_names().iter().map(|n| n.as_str()).collect();
-        assert_eq!(names, ["a", "a^", "label", "id", "b"]);
+        assert_eq!(names, ["a", "a^2", "label", "id", "b"]);
         assert!(out.column("b").unwrap().equals(df.column("b").unwrap()));
     }
 
@@ -979,7 +995,7 @@ mod tests {
         let df = DataFrame::new(3, vec![a, id]).unwrap();
         let out = pf.transform(df.clone()).unwrap();
         let names: Vec<&str> = out.get_column_names().iter().map(|n| n.as_str()).collect();
-        assert_eq!(names, ["a", "a^", "id"]);
+        assert_eq!(names, ["a", "a^2", "id"]);
         assert!(out.column("id").unwrap().equals(df.column("id").unwrap()));
     }
 
@@ -1188,7 +1204,7 @@ mod tests {
     #[test]
     fn test_fit_rejects_terms_over_max_terms() {
         let df = make_test_df();
-        // a, b, a^, a_b_inter, b^: 5 terms (the bias does not count).
+        // a, b, a^2, a_b_inter, b^: 5 terms (the bias does not count).
         let mut over = PolynomialFeatures::new(2).unwrap().max_terms(4);
         let err = over.fit(df.clone()).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err}");
@@ -1491,7 +1507,7 @@ mod tests {
         poly.fit(df.clone()).unwrap();
         let msg = overflow_message(poly.transform(df));
         assert!(msg.contains("PolynomialFeatures"), "{msg}");
-        assert!(msg.contains("term 'b^' overflows at row 0"), "{msg}");
+        assert!(msg.contains("term 'b^2' overflows at row 0"), "{msg}");
         assert!(
             msg.contains("('b' = 2e154)"),
             "names the column once: {msg}"
@@ -1516,7 +1532,7 @@ mod tests {
         let mut poly = PolynomialFeatures::new(2).unwrap();
         poly.fit(df.clone()).unwrap();
         let msg = overflow_message(poly.transform(df));
-        assert!(msg.contains("term 'a^' overflows at row 4"), "{msg}");
+        assert!(msg.contains("term 'a^2' overflows at row 4"), "{msg}");
         assert!(msg.contains("('a' = 2e154)"), "{msg}");
     }
 
@@ -1527,7 +1543,7 @@ mod tests {
         let mut poly = PolynomialFeatures::new(2).unwrap().include_bias(false);
         poly.fit(df.clone()).unwrap();
         let msg = overflow_message(poly.transform(df));
-        assert!(msg.contains("term 'a^' overflows at row 1"), "{msg}");
+        assert!(msg.contains("term 'a^2' overflows at row 1"), "{msg}");
         assert!(msg.contains("('a' = 2e154)"), "{msg}");
     }
 
@@ -1544,7 +1560,7 @@ mod tests {
         let mut poly = PolynomialFeatures::new(2).unwrap();
         poly.fit(df.clone()).unwrap();
         let msg = overflow_message(poly.transform(df));
-        assert!(msg.contains("term 'a^' overflows at row 3"), "{msg}");
+        assert!(msg.contains("term 'a^2' overflows at row 3"), "{msg}");
         assert!(msg.contains("('a' = 3e154)"), "{msg}");
     }
 
@@ -1597,7 +1613,7 @@ mod tests {
             &[Some(1e150), Some(1.0), Some(1.0), Some(2.0)],
         );
         let out = poly.transform(ok).unwrap();
-        let a2: Vec<Option<f64>> = out.column("a^").unwrap().f64().unwrap().iter().collect();
+        let a2: Vec<Option<f64>> = out.column("a^2").unwrap().f64().unwrap().iter().collect();
         assert!(
             a2[0].is_some_and(|v| v.is_finite() && v > 9.9e299),
             "{a2:?}"
