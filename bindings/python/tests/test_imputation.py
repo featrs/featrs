@@ -157,8 +157,8 @@ def test_missing_indicator_any_dtype_and_polars_nan() -> None:
     )
     out = featrs.MissingIndicator().fit_transform(df)
     assert out.columns == ["f", "s", "d", "f_missing", "s_missing", "d_missing"]
-    # Only null counts as missing: a Polars NaN is a value.
-    assert out["f_missing"].to_list() == [0.0, 1.0, 0.0]
+    # A Polars NaN counts as missing, as in SimpleImputer (issue #690).
+    assert out["f_missing"].to_list() == [0.0, 1.0, 1.0]
     assert out["s_missing"].to_list() == [0.0, 1.0, 0.0]
     assert out["d_missing"].to_list() == [1.0, 0.0, 0.0]
 

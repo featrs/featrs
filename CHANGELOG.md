@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MissingIndicator` now marks `NaN` in float columns as missing, like
+  `SimpleImputer` and `AutoImputer`, so the indicator flags exactly the cells
+  the imputers fill. A Polars `NaN` was marked `0.0` before (#690).
+
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
