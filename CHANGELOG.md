@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `PowerTransformer` with `standardize(true)` fits varying columns whose
+  transformed standard deviation is below `f64::EPSILON`, such as
+  `[1e-20, 2e-20, 3e-20, 5e-20, 8e-20]`, instead of rejecting them as
+  constant. Constant columns are still rejected by the exact check (#641).
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
