@@ -94,6 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `VarianceThreshold::fit` no longer keeps a column whose variance is
   representable but whose sum of squared deviations overflows, so it agrees
   with `fit_batches` (#648).
+- `ExponentiallyWeightedMovingAverage` `Var` and `Std` keep the running mean
+  with its rounding error (a two-sum pair), so a large constant shift no longer
+  rounds it away: `[1e16, 1e16 + 2, 1e16]` gave variance 0.5 instead of the
+  0.75 of `[0, 2, 0]` (#649).
 - `SelectPercentile` treats `-0.0` and `0.0` scores as equal, as
   `SelectKBest` does, so the column name breaks the tie between them (#658).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
