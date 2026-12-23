@@ -11,7 +11,7 @@ from hypothesis.extra.numpy import arrays
 from sklearn import preprocessing as skp
 
 import featrs
-from featrs.exceptions import InvalidInputError, InvalidParameterError
+from featrs.exceptions import ComputationError, InvalidInputError, InvalidParameterError
 
 
 def _powers(name: str, n_features: int) -> tuple[int, ...]:
@@ -176,6 +176,13 @@ def test_ratio_features_reciprocal_and_zero_epsilon() -> None:
     assert out.columns == ["x", "y", "x_div_y", "y_div_x"]
     assert out["x_div_y"].to_list() == [0.5, np.inf]
     assert out["y_div_x"].to_list() == [2.0, 0.0]
+
+
+def test_ratio_features_zero_divisor_overflow_raises() -> None:
+    # 1e300 / 1e-12 is outside the Float64 range (issue #639).
+    df = pl.DataFrame({"a": [1e300], "b": [0.0]})
+    with pytest.raises(ComputationError, match="overflow"):
+        featrs.RatioFeatures().fit_transform(df)
 
 
 def test_ratio_features_missing_values() -> None:
