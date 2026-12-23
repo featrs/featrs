@@ -445,7 +445,7 @@ fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
         .map(|i| {
             let t = i as f64 / k as f64;
             if span.is_finite() {
-                min + span * t
+                exact_uniform_edge(min, max, span, i as f64, k as f64).unwrap_or(min + span * t)
             } else {
                 // A finite column whose span overflows: the weighted form stays finite.
                 min * (1.0 - t) + max * t
@@ -457,6 +457,35 @@ fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
     edges[0] = min;
     edges[k] = max;
     edges
+}
+
+/// `min + (max - min) * i / k`, rounded so that a boundary which is exactly
+/// representable comes out exactly (#643). The rounding errors of `max - min`,
+/// `span * i` and `/ k` are recovered exactly (two-sum, `mul_add`) and added
+/// back before the final rounding; `span * (i / k)` and `(span * i) / k` each
+/// round an intermediate and can land one ulp off an exact boundary. `None`
+/// when `span * i` overflows.
+fn exact_uniform_edge(min: f64, max: f64, span: f64, i: f64, k: f64) -> Option<f64> {
+    let product = span * i;
+    if !product.is_finite() {
+        return None;
+    }
+    // Fast2Sum ordered by magnitude: the two-sum's `span - max` overflows when `min` is
+    // near `-f64::MAX`, this form does not.
+    let span_err = if max.abs() >= min.abs() {
+        -min - (span - max)
+    } else {
+        max - (span + min)
+    };
+    let product_err = span.mul_add(i, -product) + span_err * i;
+    let quotient = product / k;
+    // Exact: the remainder of a correctly rounded quotient is representable.
+    let remainder = (-quotient).mul_add(k, product);
+    let correction = (remainder + product_err) / k;
+    let head = min + quotient;
+    let b = head - min;
+    let head_err = (min - (head - b)) + (quotient - b);
+    Some(head + (head_err + correction)).filter(|edge| edge.is_finite())
 }
 
 /// Build equal-population bin edges over sorted `values`.
@@ -1713,6 +1742,85 @@ mod tests {
     fn test_effective_bins_none_before_fit() {
         let kb = KBinsDiscretizer::new().n_bins(3);
         assert_eq!(kb.effective_bins("x"), None);
+    }
+
+    #[test]
+    fn test_uniform_edges_land_on_exact_integer_boundaries() {
+        // 25 * (7 / 25) is 7.000000000000001, which put 7 in bin 6 (issue #643).
+        let vals: Vec<f64> = (0..=25).map(f64::from).collect();
+        let x = make_df(&vals);
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(25)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let mut expected: Vec<Option<f64>> = (0..25).map(|b| Some(f64::from(b))).collect();
+        expected.push(Some(24.0));
+        assert_eq!(col_vals(&bins.transform(x.clone()).unwrap(), "x"), expected);
+
+        // The streaming path builds its edges the same way.
+        let mut streamed = KBinsDiscretizer::new()
+            .n_bins(25)
+            .encode(EncodeMode::Ordinal);
+        streamed.partial_fit(make_df(&vals[..13])).unwrap();
+        streamed.partial_fit(make_df(&vals[13..])).unwrap();
+        streamed.finalize_fit().unwrap();
+        assert_eq!(col_vals(&streamed.transform(x).unwrap(), "x"), expected);
+    }
+
+    #[test]
+    fn test_uniform_edges_keep_exact_boundaries_that_need_more_than_one_rounding() {
+        // 2.7 * 3 / 5 is exactly the stored 1.62, but (2.7 * 3) / 5 rounds the product and
+        // gave 1.6200000000000003, putting 1.62 in bin 2. Likewise for the integer case.
+        for vals in [
+            [0.0, 1.62, 2.7],
+            [0.0, 1801439850948207.0, 3002399751580345.0],
+        ] {
+            let expected = [Some(0.0), Some(3.0), Some(4.0)];
+            let mut bins = KBinsDiscretizer::new()
+                .n_bins(5)
+                .encode(EncodeMode::Ordinal);
+            bins.fit(make_df(&vals)).unwrap();
+            assert_eq!(
+                col_vals(&bins.transform(make_df(&vals)).unwrap(), "x"),
+                expected
+            );
+
+            let mut streamed = KBinsDiscretizer::new()
+                .n_bins(5)
+                .encode(EncodeMode::Ordinal);
+            streamed.partial_fit(make_df(&vals[..1])).unwrap();
+            streamed.partial_fit(make_df(&vals[1..])).unwrap();
+            streamed.finalize_fit().unwrap();
+            assert_eq!(
+                col_vals(&streamed.transform(make_df(&vals)).unwrap(), "x"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_uniform_edges_are_finite_for_a_minimum_near_minus_f64_max() {
+        // The two-sum of max - min overflowed here and left a NaN interior edge.
+        for (max, k) in [(-2.9937604643020797e292, 2), (-6.942564059100029e307, 10)] {
+            let edges = uniform_edges_between(-f64::MAX, max, k);
+            assert!(edges.iter().all(|e| e.is_finite()), "{edges:?}");
+            assert!(edges.windows(2).all(|w| w[0] <= w[1]), "{edges:?}");
+        }
+    }
+
+    #[test]
+    fn test_uniform_edges_for_a_finite_span_near_f64_max() {
+        // span * i overflows for i >= 2 here, while every edge is finite.
+        let x = make_df(&[0.0, 0.5e308, 1e308, 1.7e308]);
+        let mut bins = KBinsDiscretizer::new()
+            .n_bins(4)
+            .encode(EncodeMode::Ordinal);
+        bins.fit(x.clone()).unwrap();
+        let out = bins.transform(x).unwrap();
+        assert_eq!(
+            col_vals(&out, "x"),
+            [Some(0.0), Some(1.0), Some(2.0), Some(3.0)]
+        );
     }
 
     #[test]

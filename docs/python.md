@@ -159,13 +159,25 @@ fitted on a DataFrame and given an array (or the reverse) of the same width
 maps columns by position and warns, as scikit-learn does.
 
 **Feature order.** Output columns are in the order the Rust transformer emits
-them, which `get_feature_names_out()` reports exactly. Transformers that work
-on a subset (for example, the scalers only touch `Float64` columns) pass the
-other columns through in place.
+them, which `get_feature_names_out()` reports exactly.
 
-**Data types.** DataFrame columns keep their dtypes: featrs numeric
-transformers read `Float64` columns and pass other dtypes through, and
-encoders read `String` columns. Cast integer columns yourself
+**Data types.** How a transformer handles columns with non-matching dtypes
+depends on its family:
+
+| Transformer family | Matching dtype | Non-matching columns |
+|---|---|---|
+| Scalers and numeric imputers | `Float64` | Pass through |
+| `BinaryEncoder`, `TargetEncoder`, `LeaveOneOutEncoder` | `String` | Pass through |
+| `VarianceThreshold` | `Float64` | Ignores other dtypes at fit; requires selected columns to remain `Float64` at transform and drops unselected columns. |
+| `SelectKBest`, `SelectPercentile`, `MutualInformationSelector`, `CorrelationThreshold` | `Float64` | Ignore other dtypes at fit; return selected columns by name at transform, even if their dtype has changed. |
+| `OneHotEncoder`, `CountEncoder`, `FrequencyEncoder` | `String` | Drop |
+| `OrdinalEncoder` | `String` | Rejects non-`String` columns at fit. At transform, drops extra columns and rejects a non-`String` dtype on a fitted column. |
+
+Pass-through applies to extra columns alongside eligible features. Fitting
+without eligible features fails; for example, an integer-only DataFrame is
+not valid input to `StandardScaler.fit` or `SimpleImputer.fit`.
+
+Cast integer columns yourself
 (`df.with_columns(pl.col(pl.Int64).cast(pl.Float64))`) if you want them
 scaled. NumPy input is typed per transformer: numeric transformers convert it
 to `Float64`, encoders and text vectorizers to `String`.
@@ -224,9 +236,13 @@ General:
   every column. If test data can have nulls where training data had none,
   check for them (`MissingIndicator`, or `df.null_count()`) before relying
   on the imputer.
-- **Dtype-driven column selection.** Numeric transformers act on `Float64`
-  columns and pass other columns through, instead of requiring an all-numeric
-  input. Encoders act on `String` columns.
+- **Dtype-driven column selection.** The transformers in the table above
+  select `Float64` or `String` features. Other transformers have different
+  rules: `MissingIndicator` can inspect any dtype, and `HolidayEncoder`
+  reads `Date` and `Datetime` columns.
+- **Label encoding.** `featrs.LabelEncoder` transforms a two-dimensional
+  DataFrame with exactly one `String` feature column. In scikit-learn,
+  `LabelEncoder` operates on the one-dimensional target `y`.
 - **Output container.** Output follows the input container by default
   (scikit-learn returns NumPy unless `set_output` is used).
 - **Partial fitting.** The Rust crate supports batched fitting (`FitPartial`);

@@ -101,8 +101,8 @@ impl Normalizer {
     /// `NaN` entries. Components are divided by `scale` first, then by
     /// `divisor`.
     ///
-    /// Note: the L2 variant sums squares, so it can overflow to infinity on
-    /// extreme-magnitude inputs; callers must reject non-finite divisors.
+    /// Note: a row with an infinite component has an infinite divisor;
+    /// callers must reject non-finite divisors.
     ///
     /// This is the reference that `row_norms` reproduces
     /// bit for bit without gathering rows; the tests compare the two.
@@ -110,8 +110,8 @@ impl Normalizer {
     fn row_norm(values: &[f64], norm: Norm) -> RowNorm {
         let clean_vals = values.iter().copied().filter(|v| !v.is_nan());
         match norm {
-            Norm::L1 => RowNorm::direct(clean_vals.map(|v| v.abs()).sum()),
-            Norm::L2 => Self::l2_norm(values),
+            Norm::L1 => Self::rescaled_norm(values, false),
+            Norm::L2 => Self::rescaled_norm(values, true),
             Norm::Max => RowNorm::direct(clean_vals.map(|v| v.abs()).fold(0.0f64, f64::max)),
         }
     }
@@ -122,9 +122,10 @@ impl Normalizer {
     /// squares, or the largest absolute value) is accumulated column by
     /// column into one slot per row. That adds the same terms in the same
     /// order as `row_norm` folding the row, so the result is bit-identical,
-    /// without gathering every row into its own vector. L2 rows whose sum of
-    /// squares falls below the normal range (all-zero rows among them) take
-    /// the rescaled path of `l2_norm` in at most two more column passes.
+    /// without gathering every row into its own vector. L1 and L2 rows whose
+    /// total overflows, and L2 rows whose sum of squares falls below the
+    /// normal range (all-zero rows among them), take the rescaled path of
+    /// `rescaled_norm` in at most two more column passes.
     /// With the `parallel` feature, blocks of rows are accumulated on the
     /// rayon pool.
     fn row_norms(columns: &[&Float64Chunked], n_rows: usize, norm: Norm) -> Vec<RowNorm> {
@@ -136,29 +137,33 @@ impl Normalizer {
             Norm::L2 => accumulate_rows(columns, n_rows, sum_start, |total, v, _| total + v * v),
             Norm::Max => accumulate_rows(columns, n_rows, 0.0, |total, v, _| total.max(v.abs())),
         };
-        if !matches!(norm, Norm::L2) {
-            return totals.into_iter().map(RowNorm::direct).collect();
-        }
-        let tiny = |total: f64| total < f64::MIN_POSITIVE;
-        if !totals.iter().copied().any(tiny) {
+        let l2 = match norm {
+            Norm::L1 => false,
+            Norm::L2 => true,
+            Norm::Max => return totals.into_iter().map(RowNorm::direct).collect(),
+        };
+        let finish = |total: f64| if l2 { total.sqrt() } else { total };
+        let needs_rescale = |total: f64| needs_rescale(total, l2);
+        if !totals.iter().copied().any(needs_rescale) {
             return totals
                 .into_iter()
-                .map(|total| RowNorm::direct(total.sqrt()))
+                .map(|total| RowNorm::direct(finish(total)))
                 .collect();
         }
 
-        // Some sums of squares fell below the normal range (all-zero rows
-        // among them). Rescale those rows by their largest absolute value, as
-        // `l2_norm` does, still folding column by column.
+        // Some totals overflowed, or an L2 sum of squares fell below the
+        // normal range (all-zero rows among them). Rescale those rows by their
+        // largest absolute value, as `rescaled_norm` does, still folding
+        // column by column.
         let scales = accumulate_rows(columns, n_rows, 0.0, |total, v, _| total.max(v.abs()));
         let rescaled = totals
             .iter()
             .zip(&scales)
-            .any(|(&total, &scale)| tiny(total) && scale != 0.0)
+            .any(|(&total, &scale)| needs_rescale(total) && scale != 0.0 && scale.is_finite())
             .then(|| {
                 accumulate_rows(columns, n_rows, sum_start, |total, v, row| {
                     let ratio = v / scales[row];
-                    total + ratio * ratio
+                    total + if l2 { ratio * ratio } else { ratio.abs() }
                 })
             });
         totals
@@ -166,45 +171,56 @@ impl Normalizer {
             .zip(scales)
             .enumerate()
             .map(|(row, (total, scale))| match &rescaled {
-                _ if !tiny(total) => RowNorm::direct(total.sqrt()),
+                _ if !needs_rescale(total) => RowNorm::direct(finish(total)),
                 _ if scale == 0.0 => RowNorm::direct(0.0),
+                // An infinite component: the divisor stays infinite and the
+                // row is rejected.
+                _ if !scale.is_finite() => RowNorm::direct(total),
                 Some(rescaled) => RowNorm {
                     scale,
-                    divisor: rescaled[row].sqrt(),
+                    divisor: finish(rescaled[row]),
                 },
-                None => unreachable!("a tiny row with a nonzero scale is rescaled"),
+                None => unreachable!("a rescaled row with a finite nonzero scale is rescaled"),
             })
             .collect()
     }
 
-    /// L2 divisors. When the sum of squares falls below the normal `f64`
-    /// range, the norm is computed after dividing by the largest absolute
-    /// component. Reconstructing it as `scale * divisor` would round a
-    /// subnormal norm to a whole multiple of `scale` and lose the direction.
-    /// A sum of squares that overflows still yields an infinite divisor.
+    /// L1 (`l2 == false`) or L2 divisors. When the total overflows, or an L2
+    /// sum of squares falls below the normal `f64` range, the norm is computed
+    /// after dividing by the largest absolute component. Reconstructing it as
+    /// `scale * divisor` would round a subnormal norm to a whole multiple of
+    /// `scale` and lose the direction, and an overflowed norm to infinity
+    /// (#651). A row with an infinite component still yields an infinite
+    /// divisor.
     ///
     /// `row_norms` reproduces this column by column; the
     /// tests compare the two.
     #[cfg(test)]
-    fn l2_norm(values: &[f64]) -> RowNorm {
+    fn rescaled_norm(values: &[f64], l2: bool) -> RowNorm {
         let clean_vals = values.iter().copied().filter(|v| !v.is_nan());
-        let sum_sq: f64 = clean_vals.clone().map(|v| v * v).sum();
-        if sum_sq >= f64::MIN_POSITIVE {
-            return RowNorm::direct(sum_sq.sqrt());
+        let term = |v: f64| if l2 { v * v } else { v.abs() };
+        let finish = |total: f64| if l2 { total.sqrt() } else { total };
+        let total: f64 = clean_vals.clone().map(term).sum();
+        if !needs_rescale(total, l2) {
+            return RowNorm::direct(finish(total));
         }
         let scale = clean_vals.clone().map(|v| v.abs()).fold(0.0f64, f64::max);
         if scale == 0.0 {
             return RowNorm::direct(0.0);
         }
-        let divisor = clean_vals
-            .map(|v| {
-                let ratio = v / scale;
-                ratio * ratio
-            })
-            .sum::<f64>()
-            .sqrt();
+        if !scale.is_finite() {
+            return RowNorm::direct(total);
+        }
+        let divisor = finish(clean_vals.map(|v| term(v / scale)).sum::<f64>());
         RowNorm { scale, divisor }
     }
+}
+
+/// Whether a row's first-pass total must be recomputed after dividing the row
+/// by its largest absolute value: it overflowed, or (L2) it fell below the
+/// normal range.
+fn needs_rescale(total: f64, l2: bool) -> bool {
+    total.is_infinite() || (l2 && total < f64::MIN_POSITIVE)
 }
 
 /// Fold every row's non-null, non-`NaN` values into one total per row,
@@ -502,21 +518,27 @@ mod tests {
         assert!(col_b.get(2).unwrap().is_nan());
     }
 
-    /// Regression for #181: extreme magnitude values (~1e300) must error
-    /// on transform due to L2 norm overflow, instead of silently producing
-    /// infinite norm which maps all features to 0.0.
+    /// #181, #651: a finite row whose sum of squares (or L1 sum) overflows is
+    /// rescaled by its largest component and still scaled to unit norm, rather
+    /// than mapped to 0.0 by an infinite norm or rejected.
     #[test]
-    fn test_normalizer_l2_extreme_magnitude_overflow_error() {
-        let a = Column::from(Series::new("a".into(), &[1e300_f64, 2e300]));
-        let b = Column::from(Series::new("b".into(), &[3e300_f64, 4e300]));
-        let df = DataFrame::new(2, vec![a, b]).unwrap();
-        let mut normalizer = Normalizer::l2();
-        normalizer.fit(df.clone()).unwrap();
-        let res = normalizer.transform(df);
-        assert!(
-            res.is_err(),
-            "Normalizer L2 on 1e300 magnitude row must error on norm overflow"
-        );
+    fn test_normalizer_overflowing_total_is_rescaled() {
+        let df = df!("a" => [1e300_f64, 1e155], "b" => [3e300_f64, 1e155]).unwrap();
+        let mut l2 = Normalizer::l2();
+        l2.fit(df.clone()).unwrap();
+        let out = l2.transform(df).unwrap();
+        let a = out.column("a").unwrap().f64().unwrap();
+        let b = out.column("b").unwrap().f64().unwrap();
+        assert!((a.get(0).unwrap() - 1.0 / 10f64.sqrt()).abs() < 1e-15);
+        assert!((b.get(0).unwrap() - 3.0 / 10f64.sqrt()).abs() < 1e-15);
+        assert!((a.get(1).unwrap() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-15);
+
+        let df = df!("a" => [1e308_f64], "b" => [1e308_f64]).unwrap();
+        let mut l1 = Normalizer::l1();
+        l1.fit(df.clone()).unwrap();
+        let out = l1.transform(df).unwrap();
+        assert_eq!(out.column("a").unwrap().f64().unwrap().get(0), Some(0.5));
+        assert_eq!(out.column("b").unwrap().f64().unwrap().get(0), Some(0.5));
     }
 
     /// Regression for #310: a row whose norm is positive but below
@@ -600,7 +622,8 @@ mod tests {
     }
 
     /// A frame large enough for rayon to split. Values cycle through
-    /// magnitudes, signs, NaN, null and an all-zero row, so every branch of
+    /// magnitudes (overflowing ones included), signs, NaN, null and an
+    /// all-zero row, so every branch of
     /// the row loop is exercised.
     fn wide_frame(rows: usize, cols: usize) -> DataFrame {
         let columns = (0..cols)
@@ -611,6 +634,8 @@ mod tests {
                         0 => None,
                         1 => Some(f64::NAN),
                         2 => Some(1e-170 * (j + 1) as f64),
+                        // Rows whose L1 and L2 totals overflow (#651).
+                        3 | 4 => Some(1e308 / (j + 1) as f64),
                         k => Some((k as f64 - 6.5) * (i + 1) as f64 / (j + 1) as f64),
                     })
                     .collect();
@@ -668,13 +693,19 @@ mod tests {
         }
     }
 
-    /// With several overflowing rows, the error names the first one, also
-    /// when the norms are computed out of order on the rayon pool.
+    /// With several rows holding an infinite value, the error names the first
+    /// one, also when the norms are computed out of order on the rayon pool.
     #[test]
     fn test_overflow_error_names_first_bad_row() {
         let rows = 4_000;
         let values: Vec<f64> = (0..rows)
-            .map(|i| if i == 1_234 || i == 3_500 { 1e300 } else { 1.0 })
+            .map(|i| {
+                if i == 1_234 || i == 3_500 {
+                    f64::INFINITY
+                } else {
+                    1.0
+                }
+            })
             .collect();
         let a = Column::from(Series::new("a".into(), &values));
         let b = Column::from(Series::new("b".into(), &values));

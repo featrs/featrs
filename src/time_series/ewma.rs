@@ -265,6 +265,9 @@ impl ExponentiallyWeightedMovingAverage {
         // recurrence overflows, the standard deviation `esd` carries the state
         // instead, so large deviations are never squared.
         let mut emean = 0.0_f64;
+        // The mean is the unevaluated sum `emean + emean_lo`, so the part a large mean
+        // rounds away (1e16 + 1, issue #649) still counts in later deviations.
+        let mut emean_lo = 0.0_f64;
         let mut evar = 0.0_f64;
         let mut esd: Option<f64> = None;
         let sqrt_keep = (1.0 - alpha).sqrt();
@@ -324,12 +327,13 @@ impl ExponentiallyWeightedMovingAverage {
                                 // First sample: seed the mean, variance is
                                 // undefined (not emitted because seen < 2).
                                 emean = x;
+                                emean_lo = 0.0;
                                 evar = 0.0;
                                 esd = None;
                                 0.0
                             } else {
-                                let new_mean = alpha * x + (1.0 - alpha) * emean;
-                                let d = x - emean;
+                                let gap = x - emean;
+                                let d = if gap.is_finite() { gap - emean_lo } else { gap };
                                 if esd.is_none() {
                                     // Same expression as before the fallback existed, bit for bit.
                                     let next = (1.0 - alpha) * (evar + alpha * (d * d));
@@ -359,7 +363,15 @@ impl ExponentiallyWeightedMovingAverage {
                                         (sqrt_keep * (sd / 2.0)).hypot(sqrt_keep_alpha * half) * 2.0
                                     });
                                 }
-                                emean = new_mean;
+                                // mean += alpha * d, keeping the rounding error in emean_lo.
+                                let (sum, err) = two_sum(emean, alpha * d);
+                                if d.is_finite() && sum.is_finite() {
+                                    (emean, emean_lo) = two_sum(sum, emean_lo + err);
+                                } else {
+                                    // The deviation overflowed (or is NaN): the absolute update.
+                                    emean = alpha * x + (1.0 - alpha) * emean;
+                                    emean_lo = 0.0;
+                                }
                                 match (esd, self.statistic) {
                                     (Some(sd), EWMAStatistic::Var) => sd * sd,
                                     (Some(sd), _) => sd,
@@ -510,6 +522,13 @@ impl FeatureNamesOut for ExponentiallyWeightedMovingAverage {
             "ExponentiallyWeightedMovingAverage",
         )
     }
+}
+
+/// `a + b` and its exact rounding error (Knuth's two-sum).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let b_part = sum - a;
+    (sum, (a - (sum - b_part)) + (b - b_part))
 }
 
 #[cfg(test)]
@@ -888,6 +907,54 @@ mod tests {
                 EWMAStatistic::Var
             )[1],
             Some(2.473344761126443)
+        );
+    }
+
+    #[test]
+    fn test_variance_is_unchanged_by_a_large_constant_shift() {
+        // At 1e16 the ulp is 2, so an absolute running mean of 1e16 + 1 rounded back to
+        // 1e16 and the last deviation vanished: 0.5 instead of 0.75 (issue #649).
+        for stat in [EWMAStatistic::Var, EWMAStatistic::Std] {
+            let base = ewm_stat(&[0.0, 2.0, 0.0], 0.5, stat);
+            let shifted = ewm_stat(&[1e16, 1e16 + 2.0, 1e16], 0.5, stat);
+            assert_eq!(shifted, base);
+        }
+        assert_eq!(
+            ewm_stat(&[0.0, 2.0, 0.0], 0.5, EWMAStatistic::Var)[2],
+            Some(0.75)
+        );
+    }
+
+    #[test]
+    fn test_variance_after_a_large_first_value_matches_the_exact_recurrence() {
+        // The mean decays from the outlier and later deviations must be measured from it,
+        // not from the first value: 1.0 - 1e16 and 0.0 - 1e16 are the same f64.
+        // Expected values are the exact rational recurrence, rounded.
+        let close = |got: Option<f64>, want: f64| {
+            let got = got.unwrap();
+            assert!((got - want).abs() <= want * 1e-12, "{got} vs {want}");
+        };
+        let mut vals = vec![1e16];
+        vals.extend([0.0; 128]);
+        vals.push(1.0);
+        close(
+            *ewm_stat(&vals, 0.5, EWMAStatistic::Var).last().unwrap(),
+            0.25000014693679384,
+        );
+        close(
+            *ewm_stat(&vals, 0.5, EWMAStatistic::Std).last().unwrap(),
+            0.5000001469367723,
+        );
+
+        let vals = [2.0_f64.powi(54), 0.0, 0.0, 0.0, 1.0];
+        let alpha = 1.0 - 2.0_f64.powi(-40);
+        close(
+            *ewm_stat(&vals, alpha, EWMAStatistic::Var).last().unwrap(),
+            9.09716746377026e-13,
+        );
+        close(
+            *ewm_stat(&vals, alpha, EWMAStatistic::Std).last().unwrap(),
+            9.537907246230833e-7,
         );
     }
 
