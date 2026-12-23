@@ -4,15 +4,19 @@
 //! in forecasting models. Analogous to `df.shift()` in pandas.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashSet;
 
+use super::{OutputNamePlanner, column_names, ensure_new_column};
+
 /// Create lag features by shifting columns.
 ///
 /// Each specified column gets `periods` additional columns, one for each
-/// lag value: `col_name_lag_1`, `col_name_lag_2`, etc.
+/// lag value: `col_name_lag_1`, `col_name_lag_2`, etc. `fit`, `transform`
+/// and `feature_names_out` return [`Error::InvalidInput`] when a generated
+/// name already exists, instead of overwriting that column.
 ///
 /// # Example
 ///
@@ -30,6 +34,7 @@ use std::collections::HashSet;
 /// assert_eq!(lagged.height(), 5);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Lagger {
     fitted: bool,
     columns: Vec<String>,
@@ -40,13 +45,30 @@ impl Lagger {
     /// Create a new `Lagger`.
     ///
     /// * `columns` — names of columns to lag
-    /// * `periods` — shift amounts (e.g. `[1, 7]` for lag-1 and lag-7)
+    /// * `periods` — unique, positive shift amounts (e.g. `[1, 7]` for lag-1 and lag-7).
+    ///   `fit` rejects zero and negative periods with [`Error::InvalidInput`].
     pub fn new(columns: &[&str], periods: &[i64]) -> Self {
         Self {
             fitted: false,
             columns: columns.iter().map(|s| s.to_string()).collect(),
             periods: periods.to_vec(),
         }
+    }
+
+    /// The input columns plus each generated column, in `transform` order.
+    /// A generated name that already exists is an error.
+    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
+        // `transform` reads each source from the growing output frame, so a
+        // source may be satisfied by an earlier generated column. Mirror that
+        // order: validate against the evolving name set.
+        let mut plan = OutputNamePlanner::new(input_columns, "Lagger", phase);
+        for col in &self.columns {
+            plan.require(col)?;
+            for period in &self.periods {
+                plan.push_generated(format!("{col}_lag_{period}"))?;
+            }
+        }
+        Ok(plan.into_names())
     }
 }
 
@@ -85,6 +107,11 @@ impl Fit<DataFrame> for Lagger {
         }
         let mut seen: HashSet<i64> = HashSet::new();
         for &p in &self.periods {
+            if p < 1 {
+                return Err(Error::InvalidInput(format!(
+                    "Lagger: period {p} must be at least 1."
+                )));
+            }
             if !seen.insert(p) {
                 return Err(Error::InvalidInput(format!(
                     "Lagger: duplicate period {} in periods {:?}. \
@@ -93,6 +120,7 @@ impl Fit<DataFrame> for Lagger {
                 )));
             }
         }
+        self.output_names(&column_names(&x), "fit")?;
         self.fitted = true;
         Ok(())
     }
@@ -118,6 +146,7 @@ impl Transform<DataFrame> for Lagger {
             for &period in &self.periods {
                 let shifted = s.shift(period);
                 let lag_name = format!("{}_lag_{}", col, period);
+                ensure_new_column(&out, &lag_name, "Lagger")?;
                 out.with_column(shifted.with_name(lag_name.as_str().into()))
                     .map_err(|e| Error::Computation(e.to_string()))?;
             }
@@ -131,20 +160,7 @@ impl FeatureNamesOut for Lagger {
     /// The input columns plus `{column}_lag_{period}`, in configuration order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "Lagger")?;
-        // `transform` reads each source from the growing output frame, so a
-        // source may be satisfied by an earlier generated column. Mirror that
-        // order: validate against the evolving name set.
-        let mut names = input_columns.to_vec();
-        for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "Lagger")?;
-            for period in &self.periods {
-                let generated = format!("{col}_lag_{period}");
-                if !names.contains(&generated) {
-                    names.push(generated);
-                }
-            }
-        }
-        Ok(names)
+        self.output_names(input_columns, "feature_names_out")
     }
 }
 
@@ -163,6 +179,38 @@ mod tests {
 
         assert_eq!(result.width(), 3); // x, x_lag_1, x_lag_2
         assert_eq!(result.height(), 5);
+    }
+
+    #[test]
+    fn output_names_reject_repeated_columns_in_each_phase() {
+        let lagger = Lagger::new(&["x", "y", "x"], &[1, 2]);
+        let input = ["x".to_string(), "y".to_string()];
+        for phase in ["fit", "transform", "feature_names_out"] {
+            let err = lagger.output_names(&input, phase).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput(m)
+                    if m.starts_with(&format!("Lagger.{phase}: generated column 'x_lag_1' collides"))),
+                "{phase}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_names_require_sources_from_the_growing_schema() {
+        // A later source may name an earlier generated column, as in `transform`.
+        let lagger = Lagger::new(&["x", "x_lag_1", "z", "w"], &[1]);
+        let err = lagger
+            .output_names(&["x".to_string()], "feature_names_out")
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(m)
+                if m == "Lagger.feature_names_out: column 'z' not found in the input columns."),
+            "{err:?}"
+        );
+        let names = Lagger::new(&["x", "x_lag_1"], &[1])
+            .output_names(&["x".to_string()], "feature_names_out")
+            .unwrap();
+        assert_eq!(names, ["x", "x_lag_1", "x_lag_1_lag_1"]);
     }
 
     #[test]

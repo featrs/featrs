@@ -5,10 +5,12 @@
 //! in the encoded space.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashSet;
+
+use super::{OutputNamePlanner, column_names, ensure_new_column};
 
 /// Encode cyclical features with sin/cos transformation.
 ///
@@ -24,7 +26,9 @@ use std::collections::HashSet;
 ///
 /// Each column may be configured only once; a repeated column makes `fit`
 /// return [`Error::InvalidInput`], since the later period would overwrite
-/// the earlier one's `{col}_sin`/`{col}_cos` output.
+/// the earlier one's `{col}_sin`/`{col}_cos` output. For the same reason,
+/// `fit`, `transform` and `feature_names_out` return
+/// [`Error::InvalidInput`] when a generated name already exists.
 ///
 /// # Example
 ///
@@ -42,6 +46,7 @@ use std::collections::HashSet;
 /// assert_eq!(encoded.height(), 4);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CyclicalEncoder {
     fitted: bool,
     columns: Vec<(String, f64)>,
@@ -70,6 +75,22 @@ impl CyclicalEncoder {
                 .map(|(s, p)| (s.to_string(), *p as f64))
                 .collect(),
         }
+    }
+}
+
+impl CyclicalEncoder {
+    /// The input columns plus each generated column, in `transform` order.
+    /// A generated name that already exists is an error.
+    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
+        // `transform` reads each source from the growing output frame.
+        let mut plan = OutputNamePlanner::new(input_columns, "CyclicalEncoder", phase);
+        for (col, _) in &self.columns {
+            plan.require(col)?;
+            for generated in [format!("{col}_sin"), format!("{col}_cos")] {
+                plan.push_generated(generated)?;
+            }
+        }
+        Ok(plan.into_names())
     }
 }
 
@@ -122,6 +143,7 @@ impl Fit<DataFrame> for CyclicalEncoder {
                 )));
             }
         }
+        self.output_names(&column_names(&x), "fit")?;
         self.fitted = true;
         Ok(())
     }
@@ -162,6 +184,8 @@ impl Transform<DataFrame> for CyclicalEncoder {
 
             let sin_name = format!("{}_sin", col);
             let cos_name = format!("{}_cos", col);
+            ensure_new_column(&out, &sin_name, "CyclicalEncoder")?;
+            ensure_new_column(&out, &cos_name, "CyclicalEncoder")?;
             out.with_column(
                 sin_vals
                     .into_series()
@@ -186,17 +210,7 @@ impl FeatureNamesOut for CyclicalEncoder {
     /// The input columns plus `{column}_sin` and `{column}_cos` per column.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "CyclicalEncoder")?;
-        // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
-        for (col, _) in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "CyclicalEncoder")?;
-            for generated in [format!("{col}_sin"), format!("{col}_cos")] {
-                if !names.contains(&generated) {
-                    names.push(generated);
-                }
-            }
-        }
-        Ok(names)
+        self.output_names(input_columns, "feature_names_out")
     }
 }
 

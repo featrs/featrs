@@ -47,6 +47,7 @@ use polars::prelude::*;
 /// assert_eq!(cleaned.get_column_names()[0].as_str(), "a");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DuplicateColumnRemover {
     fitted: bool,
     /// Names of the columns that survived `fit`, in frame order.

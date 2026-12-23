@@ -1,5 +1,6 @@
 //! Integration tests: lazy transforms must collect to the eager results.
 
+use approx::assert_relative_eq;
 use featrs::pipeline::{DataFrameTransformer, LazyPipeline, LazyTransformer, Pipeline};
 use featrs::prelude::{Binarizer, LogMethod, LogTransformer, MinMaxScaler, StandardScaler};
 use featrs::traits::{Error, FeatureNamesOut, Fit, FitLazy, Transform, TransformLazy};
@@ -71,6 +72,62 @@ fn min_max_scaler_lazy_matches_eager() {
     let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
     assert_frames_close(&lazy, &eager, TOL);
     assert_eq!(lazy.column("n").unwrap().dtype(), &DataType::Int64);
+}
+
+/// Regression for #496: a fitted `Float64` column literally named `*` must be
+/// read as that column, not expanded by Polars' wildcard selector.
+#[test]
+fn min_max_scaler_literal_star_column_matches_eager() {
+    let df = frame(vec![
+        Column::from(Series::new("*".into(), &[2.0_f64, 4.0])),
+        Column::from(Series::new("id".into(), &[3_i32, 6])),
+    ]);
+    let mut scaler = MinMaxScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let eager = scaler.transform(df.clone()).unwrap();
+    let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
+
+    assert_frames_close(&lazy, &eager, TOL);
+    assert_eq!(lazy.get_column_names(), vec!["*", "id"]);
+    assert_eq!(lazy.column("id").unwrap().dtype(), &DataType::Int32);
+    assert_relative_eq!(
+        lazy.column("*").unwrap().f64().unwrap().get(1).unwrap(),
+        1.0,
+        epsilon = TOL
+    );
+}
+
+/// Regression for #496: the same literal-name path must hold for the other
+/// fitted scaler, and an anchored-regex-shaped name is also a plain key.
+#[test]
+fn standard_scaler_literal_pattern_names_match_eager() {
+    let df = frame(vec![
+        Column::from(Series::new("^value$".into(), &[1.0_f64, 3.0])),
+        Column::from(Series::new("id".into(), &[2_i64, 4])),
+    ]);
+    let mut scaler = StandardScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let eager = scaler.transform(df.clone()).unwrap();
+    let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
+
+    assert_frames_close(&lazy, &eager, TOL);
+    assert_eq!(lazy.get_column_names(), vec!["^value$", "id"]);
+}
+
+/// Control for #496: the Polars wildcard selector still expands every column,
+/// and an ordinary fitted name still round-trips through the lazy path.
+#[test]
+fn wildcard_selector_and_ordinary_names_unaffected() {
+    let df = sample_frame();
+
+    let every = df.clone().lazy().select([col("*")]).collect().unwrap();
+    assert_eq!(every.get_column_names(), df.get_column_names());
+
+    let mut scaler = MinMaxScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let eager = scaler.transform(df.clone()).unwrap();
+    let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
+    assert_frames_close(&lazy, &eager, TOL);
 }
 
 #[test]
@@ -349,4 +406,70 @@ fn failed_fit_lazy_leaves_transformer_unfitted() {
         pipeline.transform_lazy(df.lazy()),
         Err(Error::NotFitted(_))
     ));
+}
+
+/// #612: the lazy logarithm applies the eager per-value function, so the
+/// results agree bit for bit (polars' `log(base)` is `ln(x) / ln(b)`, which
+/// is off by one ulp for `log10(1000)` and `log2(10)`).
+#[test]
+fn log_transformer_lazy_is_bit_identical_to_eager() {
+    let df = frame(vec![Column::from(Series::new(
+        "x".into(),
+        &[1000.0_f64, 8.0, 1e-3, 10.0, 0.5],
+    ))]);
+    for method in [
+        LogMethod::Ln,
+        LogMethod::Log1p,
+        LogMethod::Log2,
+        LogMethod::Log10,
+        LogMethod::LogBase(3.0),
+    ] {
+        let mut transformer = LogTransformer::new().method(method);
+        transformer.fit(df.clone()).unwrap();
+        let eager = transformer.transform(df.clone()).unwrap();
+        let lazy = transformer
+            .transform_lazy(df.clone().lazy())
+            .unwrap()
+            .collect()
+            .unwrap();
+        assert!(lazy.equals_missing(&eager), "{method:?}: {lazy} vs {eager}");
+    }
+}
+
+/// #611: `LogTransformer` and `Binarizer` take fitted column names literally
+/// in their lazy plans, as the scalers do since #496: a column named like a
+/// regex or `*` is transformed from itself and nothing else.
+#[test]
+fn log_and_binarizer_literal_pattern_names_match_eager() {
+    let frames = [
+        frame(vec![
+            Column::from(Series::new("^x.*$".into(), &[1.0_f64, 2.0, 4.0])),
+            Column::from(Series::new("x2".into(), &[3.0_f64, 9.0, 27.0])),
+        ]),
+        frame(vec![
+            Column::from(Series::new("*".into(), &[1.0_f64, 2.0, 4.0])),
+            Column::from(Series::new("y".into(), &[3.0_f64, 9.0, 27.0])),
+        ]),
+    ];
+    for df in frames {
+        let mut log = LogTransformer::new();
+        log.fit(df.clone()).unwrap();
+        let eager = log.transform(df.clone()).unwrap();
+        let lazy = log
+            .transform_lazy(df.clone().lazy())
+            .unwrap()
+            .collect()
+            .unwrap();
+        assert!(lazy.equals_missing(&eager), "log: {lazy} vs {eager}");
+
+        let mut bin = Binarizer::new(2.0);
+        bin.fit(df.clone()).unwrap();
+        let eager = bin.transform(df.clone()).unwrap();
+        let lazy = bin
+            .transform_lazy(df.clone().lazy())
+            .unwrap()
+            .collect()
+            .unwrap();
+        assert!(lazy.equals_missing(&eager), "binarizer: {lazy} vs {eager}");
+    }
 }

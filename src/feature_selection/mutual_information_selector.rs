@@ -17,6 +17,7 @@ use std::collections::HashMap;
 /// Whether the target of [`MutualInformationSelector`] is discrete or
 /// continuous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MITask {
     /// A discrete target (class labels), as with scikit-learn's
     /// `mutual_info_classif`.
@@ -101,7 +102,10 @@ pub enum MITask {
 /// silently skipped. Rows with a null or non-finite (`NaN`/`±Inf`) feature value
 /// or target are excluded per feature column, so a column with missing values is
 /// scored on the rows that remain. A column with fewer than two usable rows, or
-/// with a single distinct value, is scored `0.0`.
+/// with a single distinct value, is scored `0.0`. For [`MITask::Regression`]
+/// the floor is three usable rows: the estimator scores any two distinct points
+/// `ψ(2) - ψ(1) = 1` nat whatever their relationship to the target, so a column
+/// with only two usable rows is scored `0.0` too.
 ///
 /// Ties in the scores are broken by column name ascending, and a `k` larger than
 /// the number of scored columns keeps every scored column.
@@ -139,6 +143,7 @@ pub enum MITask {
 /// assert_eq!(selected.get_column_names(), &["signal"]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MutualInformationSelector {
     fitted: bool,
     k: usize,
@@ -342,7 +347,7 @@ impl Transform<DataFrame> for MutualInformationSelector {
 /// dominate the joint radius and flatten every regression score to zero.
 ///
 /// A feature or target that never changes, and a feature with fewer than two
-/// usable rows, is scored `0.0`.
+/// usable rows (three for regression), is scored `0.0`.
 fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 {
     // A feature or target that never changes stays constant on any subset of
     // its rows, so it is scored before singleton labels are counted.
@@ -359,20 +364,28 @@ fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 
         }
         MITask::Regression => pairs,
     };
-    if pairs.len() < 2 {
+    // Two distinct points always look perfectly dependent to the Kraskov
+    // estimator, which scores them `ψ(2) - ψ(1) = 1` nat whichever way they are
+    // ordered, so a regression score needs a third row to mean anything.
+    let min_rows = match task {
+        MITask::Classification => 2,
+        MITask::Regression => 3,
+    };
+    if pairs.len() < min_rows {
         return 0.0;
     }
 
     let (x_lo, x_hi) = range_of(pairs, |&(x, _)| x);
     let (y_lo, y_hi) = range_of(pairs, |&(_, y)| y);
-    let (x_span, y_span) = (x_hi - x_lo, y_hi - y_lo);
-    if x_span <= 0.0 || y_span <= 0.0 {
+    if x_hi <= x_lo || y_hi <= y_lo {
         // A constant feature carries no information about the target, and a
         // constant target carries none about any feature.
         return 0.0;
     }
+    let x_unit = UnitScale::new(x_lo, x_hi);
+    let y_unit = UnitScale::new(y_lo, y_hi);
 
-    let features: Vec<f64> = pairs.iter().map(|&(x, _)| (x - x_lo) / x_span).collect();
+    let features: Vec<f64> = pairs.iter().map(|&(x, _)| x_unit.apply(x)).collect();
     let targets: Vec<f64> = pairs.iter().map(|&(_, y)| y).collect();
 
     match task {
@@ -383,7 +396,7 @@ fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 
             let scaled: Vec<(f64, f64)> = features
                 .iter()
                 .zip(&targets)
-                .map(|(&x, &y)| (x, (y - y_lo) / y_span))
+                .map(|(&x, &y)| (x, y_unit.apply(y)))
                 .collect();
             estimate_mi(&scaled, n_neighbors).max(0.0)
         }
@@ -417,6 +430,43 @@ fn without_singleton_labels(pairs: &[(f64, f64)]) -> Vec<(f64, f64)> {
         .filter(|&&(_, label)| counts[&label_key(label)] >= 2)
         .copied()
         .collect()
+}
+
+/// Maps `[lo, hi]` onto `[0, 1]` as `(v - lo) / (hi - lo)`.
+///
+/// Finite endpoints of opposite sign can have a span past `f64::MAX`, which
+/// would send every value to 0. Then all three are first divided by the larger
+/// endpoint magnitude, which keeps the span finite and the ranking intact. An
+/// in-range span keeps the plain formula, so ordinary inputs score exactly as
+/// before.
+struct UnitScale {
+    divisor: f64,
+    lo: f64,
+    span: f64,
+}
+
+impl UnitScale {
+    fn new(lo: f64, hi: f64) -> Self {
+        let span = hi - lo;
+        if span.is_finite() {
+            return Self {
+                divisor: 1.0,
+                lo,
+                span,
+            };
+        }
+        let divisor = lo.abs().max(hi.abs());
+        let (lo, hi) = (lo / divisor, hi / divisor);
+        Self {
+            divisor,
+            lo,
+            span: hi - lo,
+        }
+    }
+
+    fn apply(&self, v: f64) -> f64 {
+        (v / self.divisor - self.lo) / self.span
+    }
 }
 
 /// Smallest and largest value of one coordinate of `pairs`.
@@ -511,7 +561,8 @@ fn shrink(radius: f64) -> f64 {
 /// Kraskov-Stögbauer-Grassberger mutual information estimate (algorithm 1)
 /// with Chebyshev (max-norm) distances, in nats.
 ///
-/// `n_neighbors` is clamped to `[1, len - 1]`; callers pass at least two rows.
+/// `n_neighbors` is clamped to `[1, len - 1]`; `score_feature` passes at least
+/// three rows.
 fn estimate_mi(pairs: &[(f64, f64)], n_neighbors: usize) -> f64 {
     let n = pairs.len();
     if n < 2 {
@@ -705,6 +756,48 @@ mod tests {
             .iter()
             .map(|n| n.to_string())
             .collect()
+    }
+
+    /// #244: a finite feature whose range overflows `f64` scores like the
+    /// same feature at an ordinary scale, instead of collapsing to one point
+    /// and outranking the informative feature.
+    #[test]
+    fn test_overflowing_feature_range_is_scale_invariant() {
+        let n = 40usize;
+        let sign = |i: usize| if i.is_multiple_of(2) { -1.0 } else { 1.0 };
+        let huge: Vec<f64> = (0..n).map(|i| sign(i) * 1.6e308).collect();
+        let unit: Vec<f64> = (0..n).map(sign).collect();
+        let dep: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let mut state = 7u64;
+        let target: Vec<f64> = dep
+            .iter()
+            .map(|d| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                d + 20.0 * (((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0)
+            })
+            .collect();
+        let col = |name: &str, v: &[f64]| Column::from(Series::new(name.into(), v));
+        let x = DataFrame::new(
+            n,
+            vec![col("huge", &huge), col("unit", &unit), col("dep", &dep)],
+        )
+        .unwrap();
+        let y = DataFrame::new(n, vec![col("target", &target)]).unwrap();
+        let mut selector = MutualInformationSelector::new()
+            .k(1)
+            .task(MITask::Regression);
+        selector.fit(x.clone(), y).unwrap();
+        let scores: std::collections::HashMap<&str, f64> = selector
+            .scores()
+            .unwrap()
+            .iter()
+            .map(|(name, score)| (name.as_str(), *score))
+            .collect();
+        assert_eq!(scores["huge"], scores["unit"]);
+        let selected = selector.transform(x).unwrap();
+        assert_eq!(selected.get_column_names()[0].as_str(), "dep");
     }
 
     #[test]
@@ -1201,6 +1294,50 @@ mod tests {
         // 38 usable rows remain and the feature still determines the class.
         assert!(score_of(&mi, "dirty") > 0.0);
         assert_eq!(selected(&mi, features), ["dirty"]);
+    }
+
+    #[test]
+    fn test_regression_two_row_feature_scores_zero() {
+        // Any two distinct points look perfectly dependent to the estimator,
+        // whichever way they are ordered and whatever `n_neighbors` is.
+        for pairs in [[(0.0, 0.0), (7.0, 39.0)], [(0.0, 39.0), (7.0, 0.0)]] {
+            for n_neighbors in [1, 3] {
+                assert_eq!(score_feature(&pairs, MITask::Regression, n_neighbors), 0.0);
+            }
+        }
+        // Three rows are enough for the estimator to tell orderings apart.
+        let monotone = [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)];
+        assert!(score_feature(&monotone, MITask::Regression, 3) > 0.0);
+    }
+
+    #[test]
+    fn test_regression_two_row_feature_is_not_selected_over_real_signal() {
+        let target: Vec<f64> = (0..N).map(|i| i as f64).collect();
+        let mut sparse = vec![None; N];
+        sparse[0] = Some(0.0);
+        sparse[N - 1] = Some(7.0);
+        let real: Vec<f64> = (0..N)
+            .map(|i| i as f64 + if i % 2 == 0 { 0.0 } else { 40.0 })
+            .collect();
+        let features = DataFrame::new(
+            N,
+            vec![
+                Column::from(Series::new("sparse".into(), &sparse[..])),
+                col("real", &real),
+            ],
+        )
+        .unwrap();
+        let mi = fitted(
+            MutualInformationSelector::new()
+                .k(1)
+                .task(MITask::Regression),
+            features.clone(),
+            target_of(&target),
+        );
+
+        assert_eq!(score_of(&mi, "sparse"), 0.0);
+        assert!(score_of(&mi, "real") > 0.0);
+        assert_eq!(selected(&mi, features), ["real"]);
     }
 
     /// `values` with `extra` spliced in at scattered row positions, so added

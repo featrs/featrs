@@ -8,8 +8,10 @@
 //! target value prevents target leakage into the training features, which
 //! dramatically reduces overfitting compared to plain target encoding.
 
+use crate::streaming::string_columns::{StringColumns, target_values};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::identity_names;
+use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashMap;
@@ -90,12 +92,14 @@ use std::collections::HashMap;
 ///   category (equivalent to the full-sample mean if no others contribute).
 /// - `alpha` must be finite and non-negative; `fit` returns
 ///   [`Error::InvalidInput`] otherwise.
-/// - All statistics are accumulated as running means (never raw sums), so
-///   very large target values (e.g. `f64::MAX`) do not overflow to infinity.
-///   This includes mixed-sign extremes such as `[f64::MAX, -f64::MAX]` (whose
-///   mean is `0.0`): the running-mean update never relies on the raw difference
-///   of two opposite-sign extreme values, so such a column is accepted instead
-///   of being rejected as non-finite.
+/// - All statistics are accumulated with exact Shewchuk floating-point
+///   expansions in power-of-two scaled units, so very large target values
+///   (e.g. `f64::MAX`) cannot overflow a raw sum and small residuals survive
+///   arbitrary levels of cancellation regardless of row order. This includes mixed-sign extremes such as `[f64::MAX, -f64::MAX]`
+///   (whose mean is `0.0`), which are accepted instead of being rejected as
+///   non-finite. The scale is fixed, so a row's own value
+///   — including a null or non-finite one — never changes the units used to
+///   encode it.
 ///
 /// # Example
 ///
@@ -117,6 +121,7 @@ use std::collections::HashMap;
 /// assert_eq!(vals, vec![10.0, 0.0]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LeaveOneOutEncoder {
     fitted: bool,
     /// Smoothing strength. `0.0` disables smoothing (default).
@@ -136,6 +141,73 @@ pub struct LeaveOneOutEncoder {
     /// The training frame with fitted columns replaced by their per-row
     /// leave-one-out `Float64` encodings.
     training_loo: Option<DataFrame>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    partial: Option<PartialFit>,
+}
+
+/// Running expansions for batched fits, without retaining any input rows.
+struct PartialFit {
+    columns: StringColumns,
+    /// The usable targets of every row.
+    global: TargetStats,
+    /// One map per tracked column, in the same order: the usable targets of
+    /// each category.
+    stats: Vec<HashMap<String, TargetStats>>,
+}
+
+impl PartialFit {
+    fn new(columns: StringColumns) -> Self {
+        let stats = columns.names().iter().map(|_| HashMap::new()).collect();
+        Self {
+            columns,
+            global: TargetStats::default(),
+            stats,
+        }
+    }
+}
+
+/// The final row count is unknown while streaming. A fixed power of two
+/// leaves one bit of headroom even for u64::MAX copies of f64::MAX.
+/// Values too small to scale exactly stay in their original units.
+#[derive(Clone, Default)]
+struct TargetStats {
+    scaled: ExactSum,
+    tiny: ExactSum,
+    count: u64,
+}
+
+impl TargetStats {
+    const SCALE: f64 = (1_u128 << 65) as f64;
+
+    fn push(&mut self, value: f64) {
+        if value.abs() < f64::MIN_POSITIVE * Self::SCALE {
+            self.tiny.add(value);
+        } else {
+            self.scaled.add(value / Self::SCALE);
+        }
+        self.count += 1;
+    }
+
+    /// Remove a previously pushed usable value exactly: adding its negation
+    /// to the exact expansion reproduces the sum of the remaining values
+    /// with no rounding error. The caller must ensure `value` was pushed.
+    fn subtract(&mut self, value: f64) {
+        if value.abs() < f64::MIN_POSITIVE * Self::SCALE {
+            self.tiny.add(-value);
+        } else {
+            self.scaled.add(-value / Self::SCALE);
+        }
+        self.count -= 1;
+    }
+
+    fn mean_count(&self) -> (f64, u64) {
+        if self.count == 0 {
+            return (0.0, 0);
+        }
+        let mean = self.scaled.mean(&self.tiny, Self::SCALE, self.count);
+        (mean, self.count)
+    }
 }
 
 impl LeaveOneOutEncoder {
@@ -152,6 +224,7 @@ impl LeaveOneOutEncoder {
             global_mean: None,
             training_source: None,
             training_loo: None,
+            partial: None,
         }
     }
 
@@ -161,9 +234,93 @@ impl LeaveOneOutEncoder {
     /// encoding closer to the prior (see the type docs); `0.0` disables smoothing
     /// (pure per-category leave-one-out means). Invalid values are rejected at
     /// [`fit`](FitSupervised::fit) time with [`Error::InvalidInput`].
+    ///
+    /// Calling this after `fit` clears the fitted state, so the encoder must
+    /// be refit before `transform`. A batched fit in progress keeps its
+    /// batches, and the next `finalize_fit` uses the new setting.
     pub fn alpha(mut self, a: f64) -> Self {
         self.alpha = a;
+        self.clear_fitted();
         self
+    }
+
+    /// Drop the fitted parameters but keep a batched fit in progress. Its
+    /// running statistics do not depend on `alpha`.
+    fn clear_fitted(&mut self) {
+        self.fitted = false;
+        self.column_names = None;
+        self.encodings = None;
+        self.global_mean = None;
+        self.training_source = None;
+        self.training_loo = None;
+    }
+
+    fn check_alpha(&self) -> Result<()> {
+        if !self.alpha.is_finite() || self.alpha < 0.0 {
+            return Err(Error::InvalidInput(format!(
+                "LeaveOneOutEncoder: invalid smoothing alpha {}. \
+                 Alpha must be finite and >= 0.",
+                self.alpha
+            )));
+        }
+        Ok(())
+    }
+
+    /// The finite global target mean, or the error `fit` and `finalize_fit`
+    /// return for a target with no usable value or a non-finite mean. `who`
+    /// names the caller in error messages.
+    fn checked_global_mean(who: &str, mean: f64, n: u64) -> Result<f64> {
+        if n == 0 {
+            return Err(Error::InvalidInput(format!(
+                "{who}: target column contains no non-null, non-NaN values. \
+                 Provide a target with at least one usable value."
+            )));
+        }
+        if !mean.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "{who}: target values accumulate to a non-finite global mean. \
+                 Scale the target values before fitting."
+            )));
+        }
+        Ok(mean)
+    }
+
+    /// The full-sample encoding of every category of one column, smoothed
+    /// toward the global mean. `who` names the caller in error messages.
+    fn category_mapping(
+        &self,
+        who: &str,
+        name: &str,
+        stats: &HashMap<String, (f64, u64)>,
+        global_mean: f64,
+    ) -> Result<HashMap<String, f64>> {
+        stats
+            .iter()
+            .map(|(c, (mean, n))| {
+                // encoded = (n * mean + alpha * global_mean) / (n + alpha),
+                // expressed as a convex combination. The prior weight is
+                // computed directly (not as `1.0 - w`) so a tiny alpha is
+                // not rounded away when `w` rounds to 1.0.
+                let w = *n as f64 / (*n as f64 + self.alpha);
+                let encoded = w * mean + (self.alpha / (*n as f64 + self.alpha)) * global_mean;
+                // When `n + alpha` rounds to `n` (e.g. n = 1, alpha =
+                // 1e-16) the two weights round to a sum slightly above 1,
+                // so the blend can round past f64::MAX even though both
+                // inputs are finite. The exact blend is a convex
+                // combination of the inputs, so bound it to their finite
+                // range instead of rejecting finite targets.
+                let encoded = encoded.clamp(mean.min(global_mean), mean.max(global_mean));
+                if encoded.is_finite() {
+                    Ok((c.clone(), encoded))
+                } else {
+                    Err(Error::InvalidInput(format!(
+                        "{who}: column '{name}' would encode to a \
+                         non-finite value for category '{c}' (n = {n}). Target values \
+                         or alpha are too large; scale the target or reduce alpha."
+                    )))
+                }
+            })
+            .collect()
     }
 
     /// Encode data with the full-sample per-category target means, opting in
@@ -272,82 +429,146 @@ impl Default for LeaveOneOutEncoder {
     }
 }
 
-/// Compute `(a - b) / n` for finite `a` and `b` without overflowing.
-///
-/// The running-mean update `mean += (v - mean) / n` and the leave-one-out
-/// base `mean + (mean - y_i) / n_excl` both need this quantity. The raw
-/// difference `a - b` overflows to infinity when the operands are extreme and
-/// of opposite sign (e.g. `f64::MAX - -f64::MAX`) even though the scaled
-/// result is representable. The direct form is used whenever it is finite, so
-/// ordinary inputs take exactly the same arithmetic path as before; only an
-/// overflowing difference falls back to scaling each operand first, where
-/// `|a / n| + |b / n| <= f64::MAX` for `n >= 2`.
-fn scaled_difference(a: f64, b: f64, n: f64) -> f64 {
-    let direct = (a - b) / n;
-    if direct.is_finite() {
-        direct
-    } else {
-        a / n - b / n
+/// Exact adaptive floating-point expansion accumulator (Shewchuk / Python `math.fsum`).
+/// Maintains non-overlapping error-free `TwoSum` partials so small residuals survive
+/// arbitrary levels of cancellation (e.g. `[1e300, 1e100, 1.0, -1e100, -1e300]`)
+/// independently of input order.
+#[derive(Clone, Default)]
+struct ExactSum {
+    partials: Vec<f64>,
+}
+
+impl ExactSum {
+    fn add(&mut self, mut x: f64) {
+        let mut i = 0;
+        for j in 0..self.partials.len() {
+            let mut y = self.partials[j];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                self.partials[i] = lo;
+                i += 1;
+            }
+            x = hi;
+        }
+        self.partials.truncate(i);
+        if x != 0.0 {
+            self.partials.push(x);
+        }
+    }
+
+    /// Combine both expansions before dividing, including when the quotient
+    /// would underflow in scaled units. Keep very large numerators scaled so
+    /// that restoring their original units cannot overflow before division.
+    fn mean(&self, tiny: &Self, scale: f64, n: u64) -> f64 {
+        let large = self
+            .partials
+            .last()
+            .is_some_and(|x| x.abs() > (f64::MAX / 2.0) / scale);
+        if tiny.partials.is_empty() {
+            let sum = self.total();
+            let mean = if large {
+                (sum / n as f64) * scale
+            } else {
+                (sum * scale) / n as f64
+            };
+            return mean.clamp(-f64::MAX, f64::MAX);
+        }
+        let mut combined = if large { self.clone() } else { tiny.clone() };
+        if large {
+            for &part in &tiny.partials {
+                combined.add(part / scale);
+            }
+        } else {
+            for &part in &self.partials {
+                combined.add(part * scale);
+            }
+        }
+        let mean = combined.total() / n as f64;
+        let mean = if large { mean * scale } else { mean };
+        mean.clamp(-f64::MAX, f64::MAX)
+    }
+
+    fn total(&self) -> f64 {
+        let mut n = self.partials.len();
+        let mut hi = 0.0_f64;
+        if n > 0 {
+            n -= 1;
+            hi = self.partials[n];
+            while n > 0 {
+                n -= 1;
+                let x = hi;
+                let y = self.partials[n];
+                hi = x + y;
+                let lo = y - (hi - x);
+                if lo != 0.0 {
+                    if n > 0 {
+                        let next = self.partials[n - 1];
+                        if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
+                            let y2 = lo * 2.0;
+                            let x2 = hi + y2;
+                            if y2 == x2 - hi {
+                                hi = x2;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        hi
     }
 }
 
-/// Add `value` to the Neumaier-compensated sum `(sum, correction)`.
-fn compensated_add(sum: &mut f64, correction: &mut f64, value: f64) {
-    let next = *sum + value;
-    *correction += if sum.abs() >= value.abs() {
-        (*sum - next) + value
-    } else {
-        (value - next) + *sum
-    };
-    *sum = next;
+/// Mean of usable (non-null, finite) values using an exact Shewchuk expansion
+/// with power-of-two scaling. This preserves small residuals across arbitrary
+/// levels of cancellation and does not depend on row order.
+fn exact_mean(values: &[Option<f64>]) -> (f64, u64) {
+    let mut stats = TargetStats::default();
+    for &value in values.iter().flatten().filter(|v| v.is_finite()) {
+        stats.push(value);
+    }
+    stats.mean_count()
 }
 
 /// For each row, the mean and count of the usable (finite, non-null) targets of
-/// the OTHER rows with the same key. Compensated sums of the rows before and
-/// after the row are combined, so the row's own target never enters the result
-/// (subtracting it from a full sum would let an extreme own value cancel the
-/// others away) and small residuals survive when large targets cancel. Rows
-/// with a null key get `(0.0, 0)`.
+/// the OTHER rows with the same key. Each category total is an exact expansion,
+/// so copying it and adding the negated own value (when usable) gives the exact
+/// leave-one-out sum with no rounding error: small residuals survive arbitrary
+/// levels of cancellation regardless of row order, without storing per-row
+/// prefix/suffix expansions. Rows with a null key get `(0.0, 0)`.
 fn means_of_others(keys: &[Option<&str>], ys: &[Option<f64>]) -> Vec<(f64, u64)> {
-    // Sum in power-of-two units set by the row count alone, as TargetEncoder does, so no
-    // sum of finite targets can overflow and no target value or nullness changes the
-    // units. Targets that would round in those units are summed unscaled instead.
-    let scale = 2.0 * ys.len().max(1).next_power_of_two() as f64;
-    let running = |order: &mut dyn Iterator<Item = usize>| {
-        // (sum, correction) in scaled units, the unscaled tiny sum, and the count.
-        let mut state: HashMap<&str, (f64, f64, f64, u64)> = HashMap::new();
-        let mut out = vec![(0.0_f64, 0.0_f64, 0.0_f64, 0u64); ys.len()];
-        for i in order {
-            let Some(key) = keys[i] else { continue };
-            let entry = state.entry(key).or_insert((0.0, 0.0, 0.0, 0));
-            out[i] = *entry;
-            if let Some(v) = ys[i].filter(|v| v.is_finite()) {
-                if v.abs() < f64::MIN_POSITIVE * scale {
-                    entry.2 += v;
-                } else {
-                    compensated_add(&mut entry.0, &mut entry.1, v / scale);
-                }
-                entry.3 += 1;
-            }
+    let mut totals: HashMap<&str, TargetStats> = HashMap::new();
+    for (&key, &y) in keys.iter().zip(ys.iter()) {
+        if let (Some(key), Some(value)) = (key, y.filter(|v| v.is_finite())) {
+            totals.entry(key).or_default().push(value);
         }
-        out
-    };
-    let before = running(&mut (0..ys.len()));
-    let after = running(&mut (0..ys.len()).rev());
-    before
-        .into_iter()
-        .zip(after)
-        .map(|((s_b, c_b, t_b, n_b), (s_a, c_a, t_a, n_a))| {
-            let n = n_b + n_a;
-            if n == 0 {
-                return (0.0, 0);
+    }
+    let mut out = Vec::with_capacity(ys.len());
+    // Reused across rows so the scratch expansion is not reallocated per row.
+    let mut loo = TargetStats::default();
+    for (&key, &y) in keys.iter().zip(ys.iter()) {
+        let Some(key) = key else {
+            out.push((0.0, 0));
+            continue;
+        };
+        let Some(total) = totals.get(key) else {
+            out.push((0.0, 0));
+            continue;
+        };
+        match y.filter(|v| v.is_finite()) {
+            Some(value) => {
+                loo.clone_from(total);
+                loo.subtract(value);
+                out.push(loo.mean_count());
             }
-            let (mut sum, mut correction) = (s_b, c_b + c_a);
-            compensated_add(&mut sum, &mut correction, s_a);
-            let mean = ((sum + correction) / n as f64) * scale + (t_b + t_a) / n as f64;
-            (mean.clamp(-f64::MAX, f64::MAX), n)
-        })
-        .collect()
+            None => out.push(total.mean_count()),
+        }
+    }
+    out
 }
 
 impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
@@ -356,20 +577,10 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
         // Reset any previously learned state so a failed re-fit cannot leave
         // stale mappings behind.
-        self.fitted = false;
-        self.column_names = None;
-        self.encodings = None;
-        self.global_mean = None;
-        self.training_source = None;
-        self.training_loo = None;
+        self.clear_fitted();
+        self.partial = None;
 
-        if !self.alpha.is_finite() || self.alpha < 0.0 {
-            return Err(Error::InvalidInput(format!(
-                "LeaveOneOutEncoder: invalid smoothing alpha {}. \
-                 Alpha must be finite and >= 0.",
-                self.alpha
-            )));
-        }
+        self.check_alpha()?;
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -405,34 +616,14 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             ))
         })?;
 
-        // Global target mean over all usable (non-null, finite) rows,
-        // accumulated incrementally so running sums of very large target
-        // values cannot overflow to infinity. The update goes through
-        // `scaled_difference` so opposite-sign extremes (`f64::MAX` after
-        // `-f64::MAX`) do not overflow in `v - global_mean` either.
+        // Global target mean over all usable (non-null, finite) rows.
+        // Use an expansion sum with power-of-two scaling so
+        // extreme/cancelling targets (e.g. [1e16, -1e16, 1.0]) do not lose the
+        // small residual and the result does not depend on row order.
         let y_vals: Vec<Option<f64>> = y_ca.iter().collect();
-        let mut global_mean = 0.0;
-        let mut global_n = 0u64;
-        for opt in &y_vals {
-            if let Some(v) = opt.filter(|v| v.is_finite()) {
-                global_n += 1;
-                global_mean += scaled_difference(v, global_mean, global_n as f64);
-            }
-        }
-        if global_n == 0 {
-            return Err(Error::InvalidInput(
-                "LeaveOneOutEncoder.fit: target column contains no non-null, non-NaN values. \
-                 Provide a target with at least one usable value."
-                    .into(),
-            ));
-        }
-        if !global_mean.is_finite() {
-            return Err(Error::InvalidInput(
-                "LeaveOneOutEncoder.fit: target values accumulate to a non-finite global mean. \
-                 Scale the target values before fitting."
-                    .into(),
-            ));
-        }
+        let (global_mean, global_n) = exact_mean(&y_vals);
+        let global_mean =
+            Self::checked_global_mean("LeaveOneOutEncoder.fit", global_mean, global_n)?;
 
         // Per-row prior for the training encodings: the mean of the OTHER usable
         // targets. `None` marks the only usable target, for which no prior free
@@ -463,21 +654,20 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                 ))
             })?;
 
-            // Per-category running mean and count over usable (finite,
-            // non-null) target rows, accumulated incrementally so large
-            // targets cannot overflow a sum (see `scaled_difference` for the
-            // mixed-sign case).
-            let mut stats: HashMap<String, (f64, u64)> = HashMap::new();
-            for (opt_cat, opt_y) in ca.iter().zip(y_vals.iter()) {
+            // Per-category exact means over usable (finite, non-null)
+            // target rows. Exact sums preserve small residuals when
+            // large targets cancel and keep the result independent of row
+            // order.
+            let keys: Vec<Option<&str>> = ca.iter().collect();
+            let mut cat_sums: HashMap<String, TargetStats> = HashMap::new();
+            for (opt_cat, opt_y) in keys.iter().zip(y_vals.iter()) {
                 let (Some(cat), Some(v)) = (opt_cat, opt_y) else {
                     continue;
                 };
                 if !v.is_finite() {
                     continue;
                 }
-                let (mean, n) = stats.entry(cat.to_string()).or_insert((0.0, 0u64));
-                *n += 1;
-                *mean += scaled_difference(*v, *mean, *n as f64);
+                cat_sums.entry((*cat).to_string()).or_default().push(*v);
             }
 
             // Full-sample per-category means, used at transform time for data
@@ -485,25 +675,12 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // A String column with no usable (finite, non-null) target rows
             // still gets registered with an empty mapping so its output is
             // consistently `Float64` (non-null values -> global mean).
-            let mapping: HashMap<String, f64> = stats
-                .iter()
-                .map(|(c, (mean, n))| {
-                    // encoded = (n * mean + alpha * global_mean) / (n + alpha),
-                    // expressed as a convex combination so it cannot overflow
-                    // for finite inputs.
-                    let w = *n as f64 / (*n as f64 + self.alpha);
-                    let encoded = w * mean + (1.0 - w) * global_mean;
-                    if encoded.is_finite() {
-                        Ok((c.clone(), encoded))
-                    } else {
-                        Err(Error::InvalidInput(format!(
-                            "LeaveOneOutEncoder.fit: column '{name}' would encode to a \
-                             non-finite value for category '{c}' (n = {n}). Target values \
-                             or alpha are too large; scale the target or reduce alpha."
-                        )))
-                    }
-                })
-                .collect::<Result<HashMap<String, f64>>>()?;
+            let stats: HashMap<String, (f64, u64)> = cat_sums
+                .into_iter()
+                .map(|(c, stats)| (c, stats.mean_count()))
+                .collect();
+            let mapping =
+                self.category_mapping("LeaveOneOutEncoder.fit", &name, &stats, global_mean)?;
 
             // Per-row leave-one-out encodings for the training data: exclude
             // each row's own target value (if usable) from its category's
@@ -527,15 +704,20 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
                         // Smooth toward the prior via a convex combination (see
                         // the mapping above).
                         let w = n_excl as f64 / (n_excl as f64 + self.alpha);
-                        let loo = w * base + (1.0 - w) * prior;
-                        // The true leave-one-out mean of finite targets lies
-                        // within [-f64::MAX, f64::MAX]. A non-finite result
-                        // can only come from rounding past that bound, so
-                        // clamp it instead of collapsing the row to the prior.
+                        let loo = w * base + (self.alpha / (n_excl as f64 + self.alpha)) * prior;
+                        // The exact blend is a convex combination of `base`
+                        // and `prior`, so it lies between them. When
+                        // `n_excl + alpha` rounds to `n_excl` the rounded
+                        // weights sum to slightly more than 1, which can push
+                        // the result past the larger input (to infinity at
+                        // `f64::MAX`) even though both inputs are finite.
+                        // Bound it to the finite input range, as in the
+                        // full-sample mapping above, instead of rejecting or
+                        // collapsing the row to the prior.
                         if loo.is_nan() {
                             Some(prior)
                         } else {
-                            Some(loo.clamp(-f64::MAX, f64::MAX))
+                            Some(loo.clamp(base.min(prior), base.max(prior)))
                         }
                     } else {
                         Some(prior)
@@ -582,6 +764,116 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
     }
 }
 
+/// Batched fit on paired batches. The same expansion sums, counts and
+/// smoothing as in `fit` produce bit-identical full-sample encodings
+/// regardless of where the batch boundaries fall.
+///
+/// The memory is one entry per distinct category of every `String` column,
+/// plus a fixed amount per column.
+///
+/// The result differs from `fit` in these ways:
+///
+/// * A batched fit does not keep the rows, so it has no training frame and
+///   no per-row leave-one-out encodings.
+///   [`transform`](Transform::transform) returns [`Error::InvalidInput`], and
+///   [`transform_unseen`](LeaveOneOutEncoder::transform_unseen) encodes with
+///   the full-sample category means, the same as after `fit`.
+/// * An invalid `alpha`, and a target that is not a single `Float64` column
+///   with one row per feature row, are rejected by `partial_fit` instead of
+///   `finalize_fit`, and so are batches that differ from the first.
+///
+/// The first batch with rows fixes the `String` columns, which every later
+/// batch must hold. The target may be named differently in each batch.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut enc = LeaveOneOutEncoder::new();
+/// enc.partial_fit((df!("cat" => ["a", "b"])?, df!("y" => [1.0, 0.0])?))?;
+/// enc.partial_fit((df!("cat" => ["a", "b"])?, df!("y" => [3.0, 2.0])?))?;
+/// enc.finalize_fit()?;
+///
+/// let out = enc.transform_unseen(df!("cat" => ["a", "b", "new"])?)?;
+/// let encoded: Vec<_> = out.column("cat")?.f64()?.into_no_null_iter().collect();
+/// assert_eq!(encoded, [2.0, 1.0, 1.5]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl FitPartial<(DataFrame, DataFrame)> for LeaveOneOutEncoder {
+    fn partial_fit(&mut self, (x, y): (DataFrame, DataFrame)) -> Result<()> {
+        const WHO: &str = "LeaveOneOutEncoder.partial_fit";
+        self.check_alpha()?;
+        if x.height() == 0 && y.height() == 0 {
+            return Ok(());
+        }
+        let targets = target_values(&y, x.height(), WHO)?;
+        let state = match self.partial.as_mut() {
+            Some(state) => state,
+            None => self
+                .partial
+                .insert(PartialFit::new(StringColumns::from_first_batch(&x, WHO)?)),
+        };
+        // Select before updating: a rejected batch must leave the statistics
+        // untouched.
+        let selected = state.columns.select(&x, WHO)?;
+
+        for value in targets.iter().flatten().filter(|v| v.is_finite()) {
+            state.global.push(value);
+        }
+        for (ca, stats) in selected.iter().zip(&mut state.stats) {
+            for (cat, value) in ca.iter().zip(targets.iter()) {
+                let (Some(cat), Some(value)) = (cat, value) else {
+                    continue;
+                };
+                if !value.is_finite() {
+                    continue;
+                }
+                match stats.get_mut(cat) {
+                    Some(category) => category.push(value),
+                    None => stats.entry(cat.to_owned()).or_default().push(value),
+                }
+            }
+        }
+        self.clear_fitted();
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        const WHO: &str = "LeaveOneOutEncoder.finalize_fit";
+        self.clear_fitted();
+        self.check_alpha()?;
+        let state = self.partial.as_ref().ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{WHO}: no batch with rows was passed to partial_fit."
+            ))
+        })?;
+        let (mean, count) = state.global.mean_count();
+        let global_mean = Self::checked_global_mean(WHO, mean, count)?;
+        let names = state.columns.names();
+        let encodings = names
+            .iter()
+            .zip(&state.stats)
+            .map(|(name, stats)| {
+                let means = stats
+                    .iter()
+                    .map(|(key, values)| (key.clone(), values.mean_count()))
+                    .collect();
+                self.category_mapping(WHO, name, &means, global_mean)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.column_names = Some(names.to_vec());
+        self.encodings = Some(encodings);
+        self.global_mean = Some(global_mean);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.clear_fitted();
+        self.partial = None;
+    }
+}
+
 impl Transform<DataFrame> for LeaveOneOutEncoder {
     type Output = DataFrame;
 
@@ -590,6 +882,15 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             return Err(Error::NotFitted(
                 "LeaveOneOutEncoder has not been fitted. \
                  Call .fit(x, y) before .transform()."
+                    .into(),
+            ));
+        }
+        if self.training_source.is_none() {
+            // Only a batched fit leaves a fitted encoder without its rows.
+            return Err(Error::InvalidInput(
+                "LeaveOneOutEncoder.transform: the encoder was fitted in batches, so the \
+                 training rows were not kept and there are no leave-one-out encodings. \
+                 Call .transform_unseen(x) to encode with full-sample per-category means."
                     .into(),
             ));
         }
@@ -669,13 +970,14 @@ impl FeatureNamesOut for LeaveOneOutEncoder {
     /// different column set is an [`Error::InvalidInput`].
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         let names = identity_names(self.fitted, "LeaveOneOutEncoder", input_columns)?;
-        let training_source = self.training_source.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "LeaveOneOutEncoder has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let Some(training_source) = self.training_source.as_ref() else {
+            // A batched fit keeps no training frame. Its encoder rewrites the
+            // fitted columns of any frame that holds them, in `transform_unseen`.
+            if let Some(column_names) = &self.column_names {
+                ensure_required_present(input_columns, column_names, "LeaveOneOutEncoder")?;
+            }
+            return Ok(names);
+        };
         let trained: Vec<String> = training_source
             .get_column_names()
             .iter()
@@ -1331,17 +1633,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scaled_difference_matches_direct_form_and_survives_overflow() {
-        // Ordinary operands take the direct path bit-for-bit.
-        assert_eq!(scaled_difference(10.0, 4.0, 2.0), (10.0 - 4.0) / 2.0);
-        assert_eq!(scaled_difference(-1.5, 2.5, 4.0), (-1.5 - 2.5) / 4.0);
-        // Opposite-sign extremes overflow in `a - b` but not after scaling.
-        assert_eq!(scaled_difference(f64::MAX, -f64::MAX, 2.0), f64::MAX);
-        assert_eq!(scaled_difference(-f64::MAX, f64::MAX, 2.0), -f64::MAX);
-        assert_eq!(scaled_difference(-f64::MAX, f64::MAX, 4.0), -f64::MAX / 2.0);
-    }
-
-    #[test]
     fn test_mixed_sign_extreme_targets_do_not_overflow() {
         // `f64::MAX - (-f64::MAX)` overflows to infinity, so a naive running
         // mean (`mean += (v - mean) / n`) rejects this frame even though its
@@ -1631,6 +1922,181 @@ mod tests {
         match enc.transform_unseen(x) {
             Err(Error::NotFitted(_)) => {}
             other => panic!("expected NotFitted, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn test_null_padding_preserves_subnormal_means() {
+        let a = 8.0 * f64::MIN_POSITIVE;
+        let b = -f64::from_bits(a.to_bits() - 1);
+        let expected = f64::from_bits(1);
+        for len in [4, 5] {
+            let mut values = vec![Some(a), Some(b), Some(0.0)];
+            values.resize(len, None);
+            assert_eq!(exact_mean(&values), (expected, 3));
+            let keys = vec![Some("a"); len];
+            assert_eq!(means_of_others(&keys, &values)[3], (expected, 3));
+
+            let x = DataFrame::new(
+                len,
+                vec![Column::from(Series::new("cat".into(), vec!["a"; len]))],
+            )
+            .unwrap();
+            let y =
+                DataFrame::new(len, vec![Column::from(Series::new("y".into(), values))]).unwrap();
+            let mut enc = LeaveOneOutEncoder::new().alpha(0.0);
+            enc.fit(x, y).unwrap();
+            let unseen = DataFrame::new(
+                2,
+                vec![Column::from(Series::new("cat".into(), &["a", "unknown"]))],
+            )
+            .unwrap();
+            let out = enc.transform_unseen(unseen).unwrap();
+            let encoded = out.column("cat").unwrap().f64().unwrap();
+            assert_eq!(encoded.get(0), Some(expected));
+            assert_eq!(encoded.get(1), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_unseen_mean_stable_under_target_reordering() {
+        // Regression for issue #504: extreme cancelling targets must not make
+        // the full-sample mean depend on row order.
+        let x = DataFrame::new(
+            3,
+            vec![Column::from(Series::new("city".into(), &["a", "a", "a"]))],
+        )
+        .unwrap();
+        let new = DataFrame::new(
+            2,
+            vec![Column::from(Series::new("city".into(), &["a", "b"]))],
+        )
+        .unwrap();
+        for values in [[1e16_f64, -1e16, 1.0], [1e16, 1.0, -1e16]] {
+            let mut enc = LeaveOneOutEncoder::new();
+            enc.fit(
+                x.clone(),
+                DataFrame::new(3, vec![Column::from(Series::new("y".into(), &values))]).unwrap(),
+            )
+            .unwrap();
+            let out = enc.transform_unseen(new.clone()).unwrap();
+            let v = out.column("city").unwrap().f64().unwrap();
+            assert_relative_eq!(v.get(0).unwrap(), 1.0 / 3.0, epsilon = 1e-9);
+            assert_relative_eq!(v.get(1).unwrap(), 1.0 / 3.0, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_transform_unseen_order_invariant_across_multilevel_cancellation() {
+        fn permutations(values: Vec<f64>) -> Vec<Vec<f64>> {
+            fn permute(values: &mut Vec<f64>, start: usize, out: &mut Vec<Vec<f64>>) {
+                if start == values.len() {
+                    out.push(values.clone());
+                    return;
+                }
+                for i in start..values.len() {
+                    values.swap(start, i);
+                    permute(values, start + 1, out);
+                    values.swap(start, i);
+                }
+            }
+            let mut out = Vec::new();
+            permute(&mut values.clone(), 0, &mut out);
+            out
+        }
+        fn encode_unseen(targets: &[f64]) -> Vec<f64> {
+            let x = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new(
+                    "cat".into(),
+                    vec!["a"; targets.len()],
+                ))],
+            )
+            .unwrap();
+            let y = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new("y".into(), targets))],
+            )
+            .unwrap();
+            let mut enc = LeaveOneOutEncoder::new().alpha(0.0);
+            enc.fit(x, y).unwrap();
+            let unseen = DataFrame::new(
+                2,
+                vec![Column::from(Series::new("cat".into(), &["a", "unknown"]))],
+            )
+            .unwrap();
+            enc.transform_unseen(unseen)
+                .unwrap()
+                .column("cat")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect()
+        }
+
+        // Every permutation of the maintainer's two levels of cancellation
+        // (`1e300` with `1e100`, then either with `1.0`): the `1.0` residual
+        // must survive in `transform_unseen` for both the known category
+        // "a" and an unknown category (the global mean) regardless of the
+        // training row order, and in the leave-one-out training path below.
+        for targets in permutations(vec![1e300_f64, 1e100, 1.0, -1e100, -1e300]) {
+            assert_eq!(
+                encode_unseen(&targets),
+                vec![0.2, 0.2],
+                "transform_unseen must preserve the unit for {targets:?}"
+            );
+
+            let x = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new(
+                    "cat".into(),
+                    vec!["a"; targets.len()],
+                ))],
+            )
+            .unwrap();
+            let y = DataFrame::new(
+                targets.len(),
+                vec![Column::from(Series::new("y".into(), targets.as_slice()))],
+            )
+            .unwrap();
+            let mut enc = LeaveOneOutEncoder::new().alpha(0.0);
+            enc.fit(x.clone(), y).unwrap();
+            let loo: Vec<f64> = enc
+                .transform(x)
+                .unwrap()
+                .column("cat")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect();
+            for (own, got) in targets.iter().zip(&loo) {
+                // The other four targets sum to `1.0 - own`.
+                assert_relative_eq!(*got, (1.0 - own) / 4.0, epsilon = 0.0, max_relative = 1e-12);
+            }
+        }
+
+        // The negative unit and a third level of cancellation behave the same.
+        for (targets, expected) in [
+            (
+                vec![-1e300_f64, -1e100, -1.0, 1e100, 1e300],
+                vec![-0.2, -0.2],
+            ),
+            (
+                vec![-1e300_f64, 1e300, -1e100, 1e100, -1.0],
+                vec![-0.2, -0.2],
+            ),
+            (
+                vec![1e300_f64, 1e200, 1e100, 1.0, -1e100, -1e200, -1e300],
+                vec![1.0 / 7.0, 1.0 / 7.0],
+            ),
+            (
+                vec![1e300_f64, -1e300, 1e200, -1e200, 1e100, -1e100, 1.0],
+                vec![1.0 / 7.0, 1.0 / 7.0],
+            ),
+        ] {
+            assert_eq!(encode_unseen(&targets), expected, "order {targets:?}");
         }
     }
 }

@@ -12,14 +12,15 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
+use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// How a document is split into tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Tokenizer {
     /// Split on Unicode whitespace, keeping every non-empty run as a token
     /// (`str::split_whitespace`). Single-character tokens are kept, unlike
@@ -72,6 +73,8 @@ pub enum Tokenizer {
 /// also reject a document with a token that contains a space, which only a
 /// [`Tokenizer::WordRegex`] pattern can produce: joined with spaces, `["x y",
 /// "z"]` and `["x", "y z"]` would both become the term `"x y z"`.
+/// Both operations reject a document whose candidate terms exceed the
+/// [n-gram work budget](Self::max_ngram_work).
 ///
 /// # Pipelines
 ///
@@ -118,6 +121,7 @@ pub enum Tokenizer {
 /// assert_eq!(counts.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CountVectorizer {
     fitted: bool,
     column: Option<String>,
@@ -134,6 +138,8 @@ pub struct CountVectorizer {
     /// index is `i`), so `transform` emits columns deterministically instead of
     /// iterating the `HashMap`.
     terms: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default = "super::default_max_ngram_work"))]
+    max_ngram_work: usize,
 }
 
 impl CountVectorizer {
@@ -214,6 +220,22 @@ impl CountVectorizer {
         self
     }
 
+    /// Limit the UTF-8 bytes of candidate terms per document during `fit`
+    /// or `transform` (default [`DEFAULT_MAX_NGRAM_WORK`]), including joining
+    /// spaces and repeated occurrences.
+    ///
+    /// Fit checks the configured range. Transform checks only lengths in the
+    /// fitted vocabulary, including candidates that match no learned term.
+    /// Either operation rejects an oversized document with [`Error::InvalidInput`]
+    /// before building its first candidate.
+    ///
+    /// Calling this after `fit` discards the fitted vocabulary.
+    pub fn max_ngram_work(mut self, n: usize) -> Self {
+        self.max_ngram_work = n;
+        self.reset();
+        self
+    }
+
     /// Discard the learned vocabulary.
     ///
     /// Every configuration change invalidates the vocabulary it was learned
@@ -241,6 +263,7 @@ impl Default for CountVectorizer {
             max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             vocabulary: None,
             terms: Vec::new(),
+            max_ngram_work: DEFAULT_MAX_NGRAM_WORK,
         }
     }
 }
@@ -264,11 +287,51 @@ fn compile_tokenizer(tokenizer: &Tokenizer) -> Result<Option<Regex>> {
     }
 }
 
+/// Check one document's exact joined byte count in O(tokens) time without
+/// visiting candidate windows. Lengths must be increasing and fit the document.
+fn check_ngram_work(
+    tokens: &[&str],
+    lengths: impl Iterator<Item = usize>,
+    limit: usize,
+) -> Result<()> {
+    let mut remaining = limit;
+    let mut lengths = lengths.peekable();
+    if lengths.peek().is_none() {
+        return Ok(());
+    }
+    // Each length's payload is at most twice the source byte count times
+    // the number of tokens (including separators); widen before multiplying.
+    let mut suffix_bytes = tokens.iter().map(|token| token.len() as u128).sum::<u128>();
+    let mut window_bytes = 0u128;
+    let mut last_window_bytes = 0u128;
+    let mut prev = 0;
+    for n in lengths {
+        for i in prev..n {
+            // Extending length i to i+1 drops the last old window and
+            // appends one token from tokens[i..] to each remaining window.
+            window_bytes = window_bytes - last_window_bytes + suffix_bytes;
+            suffix_bytes -= tokens[i].len() as u128;
+            last_window_bytes += tokens[tokens.len() - 1 - i].len() as u128;
+        }
+        let joined_bytes = window_bytes + (n as u128 - 1) * (tokens.len() - n + 1) as u128;
+        if joined_bytes > remaining as u128 {
+            return Err(Error::InvalidInput(format!(
+                "CountVectorizer: candidate terms in one document exceed the \
+                 max_ngram_work budget of {limit} bytes. Split the document into rows, \
+                 shorten ngram_range, or raise the budget with .max_ngram_work(n)."
+            )));
+        }
+        remaining -= joined_bytes as usize;
+        prev = n;
+    }
+    Ok(())
+}
+
 /// Call `f` with every term generated from `text`.
 ///
 /// `text` is tokenized with `regex` when one is given and on whitespace
 /// otherwise, the `stop_words` are removed, and the remaining tokens are
-/// expanded into n-grams of length `lo..=hi` — each one the `n` adjacent
+/// expanded into n-grams of the requested lengths — each one the `n` adjacent
 /// tokens joined with a single space. The join buffer is reused across terms.
 ///
 /// When `hi >= 2`, a token that contains a space is an `InvalidInput` error:
@@ -280,8 +343,9 @@ fn for_each_term(
     text: &str,
     regex: Option<&Regex>,
     stop_words: &HashSet<&str>,
-    lo: usize,
     hi: usize,
+    lengths: impl Iterator<Item = usize> + Clone,
+    max_ngram_work: usize,
     mut f: impl FnMut(&str),
 ) -> Result<()> {
     let tokens: Vec<&str> = match regex {
@@ -309,10 +373,10 @@ fn for_each_term(
         )));
     }
 
-    let hi = hi.min(tokens.len());
+    let lengths = lengths.take_while(|&n| n <= tokens.len());
+    check_ngram_work(&tokens, lengths.clone(), max_ngram_work)?;
     let mut term = String::new();
-    // `lo..=hi` is empty when `lo > hi`, so short documents yield nothing.
-    for n in lo..=hi {
+    for n in lengths {
         for window in tokens.windows(n) {
             term.clear();
             for (i, token) in window.iter().enumerate() {
@@ -415,8 +479,9 @@ impl Fit<DataFrame> for CountVectorizer {
                 &text,
                 regex.as_ref(),
                 &stop_words,
-                lo,
                 hi,
+                lo..=hi,
+                self.max_ngram_work,
                 |term| match counts.get_mut(term) {
                     Some(count) => *count += 1,
                     None => {
@@ -434,7 +499,10 @@ impl Fit<DataFrame> for CountVectorizer {
         let mut kept: Vec<(String, u64)> = stats
             .into_iter()
             .filter(|(_, (doc_freq, _))| {
-                *doc_freq >= self.min_df as u64 && *doc_freq as f64 <= self.max_df * n_docs
+                // Divide rather than multiply: `df / n_docs` is correctly
+                // rounded, so a term in exactly `max_df` of the documents
+                // compares equal, where `max_df * n_docs` can round below it.
+                *doc_freq >= self.min_df as u64 && *doc_freq as f64 / n_docs <= self.max_df
             })
             .map(|(term, (_, total_freq))| (term, total_freq))
             .collect();
@@ -518,7 +586,18 @@ impl Transform<DataFrame> for CountVectorizer {
             self.terms.len(),
             self.max_output_cells,
         )?;
+        // Derive retained lengths once per transform, including for older
+        // saved vocabularies. With multiple lengths each space separates
+        // tokens, but a unigram-only regex may match a space inside a token.
         let (lo, hi) = self.ngram_range;
+        let mut lengths = BTreeSet::new();
+        if lo == hi {
+            lengths.insert(lo);
+        } else {
+            for term in &self.terms {
+                lengths.insert(term.matches(' ').count() + 1);
+            }
+        }
         let mut counts = vec![vec![0.0f64; n_rows]; self.terms.len()];
         for (row, doc) in ca.iter().enumerate() {
             let Some(doc) = doc else { continue };
@@ -527,11 +606,19 @@ impl Transform<DataFrame> for CountVectorizer {
             } else {
                 Cow::Borrowed(doc)
             };
-            for_each_term(&text, regex.as_ref(), &stop_words, lo, hi, |term| {
-                if let Some(idx) = vocabulary.get(term) {
-                    counts[*idx as usize][row] += 1.0;
-                }
-            })?;
+            for_each_term(
+                &text,
+                regex.as_ref(),
+                &stop_words,
+                hi,
+                lengths.iter().copied(),
+                self.max_ngram_work,
+                |term| {
+                    if let Some(idx) = vocabulary.get(term) {
+                        counts[*idx as usize][row] += 1.0;
+                    }
+                },
+            )?;
         }
 
         // Terms are the vocabulary's unique keys, so the emitted column names
@@ -630,6 +717,82 @@ mod tests {
         assert_eq!(out.width(), 3);
     }
 
+    #[test]
+    fn test_ngram_work_counts_utf8_and_spaces() {
+        // 6 unigram bytes, 9 bigram bytes, 8 trigram bytes.
+        let data = make_df(&["é a 界"]);
+        let mut v = CountVectorizer::new()
+            .column("text")
+            .ngram_range(1, 3)
+            .max_ngram_work(23);
+        v.fit(data.clone()).unwrap();
+        let expected = v.transform(data.clone()).unwrap();
+        assert_eq!(expected.width(), 6);
+
+        let mut v = v.max_ngram_work(22);
+        assert!(matches!(
+            v.transform(data.clone()),
+            Err(Error::NotFitted(_))
+        ));
+        v.fit(make_df(&["a b c"])).unwrap();
+        for err in [
+            v.transform(data.clone()).unwrap_err(),
+            v.fit(data.clone()).unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+            assert!(err.to_string().contains("max_ngram_work"), "{err}");
+        }
+        assert!(matches!(v.transform(data), Err(Error::NotFitted(_))));
+    }
+
+    #[test]
+    fn test_repeated_terms_exceed_default_work_before_enumeration() {
+        // A short input with few distinct terms still generates more than
+        // 256 MiB of candidate bytes across all lengths.
+        let err = for_each_term(
+            &"a ".repeat(1_000),
+            None,
+            &HashSet::new(),
+            usize::MAX,
+            1..=usize::MAX,
+            DEFAULT_MAX_NGRAM_WORK,
+            |_| panic!("enumerated a term before checking the document"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("max_ngram_work"), "{err}");
+    }
+
+    #[test]
+    fn test_ngram_work_is_per_document() {
+        let data = make_df(&["word"; 1_000]);
+        let mut v = CountVectorizer::new().column("text").max_ngram_work(3_999);
+        v.fit(data.clone()).unwrap();
+        assert_eq!(
+            values(&v.transform(data).unwrap(), "word"),
+            vec![1.0; 1_000]
+        );
+    }
+
+    #[test]
+    fn test_transform_only_charges_lengths_retained_in_the_vocabulary() {
+        let mut v = CountVectorizer::new()
+            .column("text")
+            .ngram_range(1, usize::MAX)
+            .max_ngram_work(14)
+            .max_df(0.25);
+        // Only "d" and "a b c" appear in exactly one training document;
+        // no bigram survives the filter.
+        v.fit(make_df(&["a b c", "a b", "b c", "d"])).unwrap();
+
+        let counts = v.transform(make_df(&["a b c d"])).unwrap();
+        assert_eq!(names(&counts), vec!["a b c", "d"]);
+        assert_eq!(values(&counts, "a b c"), vec![1.0]);
+        assert_eq!(values(&counts, "d"), vec![1.0]);
+        // Unknown terms of a retained length still cost work.
+        let err = v.transform(make_df(&["a b c é"])).unwrap_err();
+        assert!(err.to_string().contains("max_ngram_work"), "{err}");
+    }
+
     /// `min_df` filters on document frequency.
     #[test]
     fn test_min_df_filters_rare_terms() {
@@ -671,6 +834,16 @@ mod tests {
         let (v, df) = fit_on(&pair, CountVectorizer::new().column("text").max_df(0.5));
         let out = v.transform(df).unwrap();
         assert_eq!(names(&out), vec!["dog"]);
+    }
+
+    /// #234: a term whose document frequency equals `max_df` exactly is kept,
+    /// even where `max_df * n_docs` rounds below the count (0.29 * 100).
+    #[test]
+    fn test_max_df_keeps_term_at_exact_threshold() {
+        let corpus: Vec<&str> = (0..100).map(|i| if i < 29 { "x q" } else { "q" }).collect();
+        let (v, df) = fit_on(&corpus, CountVectorizer::new().column("text").max_df(0.29));
+        let out = v.transform(df).unwrap();
+        assert_eq!(names(&out), vec!["x"]);
     }
 
     /// `max_features` ranks by corpus frequency and breaks ties alphabetically.

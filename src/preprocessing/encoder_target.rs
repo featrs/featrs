@@ -5,8 +5,10 @@
 //! `TargetEncoder` design. It is the only encoder in this crate that
 //! implements [`FitSupervised`] (it needs the target `y` at fit time).
 
+use crate::streaming::string_columns::{StringColumns, target_values};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashMap;
@@ -71,13 +73,47 @@ use std::collections::HashMap;
 /// assert_eq!(encoded.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TargetEncoder {
     fitted: bool,
     alpha: f64,
     column_names: Option<Vec<String>>,
     encodings: Option<Vec<HashMap<String, f64>>>,
     global_mean: Option<f64>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    partial: Option<PartialFit>,
 }
+
+/// The running target statistics of a batched fit.
+struct PartialFit {
+    columns: StringColumns,
+    /// The usable targets of every row.
+    global: TargetStats,
+    /// One map per tracked column, in the same order: the usable targets of
+    /// each category.
+    stats: Vec<HashMap<String, TargetStats>>,
+}
+
+impl PartialFit {
+    fn new(columns: StringColumns) -> Self {
+        let stats = columns.names().iter().map(|_| HashMap::new()).collect();
+        Self {
+            columns,
+            global: TargetStats::default(),
+            stats,
+        }
+    }
+}
+
+/// The fitted column names, their category encodings, and the global mean.
+type Encodings = (Vec<String>, Vec<HashMap<String, f64>>, f64);
+
+/// The unit the running sums of a batched fit are scaled by when a target is
+/// too large to add without overflow. `fit` scales by twice the number of
+/// rows rounded up to a power of two, which a stream cannot know, so a batched
+/// fit scales by `2^64`: enough headroom for any row count.
+const PARTIAL_SCALE: f64 = 18_446_744_073_709_551_616.0;
 
 impl TargetEncoder {
     /// Create a new `TargetEncoder` with smoothing `alpha = 1.0`.
@@ -91,6 +127,7 @@ impl TargetEncoder {
             column_names: None,
             encodings: None,
             global_mean: None,
+            partial: None,
         }
     }
 
@@ -100,9 +137,83 @@ impl TargetEncoder {
     /// encoding closer to the global target mean; `0.0` disables smoothing
     /// (pure per-category means). Invalid values are rejected at
     /// [`fit`](FitSupervised::fit) time with [`Error::InvalidInput`].
+    ///
+    /// Calling this after `fit` clears the fitted state, so the encoder must
+    /// be refit before `transform`. A batched fit in progress keeps its
+    /// batches, and the next `finalize_fit` uses the new setting.
     pub fn alpha(mut self, a: f64) -> Self {
         self.alpha = a;
+        self.clear_fitted();
         self
+    }
+
+    /// Drop the fitted parameters but keep a batched fit in progress. Its
+    /// running statistics do not depend on `alpha`.
+    fn clear_fitted(&mut self) {
+        self.fitted = false;
+        self.column_names = None;
+        self.encodings = None;
+        self.global_mean = None;
+    }
+
+    fn check_alpha(&self) -> Result<()> {
+        if !self.alpha.is_finite() || self.alpha < 0.0 {
+            return Err(Error::InvalidInput(format!(
+                "TargetEncoder: invalid smoothing alpha {}. \
+                 Alpha must be finite and >= 0.",
+                self.alpha
+            )));
+        }
+        Ok(())
+    }
+
+    /// Turn the global and per-category target statistics into the fitted
+    /// parameters. `fit` reads them from the frame and `finalize_fit` from
+    /// running statistics, so both apply the same checks. `who` names the
+    /// caller in error messages.
+    fn smoothed_encodings<'a>(
+        &self,
+        who: &str,
+        scale: f64,
+        global: &TargetStats,
+        columns: impl Iterator<Item = (&'a str, &'a HashMap<String, TargetStats>)>,
+    ) -> Result<Encodings> {
+        if global.count == 0 {
+            return Err(Error::InvalidInput(format!(
+                "{who}: target column contains no non-null, non-NaN values. \
+                 Provide a target with at least one usable value."
+            )));
+        }
+        let global_mean = global.mean(scale);
+
+        let mut names = Vec::new();
+        let mut encodings = Vec::new();
+        for (name, stats) in columns {
+            // Skip columns with no observed (non-null, usable-target) category.
+            if stats.is_empty() {
+                continue;
+            }
+            let mapping = stats
+                .iter()
+                .map(|(category, stats)| {
+                    (
+                        category.clone(),
+                        stats.smoothed_mean(scale, self.alpha, global_mean),
+                    )
+                })
+                .collect();
+            names.push(name.to_owned());
+            encodings.push(mapping);
+        }
+
+        if names.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "{who}: no string columns with usable categories found. \
+                 TargetEncoder operates on String columns with at least one non-null \
+                 value paired with a usable target row."
+            )));
+        }
+        Ok((names, encodings, global_mean))
     }
 }
 
@@ -206,18 +317,10 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
         // Reset any previously learned state so a failed re-fit cannot leave
         // stale mappings behind.
-        self.fitted = false;
-        self.column_names = None;
-        self.encodings = None;
-        self.global_mean = None;
+        self.clear_fitted();
+        self.partial = None;
 
-        if !self.alpha.is_finite() || self.alpha < 0.0 {
-            return Err(Error::InvalidInput(format!(
-                "TargetEncoder: invalid smoothing alpha {}. \
-                 Alpha must be finite and >= 0.",
-                self.alpha
-            )));
-        }
+        self.check_alpha()?;
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -269,18 +372,8 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
         for &value in y_vals.iter().flatten() {
             global.push(value, scale);
         }
-        if global.count == 0 {
-            return Err(Error::InvalidInput(
-                "TargetEncoder.fit: target column contains no non-null, non-NaN values. \
-                 Provide a target with at least one usable value."
-                    .into(),
-            ));
-        }
-        let global_mean = global.mean(scale);
 
-        let mut names = Vec::new();
-        let mut encodings = Vec::new();
-
+        let mut columns = Vec::new();
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are encoded.
             if col.dtype() != &DataType::String {
@@ -303,40 +396,129 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
                 };
                 stats.entry(cat.to_string()).or_default().push(*v, scale);
             }
-
-            // Skip columns with no observed (non-null, usable-target) category.
-            if stats.is_empty() {
-                continue;
-            }
-
-            let mapping = stats
-                .into_iter()
-                .map(|(category, stats)| {
-                    (
-                        category,
-                        stats.smoothed_mean(scale, self.alpha, global_mean),
-                    )
-                })
-                .collect();
-
-            names.push(name);
-            encodings.push(mapping);
+            columns.push((name, stats));
         }
 
-        if names.is_empty() {
-            return Err(Error::InvalidInput(
-                "TargetEncoder.fit: no string columns with usable categories found. \
-                 TargetEncoder operates on String columns with at least one non-null \
-                 value paired with a usable target row."
-                    .into(),
-            ));
-        }
+        let (names, encodings, global_mean) = self.smoothed_encodings(
+            "TargetEncoder.fit",
+            scale,
+            &global,
+            columns
+                .iter()
+                .map(|(name, stats): &(String, _)| (name.as_str(), stats)),
+        )?;
 
         self.column_names = Some(names);
         self.encodings = Some(encodings);
         self.global_mean = Some(global_mean);
         self.fitted = true;
         Ok(())
+    }
+}
+
+/// Batched fit on `(features, target)` batches: the running sum and count of
+/// the usable targets of each category, and of the whole target, give the
+/// parameters `fit` computes on the concatenated batches, with the same
+/// smoothing, the same handling of null categories, null and non-finite
+/// targets, and the same checks. Fed the batches in the order of the rows, the
+/// sums are the same sequence of additions as `fit`'s, so the parameters match
+/// bit for bit. Fed in another order they match up to rounding.
+///
+/// The memory is one entry per distinct category of every `String` column,
+/// plus a fixed amount per column.
+///
+/// The result can differ from `fit` in these cases:
+///
+/// * `fit` scales its running sums by twice the row count, rounded up to a
+///   power of two, once a target is large enough to overflow them. A stream
+///   does not know the row count and scales by `2^64`. The two agree up to the
+///   last bit of rounding, and only for targets of magnitude above about
+///   `1e289`; smaller targets sum identically.
+/// * An invalid `alpha`, and a target that is not a single `Float64` column
+///   with one row per feature row, are rejected by `partial_fit` instead of
+///   `finalize_fit`, and so are batches that differ from the first.
+///
+/// The first batch with rows fixes the `String` columns, which every later
+/// batch must hold. The target may be named differently in each batch.
+///
+/// ```rust
+/// use featrs::prelude::*;
+/// use polars::prelude::*;
+///
+/// let mut enc = TargetEncoder::new().alpha(0.0);
+/// enc.partial_fit((df!("cat" => ["a", "b"])?, df!("y" => [1.0, 0.0])?))?;
+/// enc.partial_fit((df!("cat" => ["a", "b"])?, df!("y" => [3.0, 2.0])?))?;
+/// enc.finalize_fit()?;
+///
+/// let out = enc.transform(df!("cat" => ["a", "b", "new"])?)?;
+/// let encoded: Vec<_> = out.column("cat")?.f64()?.into_no_null_iter().collect();
+/// assert_eq!(encoded, [2.0, 1.0, 1.5]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl FitPartial<(DataFrame, DataFrame)> for TargetEncoder {
+    fn partial_fit(&mut self, (x, y): (DataFrame, DataFrame)) -> Result<()> {
+        const WHO: &str = "TargetEncoder.partial_fit";
+        self.check_alpha()?;
+        if x.height() == 0 && y.height() == 0 {
+            return Ok(());
+        }
+        let targets = target_values(&y, x.height(), WHO)?;
+        let state = match self.partial.as_mut() {
+            Some(state) => state,
+            None => self
+                .partial
+                .insert(PartialFit::new(StringColumns::from_first_batch(&x, WHO)?)),
+        };
+        // Select before updating: a rejected batch must leave the statistics
+        // untouched.
+        let selected = state.columns.select(&x, WHO)?;
+
+        for value in targets.iter().flatten().filter(|v| v.is_finite()) {
+            state.global.push(value, PARTIAL_SCALE);
+        }
+        for (ca, stats) in selected.iter().zip(&mut state.stats) {
+            for (cat, value) in ca.iter().zip(targets.iter()) {
+                let (Some(cat), Some(value)) = (cat, value) else {
+                    continue;
+                };
+                if !value.is_finite() {
+                    continue;
+                }
+                match stats.get_mut(cat) {
+                    Some(category) => category.push(value, PARTIAL_SCALE),
+                    None => stats
+                        .entry(cat.to_owned())
+                        .or_default()
+                        .push(value, PARTIAL_SCALE),
+                }
+            }
+        }
+        self.clear_fitted();
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        const WHO: &str = "TargetEncoder.finalize_fit";
+        self.clear_fitted();
+        self.check_alpha()?;
+        let state = self.partial.as_ref().ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{WHO}: no batch with rows was passed to partial_fit."
+            ))
+        })?;
+        let columns = state.columns.names().iter().map(String::as_str);
+        let (names, encodings, global_mean) =
+            self.smoothed_encodings(WHO, PARTIAL_SCALE, &state.global, columns.zip(&state.stats))?;
+        self.column_names = Some(names);
+        self.encodings = Some(encodings);
+        self.global_mean = Some(global_mean);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.clear_fitted();
+        self.partial = None;
     }
 }
 

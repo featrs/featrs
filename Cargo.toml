@@ -1,6 +1,6 @@
 [package]
 name = "featrs"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Feature engineering library for Rust, inspired by scikit-learn"
@@ -11,21 +11,50 @@ documentation = "https://docs.rs/featrs"
 keywords = ["feature-engineering", "machine-learning", "preprocessing", "scikit-learn"]
 categories = ["science", "data-structures"]
 
+[package.metadata.docs.rs]
+all-features = true
+
+[workspace]
+# The Python bindings (bindings/python) are a workspace member so they share
+# Cargo.lock and target/ with the core crate. `default-members` keeps plain
+# `cargo build`/`cargo test`/`cargo clippy` at the root scoped to the core
+# crate, so Rust consumers and the existing CI jobs see no change.
+members = [".", "bindings/python"]
+default-members = ["."]
+
 [dependencies]
 polars = "0.54"
+rayon = { version = "1", optional = true }
 regex = "1"
+serde = { version = "1", features = ["derive"], optional = true }
 statrs = "0.19"
+tdigest = { version = "1.1", optional = true }
 thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
 # LazyFrame support. Needs Rust 1.95+, because the Polars lazy engine
 # compiles `polars-stream`, which uses `Atomic*::try_update`.
 lazy = ["polars/lazy", "polars/strings", "polars/log"]
+# Approximate quantiles in `OnlineStatistics` through a t-digest.
+quantiles = ["dep:tdigest"]
+# Run `Normalizer::transform` and `FeatureHasher::transform` on the rayon
+# thread pool. Output is identical to the sequential build. rayon is already
+# in the dependency graph through Polars.
+parallel = ["dep:rayon"]
+# Serialize and deserialize every leaf transformer (parameters and finalized
+# fitted state) through serde. An in-progress `FitPartial` batch fit is not
+# serialized, and the Auto* transformers and pipeline types are excluded.
+# `polars/serde` lets `LeaveOneOutEncoder` store its training frames as Arrow
+# IPC, which round-trips every dtype exactly.
+serde = ["dep:serde", "polars/serde"]
 
 [dev-dependencies]
 approx = "0.5"
 proptest = "1"
 criterion = "0.8"
+rmp-serde = "1"
+serde_json = "1"
 
 [lib]
 name = "featrs"
@@ -41,6 +70,10 @@ required-features = ["lazy"]
 [[test]]
 name = "lazy_pipeline_fit_shape"
 required-features = ["lazy"]
+
+[[test]]
+name = "serde_roundtrip"
+required-features = ["serde"]
 
 [[bench]]
 name = "encoder"
@@ -60,6 +93,10 @@ harness = false
 
 [[bench]]
 name = "normalizer"
+harness = false
+
+[[bench]]
+name = "online_stats"
 harness = false
 
 [[bench]]

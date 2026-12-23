@@ -36,7 +36,7 @@ jobs:
           toolchain: stable
 
       - name: Install cargo-edit
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-edit
 
@@ -55,7 +55,7 @@ jobs:
           latest_tag=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
           if [ -n "$latest_tag" ]; then
             changed=$(git diff --name-only "$latest_tag"..HEAD \
-              | grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|.*\.md|\.github/|docs/)' \
+              | grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|.*\.md|\.github/|docs/|bindings/)' \
               || true)
             if [ -z "$changed" ]; then
               # Ignore the package version bump on synthetic nightly tags.
@@ -118,7 +118,7 @@ jobs:
             https://crates.io/api/v1/crates/featrs \
             | jq -r '.crate.max_stable_version // .crate.max_version')
           current=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[0].version')
+            | jq -r '.packages[] | select(.name == "featrs") | .version')
 
           # A milestone release is pending if Cargo.toml is ahead of crates.io.
           highest=$(printf '%s\n%s\n' "$latest" "$current" | sort -V | tail -n1)
@@ -151,7 +151,8 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          cargo set-version "$VERSION"
+          # -p: the workspace also holds the Python bindings, versioned separately.
+          cargo set-version -p featrs "$VERSION"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

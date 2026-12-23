@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use polars::prelude::*;
 
-use crate::preprocessing::imputer::median_of_sorted;
+use crate::preprocessing::imputer::{compensated_mean, median_of_sorted};
 use crate::preprocessing::max_abs_scaler::MaxAbsScaler;
 use crate::preprocessing::power_transformer::PowerTransformer;
 use crate::preprocessing::scaler::{MinMaxScaler, RobustScaler, StandardScaler, percentile_sorted};
@@ -44,9 +44,12 @@ pub enum Cardinality {
 ///
 /// Computed over the column's non-null, **finite** values only: `NaN` and
 /// `±Inf` are excluded, matching the convention used by the crate's fitted
-/// transformers. `skew` and `kurtosis` are `NaN` when the variance is zero or
-/// not finite (a constant column, or magnitudes large enough to overflow the
-/// second moment), because the standardized moments are undefined there.
+/// transformers. `mean` and `std` are finite whenever they are representable,
+/// even when a direct sum of the values or of their squared deviations would
+/// overflow. `skew` and `kurtosis` are `NaN` when the variance is zero or its
+/// direct computation overflows (a constant column, or magnitudes large
+/// enough to overflow the second moment), as in
+/// [`AutoScaler`](crate::preprocessing::auto_scaler::AutoScaler).
 /// `kurtosis` is the raw (non-excess) fourth standardized moment: `3.0` for a
 /// Gaussian, as in [`AutoScaler`](crate::preprocessing::auto_scaler::AutoScaler).
 ///
@@ -482,10 +485,14 @@ impl DataQualityReport {
 /// Escape a value for a GitHub-flavoured markdown table cell.
 ///
 /// A `|` in a column name or a modal string value would otherwise split the
-/// cell in two and break the table; a newline would end the row. Newlines are
-/// the only character that cannot be escaped, so they become spaces.
+/// cell in two and break the table; a line break would end the row.
 fn md_cell(value: &str) -> String {
-    value.replace('|', "\\|").replace(['\n', '\r'], " ")
+    single_line(&value.replace('|', "\\|"))
+}
+
+/// Replace carriage returns and newlines with spaces for display.
+fn single_line(value: &str) -> String {
+    value.replace(['\n', '\r'], " ")
 }
 
 /// Build the per-column report and identify any usable imputation strategy.
@@ -555,7 +562,8 @@ fn inspect_column(
             sorted.sort_by(f64::total_cmp);
             let statistics = numeric_stats(&vals, &sorted);
             if null_count > 0 || nan_count > 0 {
-                imputation = imputation_advice(&statistics, &sorted, inf_count, negative_inf_count);
+                imputation =
+                    imputation_advice(&statistics, &vals, &sorted, inf_count, negative_inf_count);
             }
             report.statistics = Some(statistics);
             report.outliers = Some(outlier_info(&vals, &sorted));
@@ -584,15 +592,59 @@ fn cardinality_of(unique_count: usize) -> Cardinality {
     }
 }
 
+/// Mean, population variance and population standard deviation of the
+/// finite values.
+///
+/// The mean and variance are computed directly. When either overflows (a sum
+/// near `f64::MAX`, or squared deviations past it), the mean and standard
+/// deviation are recomputed on the values divided by their largest magnitude
+/// and scaled back, so they stay finite whenever they are representable. The
+/// variance stays as computed: it is `Inf` exactly when the second moment
+/// overflows.
+///
+/// `vals` must be non-empty and hold only finite values.
+fn mean_and_spread(vals: &[f64]) -> (f64, f64, f64) {
+    let n = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / n;
+    let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    if mean.is_finite() && variance.is_finite() {
+        return (mean, variance, variance.sqrt());
+    }
+    // Finite values that overflow are non-zero, so the scale is positive.
+    let scale = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    // Keep a finite direct mean: recomputing it at the reduced scale would
+    // drop contributions far below `scale` (e.g. the 1e-16 in
+    // `[1e308, -1e308, 1e-16]`).
+    let (mean, scaled_mean) = if mean.is_finite() {
+        (mean, mean / scale)
+    } else {
+        let scaled_mean = vals.iter().map(|v| v / scale).sum::<f64>() / n;
+        (scaled_mean * scale, scaled_mean)
+    };
+    // The scaled values lie in [-1, 1], so their variance is at most 1. Cap
+    // the rounding excess, or the rescaled standard deviation could overflow.
+    let scaled_variance = (vals
+        .iter()
+        .map(|v| (v / scale - scaled_mean).powi(2))
+        .sum::<f64>()
+        / n)
+        .min(1.0);
+    (mean, variance, scaled_variance.sqrt() * scale)
+}
+
 /// Mean, spread and standardized moments of the finite values.
 ///
 /// `vals` must be non-empty and hold only finite values. `sorted` is a sorted
 /// copy of `vals`.
 fn numeric_stats(vals: &[f64], sorted: &[f64]) -> NumericStats {
     let n = vals.len() as f64;
-    let mean = vals.iter().sum::<f64>() / n;
-    let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-    let std = variance.sqrt();
+    // Equal endpoints identify a constant column. Averaging can round away
+    // from the common value (e.g. three copies of 0.1), creating a false spread.
+    let (mean, variance, std) = if sorted[0] == sorted[sorted.len() - 1] {
+        (sorted[0], 0.0, 0.0)
+    } else {
+        mean_and_spread(vals)
+    };
 
     // The standardized moments divide by a power of the standard deviation, so
     // they are undefined for a constant column (and for magnitudes that
@@ -628,7 +680,6 @@ fn numeric_stats(vals: &[f64], sorted: &[f64]) -> NumericStats {
 /// copy of `vals`. Each rule degrades to "no outliers" when its spread is zero,
 /// because a point-sized fence would flag every remaining value.
 fn outlier_info(vals: &[f64], sorted: &[f64]) -> OutlierInfo {
-    let n = vals.len() as f64;
     let q1 = percentile_sorted(sorted, 25.0);
     let q3 = percentile_sorted(sorted, 75.0);
     let iqr = q3 - q1;
@@ -639,12 +690,19 @@ fn outlier_info(vals: &[f64], sorted: &[f64]) -> OutlierInfo {
     };
     let iqr_outlier_count = vals.iter().filter(|v| **v < iqr_lo || **v > iqr_hi).count();
 
-    let mean = vals.iter().sum::<f64>() / n;
-    let std = (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+    let (mean, _, std) = mean_and_spread(vals);
+    // A deviation past `f64::MAX` is compared at half scale, where it cannot
+    // overflow. Halving is exact, so both forms agree whenever both are finite.
+    let beyond_three_sd = |v: f64| {
+        let dev = v - mean;
+        if dev.is_finite() {
+            dev.abs() > 3.0 * std
+        } else {
+            (v / 2.0 - mean / 2.0).abs() > 1.5 * std
+        }
+    };
     let zscore_outlier_count = if std > 0.0 && std.is_finite() {
-        vals.iter()
-            .filter(|v| (**v - mean).abs() > 3.0 * std)
-            .count()
+        vals.iter().filter(|v| beyond_three_sd(**v)).count()
     } else {
         0
     };
@@ -806,8 +864,13 @@ fn build_recommendations(
 }
 
 /// Return the preferred strategy when its actual fill value is finite.
+///
+/// `vals` holds the finite values and `sorted` a sorted copy. The `Mean` fill
+/// is the mean `SimpleImputer` computes; it is finite unless an infinity is
+/// among the values.
 fn imputation_advice(
     stats: &NumericStats,
+    vals: &[f64],
     sorted: &[f64],
     inf_count: usize,
     negative_inf_count: usize,
@@ -821,7 +884,8 @@ fn imputation_advice(
         let middle = sorted.get(left..=right)?;
         median_of_sorted(middle).is_finite().then_some("Median")
     } else {
-        (inf_count == 0 && stats.mean.is_finite()).then_some("Mean")
+        let mean_fill = compensated_mean(vals);
+        (inf_count == 0 && mean_fill.is_finite()).then_some("Mean")
     }
 }
 
@@ -854,7 +918,12 @@ fn scaling_candidates(c: &ColumnQualityReport) -> Vec<&'static str> {
     };
 
     let mut out = Vec::new();
-    if outliers.iqr_outlier_count > 0 || outliers.zscore_outlier_count > 0 {
+    // When the second moment overflows (`skew` is NaN), the z-score count is
+    // still reported but does not steer the choice: those columns go to
+    // `MaxAbsScaler`, as in `AutoScaler`, because centring them on the
+    // median can overflow a finite value to `Inf`.
+    let zscore_outliers = outliers.zscore_outlier_count > 0 && !stats.skew.is_nan();
+    if outliers.iqr_outlier_count > 0 || zscore_outliers {
         out.push("RobustScaler");
     }
     if stats.skew.is_nan() || stats.kurtosis.is_nan() {
@@ -961,12 +1030,16 @@ fn describe_statistics(c: &ColumnQualityReport) -> String {
     parts.join("; ")
 }
 
-/// Comma-separated list, or `none` when empty.
+/// Comma-separated list on one report line, or `none` when empty.
 fn list_or_none(items: &[String]) -> String {
     if items.is_empty() {
         "none".into()
     } else {
-        items.join(", ")
+        items
+            .iter()
+            .map(|item| single_line(item))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1309,6 +1382,21 @@ mod tests {
     }
 
     #[test]
+    fn test_fractional_constant_column_has_no_rounding_spread() {
+        // `sum() / n` rounds three copies of `0.1` to `0.10000000000000002`,
+        // which used to leave a non-zero variance and a skew of -1 (#497).
+        for n in [2, 3, 5] {
+            let vals = vec![0.1_f64; n];
+            let r = report(&df(vec![col("k", &vals)]));
+            let s = column(&r, "k").statistics.as_ref().unwrap();
+            assert_eq!(s.mean, 0.1, "n={n}");
+            assert_eq!(s.std, 0.0, "n={n}");
+            assert!(s.skew.is_nan(), "n={n}");
+            assert!(s.kurtosis.is_nan(), "n={n}");
+        }
+    }
+
+    #[test]
     fn test_cardinality_buckets() {
         let low: Vec<f64> = (0..19).map(|v| v as f64).collect();
         let medium: Vec<f64> = (0..20).map(|v| v as f64).collect();
@@ -1454,13 +1542,38 @@ mod tests {
         ));
     }
 
+    /// #652: the Mean fill of extreme finite values is finite, so
+    /// `SimpleImputer::mean` fits and the report recommends it.
+    #[test]
+    fn test_extreme_finite_values_get_a_mean_fill() {
+        for value in [f64::MAX, -f64::MAX] {
+            let values = [Some(value), Some(value), Some(f64::NAN), None];
+            let frame = df(vec![Column::from(Series::new("num".into(), &values))]);
+            let r = report(&frame);
+            let stats = column(&r, "num").statistics.as_ref().unwrap();
+            assert_eq!(stats.mean, value);
+            assert_eq!(stats.std, 0.0);
+            assert!(stats.skew.is_nan());
+            assert!(stats.kurtosis.is_nan());
+
+            SimpleImputer::mean().fit(frame).unwrap();
+            assert!(r.recommendations.iter().any(|rec| matches!(
+                rec,
+                Recommendation::ImputeColumn { suggested_strategy, .. }
+                    if suggested_strategy == "Mean"
+            )));
+        }
+        let values = [Some(f64::MAX), Some(f64::MAX), Some(-f64::MAX), None];
+        let frame = df(vec![Column::from(Series::new("num".into(), &values))]);
+        SimpleImputer::mean().fit(frame).unwrap();
+    }
+
     #[test]
     fn test_report_omits_nonfinite_mean_fills() {
         for values in [
             &[1.0, 2.0, 3.0, f64::INFINITY][..],
             &[1.0, 2.0, 3.0, f64::NEG_INFINITY],
             &[1.0, 2.0, 3.0, f64::NEG_INFINITY, f64::INFINITY],
-            &[f64::MAX, f64::MAX, -f64::MAX],
         ] {
             for missing in [Some(f64::NAN), None] {
                 let values: Vec<_> = values.iter().copied().map(Some).chain([missing]).collect();
@@ -1621,12 +1734,13 @@ mod tests {
     }
 
     #[test]
-    fn test_rejected_min_max_falls_back() {
-        // A flat column whose range is below `MinMaxScaler`'s tolerance: the
-        // shape tests pick `MinMaxScaler`, which rejects it as constant.
+    fn test_small_range_column_gets_min_max() {
+        // A range far below `f64::EPSILON` is still a range: the shape tests
+        // pick `MinMaxScaler`, and it now fits the column (#558) instead of
+        // rejecting it as constant and falling back.
         let frame = df(vec![col("x", &[1e-160, 2e-160, 3e-160, 4e-160, 5e-160])]);
-        assert!(MinMaxScaler::new().fit(frame.clone()).is_err());
-        assert_ne!(fitting_scaler(&frame, "x"), "MinMaxScaler");
+        assert!(MinMaxScaler::new().fit(frame.clone()).is_ok());
+        assert_eq!(fitting_scaler(&frame, "x"), "MinMaxScaler");
     }
 
     #[test]
@@ -1856,6 +1970,99 @@ mod tests {
     }
 
     #[test]
+    fn test_extreme_finite_columns_have_finite_mean_and_std() {
+        // Summing 3 * 1e308 or squaring 1e308 deviations overflows, but the
+        // mean and standard deviation themselves are representable.
+        let r = report(&df(vec![
+            col("constant", &[1e308, 1e308, 1e308, 1e308]),
+            col("mixed", &[1e308, -1e308, 1e308, -1e308]),
+        ]));
+        let constant = column(&r, "constant");
+        let stats = constant.statistics.as_ref().unwrap();
+        assert_eq!(constant.inf_count, 0);
+        assert_eq!(stats.mean, 1e308);
+        assert_eq!(stats.std, 0.0);
+        assert!(stats.skew.is_nan() && stats.kurtosis.is_nan());
+
+        let mixed = column(&r, "mixed");
+        let stats = mixed.statistics.as_ref().unwrap();
+        assert_eq!(mixed.inf_count, 0);
+        assert_eq!(stats.mean, 0.0);
+        assert_eq!(stats.std, 1e308);
+        // The second moment still overflows, so the shape stays undefined.
+        assert!(stats.skew.is_nan() && stats.kurtosis.is_nan());
+        assert_eq!(mixed.outliers.as_ref().unwrap().zscore_outlier_count, 0);
+    }
+
+    /// A z-score outlier in a column whose second moment overflows does not
+    /// promote `RobustScaler`: centring on the median would turn the finite
+    /// `1e308` into `Inf`, so the column keeps `MaxAbsScaler`.
+    #[test]
+    fn test_overflowing_column_with_zscore_outlier_keeps_max_abs_scaler() {
+        let mut vals = vec![-1.5e308_f64; 26];
+        vals.extend([-0.5e308; 26]);
+        vals.extend([-1e308; 48]);
+        vals.push(1e308);
+        let r = report(&df(vec![col("x", &vals)]));
+        let outliers = column(&r, "x").outliers.as_ref().unwrap();
+        assert_eq!(outliers.iqr_outlier_count, 0);
+        assert_eq!(outliers.zscore_outlier_count, 1);
+        let scalers: Vec<&str> = r
+            .recommendations
+            .iter()
+            .filter_map(|x| match x {
+                Recommendation::ScaleColumn {
+                    suggested_scaler, ..
+                } => Some(suggested_scaler.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scalers, ["MaxAbsScaler"]);
+    }
+
+    /// Only the variance overflows here, so the exact direct mean is kept
+    /// rather than recomputed at a scale that loses the `1e-16`.
+    #[test]
+    fn test_finite_direct_mean_is_kept_when_only_variance_overflows() {
+        let vals = [1e308_f64, -1e308, 1e-16];
+        let direct = vals.iter().sum::<f64>() / 3.0;
+        assert!(direct > 0.0);
+        let r = report(&df(vec![col("x", &vals)]));
+        let stats = column(&r, "x").statistics.as_ref().unwrap();
+        assert_eq!(stats.mean, direct);
+        assert!(stats.std.is_finite());
+    }
+
+    /// Rounding can push the scaled variance of values at `±f64::MAX` past 1;
+    /// the cap keeps the rescaled standard deviation finite.
+    #[test]
+    fn test_scaled_std_at_f64_max_stays_finite() {
+        let mut vals = vec![f64::MAX; 500_001];
+        vals.extend(std::iter::repeat_n(-f64::MAX, 499_999));
+        let r = report(&df(vec![col("x", &vals)]));
+        let stats = column(&r, "x").statistics.as_ref().unwrap();
+        assert!(
+            stats.std.is_finite() && stats.std <= f64::MAX,
+            "{}",
+            stats.std
+        );
+        assert!(stats.mean.is_finite());
+    }
+
+    #[test]
+    fn test_zscore_outlier_past_f64_max_deviation_is_counted() {
+        // The outlier's deviation from the mean exceeds f64::MAX, but it lies
+        // far more than three standard deviations out.
+        let mut vals = vec![-1e308_f64; 99];
+        vals.push(1.5e308);
+        let r = report(&df(vec![col("x", &vals)]));
+        let c = column(&r, "x");
+        let stats = c.statistics.as_ref().unwrap();
+        assert!(stats.mean.is_finite() && stats.std.is_finite());
+        assert_eq!(c.outliers.as_ref().unwrap().zscore_outlier_count, 1);
+    }
+
+    #[test]
     fn test_overflowing_moments_recommend_max_abs_scaler() {
         // |x| around 1e200 squares to inf, so skew and kurtosis come out NaN
         // and the shape tests cannot fire.
@@ -1881,6 +2088,24 @@ mod tests {
         assert!(md.contains("Recommendations"));
         assert!(md.contains("ImputeColumn"));
         assert!(md.contains("null"));
+    }
+
+    #[test]
+    fn test_markdown_overall_column_names_stay_on_one_line() {
+        let r = report(&df(vec![
+            col("original", &[1.0, 2.0]),
+            col("duplicate\nname", &[1.0, 2.0]),
+            col("constant\rname", &[3.0, 3.0]),
+            col("plain", &[4.0, 4.0]),
+        ]));
+
+        assert_eq!(r.overall.duplicate_columns, ["duplicate\nname"]);
+        assert_eq!(r.overall.constant_columns, ["constant\rname", "plain"]);
+
+        let md = r.to_markdown();
+        assert!(md.contains("\n- Duplicate columns: duplicate name\n"));
+        assert!(md.contains("\n- Constant columns: constant name, plain\n"));
+        assert!(!md.contains('\r'));
     }
 
     #[test]

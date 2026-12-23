@@ -6,12 +6,15 @@
 
 use super::statistics::RunningStdDev;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present, with_generated_names};
+use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
+use super::{OutputNamePlanner, column_names, ensure_new_column};
+
 /// Expanding window function to apply.
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExpandingFn {
     /// Expanding mean over all rows seen so far.
     Mean,
@@ -42,11 +45,15 @@ pub enum ExpandingFn {
 /// the mean/sum/std accumulators (subsequent outputs stay `NaN`) and are
 /// ignored by the min/max accumulators (`f64::min`/`f64::max`), matching the
 /// behavior of [`RollingAggregator`](crate::time_series::rolling::RollingAggregator).
+/// After a `±Inf` value, the mean and sum stay `±Inf` (`NaN` once both signs
+/// have been seen) and the standard deviation is `NaN`, as polars' rolling
+/// mean and standard deviation over the whole prefix report.
 ///
-/// New `Float64` columns named `{column}_expanding_{function}` are appended.
-/// If a column with a generated name already exists in the input, it is
-/// replaced (polars `with_column` semantics); otherwise existing columns
-/// pass through unchanged. Configured columns must be `Float64`; this is
+/// New `Float64` columns named `{column}_expanding_{function}` are appended,
+/// and existing columns pass through unchanged. `fit`, `transform` and
+/// `feature_names_out` return [`Error::InvalidInput`] when a generated name
+/// already exists (an input column, or a column configured twice), instead of
+/// overwriting that column. Configured columns must be `Float64`; this is
 /// validated at fit time.
 ///
 /// # Example
@@ -66,6 +73,7 @@ pub enum ExpandingFn {
 /// assert_eq!(expanded.column("value_expanding_mean").unwrap().f64().unwrap().get(4), Some(3.0));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExpandingAggregator {
     fitted: bool,
     columns: Vec<String>,
@@ -119,7 +127,12 @@ impl ExpandingAggregator {
                     ExpandingFn::Mean => {
                         let delta = x - mean;
                         let count = seen as f64;
-                        mean = if delta.is_infinite() && x.is_finite() && mean.is_finite() {
+                        mean = if mean.is_infinite() {
+                            // An infinite mean stays put, as `Sum` does: `x - mean` would turn
+                            // the next finite value into inf - inf = NaN. The opposite
+                            // infinity or a NaN still gives NaN.
+                            mean + x
+                        } else if delta.is_infinite() && x.is_finite() && mean.is_finite() {
                             // The weighted terms fit even when the difference overflows.
                             mean / (count / (count - 1.0)) + x / count
                         } else {
@@ -152,6 +165,30 @@ impl ExpandingAggregator {
 impl Default for ExpandingAggregator {
     fn default() -> Self {
         Self::new(&[], ExpandingFn::Mean)
+    }
+}
+
+impl ExpandingAggregator {
+    /// The input columns plus each generated column, in `transform` order.
+    /// A generated name that already exists is an error.
+    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
+        // `transform` snapshots each source from the immutable input frame.
+        let mut plan = OutputNamePlanner::new(input_columns, "ExpandingAggregator", phase);
+        for col in &self.columns {
+            plan.require(col)?;
+        }
+        let fn_name = match self.function {
+            ExpandingFn::Mean => "mean",
+            ExpandingFn::Sum => "sum",
+            ExpandingFn::Min => "min",
+            ExpandingFn::Max => "max",
+            ExpandingFn::Std => "std",
+        };
+        for col in &self.columns {
+            let generated = format!("{col}_expanding_{fn_name}");
+            plan.push_generated(generated)?;
+        }
+        Ok(plan.into_names())
     }
 }
 
@@ -191,6 +228,7 @@ impl Fit<DataFrame> for ExpandingAggregator {
                 )));
             }
         }
+        self.output_names(&column_names(&x), "fit")?;
         self.fitted = true;
         Ok(())
     }
@@ -206,10 +244,8 @@ impl Transform<DataFrame> for ExpandingAggregator {
         let mut out = x.clone();
 
         for col in &self.columns {
-            // Snapshot each source from the immutable input `x`, not the
-            // growing output `out`: a generated name can collide with a
-            // configured column (e.g. `"x"` and `"x_expanding_mean"`), and
-            // reading from `out` would then aggregate the derived values.
+            // Read each source from the input `x`, not the growing output
+            // `out`, so a source column is never a derived one.
             let s = x
                 .column(col.as_str())
                 .map_err(|e| {
@@ -227,8 +263,9 @@ impl Transform<DataFrame> for ExpandingAggregator {
                 ExpandingFn::Max => "max",
                 ExpandingFn::Std => "std",
             };
-            let expanded = self.expanding_series(&s)?;
             let expanded_name = format!("{}_expanding_{}", col, fn_name);
+            ensure_new_column(&out, &expanded_name, "ExpandingAggregator")?;
+            let expanded = self.expanding_series(&s)?;
             out.with_column(expanded.with_name(expanded_name.as_str().into()).into())
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
@@ -241,20 +278,7 @@ impl FeatureNamesOut for ExpandingAggregator {
     /// The input columns plus `{column}_expanding_{function}`.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "ExpandingAggregator")?;
-        // `transform` snapshots each source from the immutable input frame.
-        ensure_required_present(input_columns, &self.columns, "ExpandingAggregator")?;
-        let fn_name = match self.function {
-            ExpandingFn::Mean => "mean",
-            ExpandingFn::Sum => "sum",
-            ExpandingFn::Min => "min",
-            ExpandingFn::Max => "max",
-            ExpandingFn::Std => "std",
-        };
-        let generated = self
-            .columns
-            .iter()
-            .map(|col| format!("{col}_expanding_{fn_name}"));
-        Ok(with_generated_names(input_columns, generated))
+        self.output_names(input_columns, "feature_names_out")
     }
 }
 
@@ -583,14 +607,22 @@ mod tests {
     }
 
     #[test]
-    fn test_generated_name_collision_uses_original_input() {
-        // Configured column names can coincide with generated names: with
-        // `["x", "x_expanding_mean"]`, processing "x" first appends
-        // `x_expanding_mean` (replacing the input column of that name). The
-        // second configured column must then aggregate the ORIGINAL
-        // `x_expanding_mean` input values, not the values just derived from
-        // "x" — reading sources from the growing output frame would yield
-        // [1, 1.25, 1.5] here instead of [10, 15, 20].
+    fn output_names_requires_sources_in_the_original_input() {
+        let e = ExpandingAggregator::new(&["x", "x_expanding_mean"], ExpandingFn::Mean);
+        let error = e
+            .output_names(&["x".into()], "feature_names_out")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidInput(message) if message.contains("column 'x_expanding_mean' not found")
+        ));
+    }
+
+    /// #592: a configured column whose generated name already exists (here
+    /// `x_expanding_mean`, both an input column and the output for "x") is
+    /// rejected instead of overwriting the caller's column.
+    #[test]
+    fn test_generated_name_collision_is_rejected() {
         let a = Column::from(Series::new("x".into(), &[1.0_f64, 2.0, 3.0]));
         let b = Column::from(Series::new(
             "x_expanding_mean".into(),
@@ -598,22 +630,16 @@ mod tests {
         ));
         let df = DataFrame::new(3, vec![a, b]).unwrap();
         let mut e = ExpandingAggregator::new(&["x", "x_expanding_mean"], ExpandingFn::Mean);
-        e.fit(df.clone()).unwrap();
-        let result = e.transform(df).unwrap();
-
-        let derived = result.column("x_expanding_mean").unwrap().f64().unwrap();
-        assert_relative_eq!(derived.get(0).unwrap(), 1.0, epsilon = 1e-9);
-        assert_relative_eq!(derived.get(1).unwrap(), 1.5, epsilon = 1e-9);
-        assert_relative_eq!(derived.get(2).unwrap(), 2.0, epsilon = 1e-9);
-
-        let from_original = result
-            .column("x_expanding_mean_expanding_mean")
-            .unwrap()
-            .f64()
-            .unwrap();
-        assert_relative_eq!(from_original.get(0).unwrap(), 10.0, epsilon = 1e-9);
-        assert_relative_eq!(from_original.get(1).unwrap(), 15.0, epsilon = 1e-9);
-        assert_relative_eq!(from_original.get(2).unwrap(), 20.0, epsilon = 1e-9);
+        let err = e.fit(df).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(m)
+                if m.contains("generated column 'x_expanding_mean' collides")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            e.feature_names_out(&["x".into()]).unwrap_err(),
+            Error::NotFitted(_)
+        ));
     }
 
     fn run_on_nulled(vals: &[Option<f64>], function: ExpandingFn) -> DataFrame {
@@ -712,5 +738,36 @@ mod tests {
         assert_relative_eq!(expanded.get(0).unwrap(), 1.0, epsilon = 1e-9);
         assert!(expanded.get(1).unwrap().is_nan());
         assert!(expanded.get(2).unwrap().is_nan());
+    }
+
+    #[test]
+    fn test_infinite_mean_stays_infinite_after_finite_values() {
+        // Issue #315: the next finite value used to give inf - inf = NaN for every later row.
+        let mean = |vals: &[f64]| -> Vec<f64> {
+            let vals: Vec<Option<f64>> = vals.iter().copied().map(Some).collect();
+            let out = run_on_nulled(&vals, ExpandingFn::Mean);
+            let col = out
+                .column("x_expanding_mean")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .clone();
+            col.into_no_null_iter().collect()
+        };
+        let inf = f64::INFINITY;
+        assert_eq!(mean(&[1.0, inf, 3.0, 4.0]), [1.0, inf, inf, inf]);
+        assert_eq!(mean(&[1.0, -inf, 3.0]), [1.0, -inf, -inf]);
+        assert_eq!(mean(&[inf, 2.0, inf]), [inf, inf, inf]);
+        // Opposite infinities have no mean, and stay NaN afterwards, as before.
+        let mixed = mean(&[1.0, inf, -inf, 2.0]);
+        assert_eq!(&mixed[..2], &[1.0, inf]);
+        assert!(mixed[2].is_nan() && mixed[3].is_nan());
+        // `Sum` agrees on the sign of the infinity.
+        let vals = [Some(1.0), Some(inf), Some(3.0)];
+        let out = run_on_nulled(&vals, ExpandingFn::Sum);
+        assert_eq!(
+            out.column("x_expanding_sum").unwrap().f64().unwrap().get(2),
+            Some(inf)
+        );
     }
 }

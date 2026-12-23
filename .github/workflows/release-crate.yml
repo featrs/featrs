@@ -61,7 +61,7 @@ jobs:
       - name: Verify tag matches Cargo.toml
         run: |
           set -euo pipefail
-          manifest_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          manifest_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "featrs") | .version')
           if [ "$manifest_version" != "$VERSION" ]; then
             echo "Tag is $VERSION but Cargo.toml is $manifest_version" >&2
             exit 1
@@ -108,7 +108,7 @@ jobs:
           fi
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ inputs.tag }}
           name: ${{ inputs.nightly && format('{0} (nightly)', inputs.tag) || inputs.tag }}

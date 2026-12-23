@@ -11,11 +11,12 @@ use crate::preprocessing::text::count_vectorizer::{CountVectorizer, Tokenizer};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::DEFAULT_MAX_OUTPUT_CELLS;
+use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS};
 use polars::prelude::*;
 
 /// How a term's raw count is turned into its term frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TfWeighting {
     /// The raw term count.
     RawCount,
@@ -37,6 +38,7 @@ pub enum TfWeighting {
 /// How a term's inverse document frequency is derived from its document
 /// frequency `df` and the number of documents seen at fit time, `N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum IDFWeighting {
     /// `ln(N / df)`.
     Unsmoothed,
@@ -50,6 +52,7 @@ pub enum IDFWeighting {
 
 /// How each output row is scaled after the TF-IDF weights are applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NormMethod {
     /// No scaling; the weights are emitted as they are.
     None,
@@ -104,6 +107,7 @@ pub enum NormMethod {
 /// `fit` and `transform` both build the dense count matrix of their input, so
 /// both reject one larger than [`max_output_cells`](Self::max_output_cells)
 /// with [`Error::InvalidInput`] before allocating it.
+/// Candidate enumeration is also bounded by [`max_ngram_work`](Self::max_ngram_work).
 ///
 /// # Example
 ///
@@ -133,6 +137,7 @@ pub enum NormMethod {
 /// assert_eq!(tfidf.height(), 3);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TFIDFVectorizer {
     fitted: bool,
     column: Option<String>,
@@ -155,6 +160,8 @@ pub struct TFIDFVectorizer {
     count_vectorizer: Option<CountVectorizer>,
     /// Per-term inverse document frequency, in vocabulary-index order.
     idf: Option<Vec<f64>>,
+    #[cfg_attr(feature = "serde", serde(default = "super::default_max_ngram_work"))]
+    max_ngram_work: usize,
 }
 
 impl TFIDFVectorizer {
@@ -271,6 +278,20 @@ impl TFIDFVectorizer {
         self
     }
 
+    /// Limit the UTF-8 bytes of candidate terms per document in each pass
+    /// (default [`DEFAULT_MAX_NGRAM_WORK`]).
+    ///
+    /// Fit runs a vocabulary pass and a count pass, each with this limit.
+    /// Transform runs only the count pass. See [`CountVectorizer::max_ngram_work`]
+    /// for what is counted.
+    ///
+    /// Calling this after `fit` discards the fitted vocabulary and weights.
+    pub fn max_ngram_work(mut self, n: usize) -> Self {
+        self.max_ngram_work = n;
+        self.reset();
+        self
+    }
+
     /// Discard the learned vocabulary and inverse document frequencies.
     ///
     /// Every configuration change invalidates what was learned from the old
@@ -291,7 +312,8 @@ impl TFIDFVectorizer {
             .min_df(self.min_df)
             .max_df(self.max_df)
             .lowercase(self.lowercase)
-            .max_output_cells(self.max_output_cells);
+            .max_output_cells(self.max_output_cells)
+            .max_ngram_work(self.max_ngram_work);
         if let Some(max) = self.max_features {
             vectorizer = vectorizer.max_features(max);
         }
@@ -324,6 +346,7 @@ impl Default for TFIDFVectorizer {
             max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             count_vectorizer: None,
             idf: None,
+            max_ngram_work: DEFAULT_MAX_NGRAM_WORK,
         }
     }
 }
@@ -1292,6 +1315,46 @@ mod tests {
             .to_string();
         assert!(err.contains("TFIDFVectorizer.feature_names_out"), "{err}");
         assert!(err.contains(&format!("'{column}'")), "{err}");
+    }
+
+    #[test]
+    fn test_ngram_work_limit_reaches_fit_and_transform() {
+        let train = make_df(&["a b"]);
+        let mut v = TFIDFVectorizer::new()
+            .column("text")
+            .ngram_range(1, 2)
+            .max_ngram_work(5);
+        v.fit(train.clone()).unwrap();
+        assert_eq!(v.transform(train.clone()).unwrap().width(), 3);
+
+        let mut v = v.max_ngram_work(6);
+        assert!(matches!(
+            v.transform(train.clone()),
+            Err(Error::NotFitted(_))
+        ));
+        v.fit(train).unwrap();
+        let oversized = make_df(&["a é"]);
+        for err in [
+            v.transform(oversized.clone()).unwrap_err(),
+            v.fit(oversized).unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+            assert!(
+                err.to_string().contains("TFIDFVectorizer: candidate terms"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ngram_work_is_per_document() {
+        let data = make_df(&["word"; 1_000]);
+        let mut v = TFIDFVectorizer::new().column("text").max_ngram_work(3_999);
+        v.fit(data.clone()).unwrap();
+        assert_eq!(
+            values(&v.transform(data).unwrap(), "word"),
+            vec![1.0; 1_000]
+        );
     }
 
     /// #392: `fit` builds the dense count matrix of its input, so it rejects

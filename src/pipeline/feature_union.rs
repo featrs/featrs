@@ -41,10 +41,10 @@ use std::collections::{HashMap, HashSet};
 /// # Validation
 ///
 /// `fit` rejects a frame with 0 rows or 0 columns with
-/// [`Error::InvalidInput`], matching `ColumnTransformer`. A successful fit
-/// freezes the input column names; `transform` and `feature_names_out` reject
-/// missing, unexpected, or reordered columns. `transform` does not check the input row
-/// count; each transformer output must keep the input height.
+/// [`Error::InvalidInput`], matching `ColumnTransformer`, and `transform`
+/// rejects a frame with 0 rows the same way. A successful fit freezes the input
+/// column names; `transform` and `feature_names_out` reject missing, unexpected,
+/// or reordered columns. Each transformer output must keep the input height.
 ///
 /// # Example
 ///
@@ -172,10 +172,10 @@ impl FeatureUnion {
 impl Default for FeatureUnion {
     /// Create an empty union with no transformers.
     ///
-    /// An empty union is not usable: [`Fit::fit`] rejects it as invalid input
-    /// and [`Transform::transform`] reports that no output columns were
-    /// produced. Prefer [`FeatureUnion::new`], which rejects the empty case up
-    /// front.
+    /// [`Fit::fit`] returns [`Error::InvalidInput`] for an empty union.
+    /// The union remains unfitted, so [`Transform::transform`] returns
+    /// [`Error::NotFitted`]. Prefer [`FeatureUnion::new`], which rejects
+    /// the empty case up front.
     fn default() -> Self {
         Self {
             transformers: Vec::new(),
@@ -250,6 +250,7 @@ impl Transform<DataFrame> for FeatureUnion {
                     .into(),
             ));
         }
+        ensure_non_empty_rows(&x, "FeatureUnion.transform")?;
         let input_columns = x
             .get_column_names()
             .iter()
@@ -636,6 +637,25 @@ mod tests {
         match err {
             Error::InvalidInput(msg) => assert!(
                 msg.starts_with("FeatureUnion.fit received a DataFrame with 0 rows"),
+                "got {msg}"
+            ),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_feature_union_transform_rejects_zero_row_frame() {
+        let mut union = FeatureUnion::new(vec![(
+            "scale".into(),
+            Box::new(StandardScaler::new()) as Box<dyn DataFrameTransformer>,
+        )])
+        .unwrap();
+        let df = make_test_df();
+        union.fit(df.clone()).unwrap();
+        let err = union.transform(df.head(Some(0))).unwrap_err();
+        match err {
+            Error::InvalidInput(msg) => assert!(
+                msg.starts_with("FeatureUnion.transform received a DataFrame with 0 rows"),
                 "got {msg}"
             ),
             other => panic!("expected InvalidInput, got {other:?}"),

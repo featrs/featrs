@@ -6,11 +6,13 @@
 
 use polars::prelude::*;
 
+use crate::streaming::online_stats::PerColumnOnlineStatistics;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{replace_f64_column, replace_f64_column_finite, require_f64_columns};
 
 /// Scale features by their maximum absolute value into `[-1, 1]`.
 ///
@@ -46,10 +48,14 @@ use crate::util::{replace_f64_column, require_f64_columns};
 /// assert_eq!(scaled.height(), 2);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MaxAbsScaler {
     fitted: bool,
     max_abs: Option<Vec<f64>>,
     column_names: Option<Vec<String>>,
+    /// Running statistics of a batched fit ([`FitPartial`]).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    partial: Option<PerColumnOnlineStatistics>,
 }
 
 impl MaxAbsScaler {
@@ -62,7 +68,25 @@ impl MaxAbsScaler {
             fitted: false,
             max_abs: None,
             column_names: None,
+            partial: None,
         }
+    }
+
+    /// Validate a column's largest finite absolute value (`None` when it has
+    /// no non-null, finite value). `fit` and `finalize_fit` share it.
+    fn checked_max_abs(name: &str, max_abs: Option<f64>) -> Result<f64> {
+        let Some(max_abs) = max_abs else {
+            return Err(Error::Computation(format!(
+                "MaxAbsScaler: column '{name}' has no non-null, finite values. \
+                 Cannot scale an all-null or all-NaN column. Impute first or drop the column."
+            )));
+        };
+        if !max_abs.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "MaxAbsScaler: column '{name}' max absolute value is not finite."
+            )));
+        }
+        Ok(max_abs)
     }
 }
 
@@ -80,6 +104,7 @@ impl Fit<DataFrame> for MaxAbsScaler {
         self.fitted = false;
         self.max_abs = None;
         self.column_names = None;
+        self.partial = None;
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -105,29 +130,71 @@ impl Fit<DataFrame> for MaxAbsScaler {
             })?;
             // Non-null, finite values only: NaN and ±Inf must not poison the
             // learned maximum (NaN-checked aggregation, cf. issue #35).
-            let vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
-
-            if vals.is_empty() {
-                return Err(Error::Computation(format!(
-                    "MaxAbsScaler: column '{name}' has no non-null, finite values. \
-                     Cannot scale an all-null or all-NaN column. Impute first or drop the column."
-                )));
-            }
-
-            let col_max_abs = vals.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
-            if !col_max_abs.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "MaxAbsScaler: column '{name}' max absolute value is not finite."
-                )));
-            }
-
-            max_abs.push(col_max_abs);
+            let col_max_abs = ca
+                .iter()
+                .flatten()
+                .filter(|v| v.is_finite())
+                .map(f64::abs)
+                .reduce(f64::max);
+            max_abs.push(Self::checked_max_abs(name, col_max_abs)?);
         }
 
         self.max_abs = Some(max_abs);
         self.column_names = Some(col_names);
         self.fitted = true;
         Ok(())
+    }
+}
+
+/// Batched fit: the largest absolute value over every batch equals that of
+/// the concatenated batches exactly, so the parameters match `fit` bit for
+/// bit.
+impl FitPartial<DataFrame> for MaxAbsScaler {
+    fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        if x.height() == 0 {
+            return Ok(());
+        }
+        self.partial
+            .get_or_insert_with(PerColumnOnlineStatistics::new)
+            .add_batch(&x, "MaxAbsScaler.partial_fit")?;
+        self.fitted = false;
+        self.max_abs = None;
+        self.column_names = None;
+        Ok(())
+    }
+
+    fn finalize_fit(&mut self) -> Result<()> {
+        self.fitted = false;
+        self.max_abs = None;
+        self.column_names = None;
+        let stats = self
+            .partial
+            .as_ref()
+            .filter(|stats| stats.is_started())
+            .ok_or_else(|| {
+                Error::InvalidInput(
+                    "MaxAbsScaler.finalize_fit: no batch with rows was passed to partial_fit."
+                        .into(),
+                )
+            })?;
+        let mut names = Vec::new();
+        let mut max_abs = Vec::new();
+        for (name, col) in stats.iter() {
+            let col_max_abs = (col.count() > 0).then(|| col.min().abs().max(col.max().abs()));
+            max_abs.push(Self::checked_max_abs(name, col_max_abs)?);
+            names.push(name.to_owned());
+        }
+        self.max_abs = Some(max_abs);
+        self.column_names = Some(names);
+        self.fitted = true;
+        Ok(())
+    }
+
+    fn reset_partial_fit(&mut self) {
+        self.fitted = false;
+        self.max_abs = None;
+        self.column_names = None;
+        self.partial = None;
     }
 }
 
@@ -159,7 +226,7 @@ impl Transform<DataFrame> for MaxAbsScaler {
 
         let mut out = x.clone();
         for (name, scale) in names.iter().zip(max_abs) {
-            replace_f64_column(&mut out, name, "MaxAbsScaler", "transform", |v| {
+            replace_f64_column_finite(&mut out, name, "MaxAbsScaler", "transform", |v| {
                 if *scale == 0.0 {
                     // All-zero column at fit time: division by zero is
                     // undefined, so the value is passed through unchanged.

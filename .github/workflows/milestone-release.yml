@@ -46,7 +46,7 @@ jobs:
           toolchain: stable
 
       - name: Install cargo-edit
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-edit
 
@@ -108,7 +108,7 @@ jobs:
             https://crates.io/api/v1/crates/featrs \
             | jq -r '.crate.max_stable_version // .crate.max_version')
           current=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[0].version')
+            | jq -r '.packages[] | select(.name == "featrs") | .version')
 
           if [ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -n1)" != "$version" ]; then
             echo "Milestone $version is older than the published version $latest; skipping."
@@ -213,7 +213,8 @@ jobs:
           LTS: ${{ steps.meta.outputs.lts }}
         run: |
           set -euo pipefail
-          cargo set-version "$VERSION"
+          # -p: the workspace also holds the Python bindings, versioned separately.
+          cargo set-version -p featrs "$VERSION"
 
           python3 - <<'PY'
           import datetime

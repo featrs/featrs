@@ -21,8 +21,9 @@
 //! # Division by zero
 //!
 //! Each ratio is computed as `col_i / (col_j + epsilon)` with
-//! `epsilon = 1e-12` by default, so an exact-zero divisor yields a very
-//! large but finite value instead of `NaN`/`Inf`. Setting
+//! `epsilon = 1e-12` by default, so an exact-zero divisor yields a large
+//! finite value instead of `NaN`/`Inf`, as long as the quotient fits in an
+//! `f64`. Setting
 //! [`epsilon(0.0)`](RatioFeatures::epsilon) disables the floor: divisions
 //! by zero then produce `±Inf`/`NaN` per IEEE-754 semantics. The floor
 //! slightly biases ratios whose divisor is very small.
@@ -31,6 +32,8 @@
 //! (`col_j + copysign(epsilon, col_j)`), so divisors in `(-epsilon, 0)`
 //! stay negative and ratios keep their correct sign, and the floor can
 //! never be cancelled by a divisor of exactly `-epsilon`.
+//! If finite inputs yield an overflowing quotient with a nonzero adjusted
+//! divisor, `transform` returns [`Error::Computation`] naming the ratio column.
 //!
 //! # Null and `NaN` propagation
 //!
@@ -46,16 +49,18 @@
 //! columns before fitting. [`transform`](Transform::transform) also checks
 //! for collisions against the input it receives.
 
+use std::collections::BTreeSet;
+
 use polars::prelude::*;
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, pair_count,
-    require_f64_columns, series_div,
+    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, require_f64_columns,
+    series_div,
 };
 
 /// Suffix inserted between the two source column names to form a ratio
@@ -73,6 +78,11 @@ const NAME_SEP: &str = "_div_";
 /// reciprocals). `fit`, `transform` and `feature_names_out` reject more than
 /// [`max_terms`](RatioFeatures::max_terms) of them with
 /// [`Error::InvalidInput`] before any is generated.
+///
+/// These operations also reject generated names totaling more than 256 MiB
+/// of UTF-8 text before formatting them.
+/// Intermediate copies and collection overhead can raise peak memory use
+/// above this limit.
 ///
 /// # Example
 ///
@@ -94,6 +104,7 @@ const NAME_SEP: &str = "_div_";
 /// assert!((v - 4.0).abs() < 1e-9);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RatioFeatures {
     fitted: bool,
     /// User-configured columns; empty means auto-discover all `Float64`
@@ -131,8 +142,17 @@ impl RatioFeatures {
     ///
     /// Each column must exist in the frame passed to `fit` and have dtype
     /// `Float64`; otherwise `fit` returns [`Error::InvalidInput`].
+    ///
+    /// Changing the selection after `fit` clears the fitted state, so the
+    /// transformer must be refit before `transform` or `feature_names_out`.
+    /// A selection with the same columns in a different order, or with
+    /// duplicates, resolves to the same fitted set and keeps the fit.
     pub fn columns(mut self, cols: &[&str]) -> Self {
-        self.columns = cols.iter().map(|s| s.to_string()).collect();
+        let current: BTreeSet<_> = self.columns.iter().map(String::as_str).collect();
+        if current != cols.iter().copied().collect() {
+            self.columns = cols.iter().map(|&name| name.to_owned()).collect();
+            self.reset_fit();
+        }
         self
     }
 
@@ -141,17 +161,24 @@ impl RatioFeatures {
     /// Default: `false` — only `a / b` for pairs `(i, j)` with `i < j` in
     /// lexicographic column order. When `true`, `b / a` is emitted
     /// immediately after each `a / b`.
+    ///
+    /// Changing this after `fit` clears the fitted state, so the transformer
+    /// must be refit before `transform` or `feature_names_out`.
     pub fn include_reciprocal(mut self, b: bool) -> Self {
-        self.include_reciprocal = b;
+        if self.include_reciprocal != b {
+            self.include_reciprocal = b;
+            self.reset_fit();
+        }
         self
     }
 
     /// Set the additive floor added to the divisor before dividing.
     ///
     /// Default: `1e-12`. Each ratio is `col_i / (col_j + epsilon)`, so an
-    /// exact-zero divisor yields a very large but finite value instead of
-    /// `NaN`/`Inf`. Set `0.0` to disable the floor: divisions by zero then
-    /// produce `±Inf`/`NaN` per IEEE-754 semantics.
+    /// exact-zero divisor yields a large finite value instead of `NaN`/`Inf`,
+    /// as long as the quotient fits in an `f64`. Set `0.0` to disable the
+    /// floor: divisions by zero then produce `±Inf`/`NaN` per IEEE-754
+    /// semantics.
     ///
     /// The floor is sign-aware (applied as `copysign(epsilon, col_j)`), so
     /// small negative divisors keep their sign instead of being flipped
@@ -159,8 +186,14 @@ impl RatioFeatures {
     ///
     /// `epsilon` must be finite and non-negative; anything else makes
     /// [`fit`](Fit::fit) return [`Error::InvalidInput`].
+    ///
+    /// Changing this after `fit` clears the fitted state, so the transformer
+    /// must be refit before `transform` or `feature_names_out`.
     pub fn epsilon(mut self, e: f64) -> Self {
-        self.epsilon = e;
+        if self.epsilon != e {
+            self.epsilon = e;
+            self.reset_fit();
+        }
         self
     }
 
@@ -175,12 +208,20 @@ impl RatioFeatures {
         self
     }
 
-    /// Reject `n` columns whose ratios exceed the `max_terms` budget.
-    fn check_term_budget(&self, n: usize) -> Result<()> {
-        let factor = if self.include_reciprocal { 2 } else { 1 };
-        check_term_count(
+    /// Discard the column plan from the previous fit.
+    fn reset_fit(&mut self) {
+        self.fitted = false;
+        self.fitted_columns.clear();
+    }
+
+    /// Check both budgets before formatting any ratio name.
+    fn check_budgets(&self, columns: &[String]) -> Result<()> {
+        check_pair_budgets(
             "RatioFeatures",
-            pair_count(n, false).and_then(|pairs| pairs.checked_mul(factor)),
+            columns,
+            NAME_SEP,
+            false,
+            if self.include_reciprocal { 2 } else { 1 },
             self.max_terms,
         )
     }
@@ -219,8 +260,7 @@ impl Fit<DataFrame> for RatioFeatures {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         // Reset state first so a failed re-fit cannot leave stale columns
         // behind that `transform` would otherwise use.
-        self.fitted = false;
-        self.fitted_columns = Vec::new();
+        self.reset_fit();
 
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
@@ -261,7 +301,7 @@ impl Fit<DataFrame> for RatioFeatures {
         let mut fitted = resolved;
         fitted.sort();
         fitted.dedup();
-        self.check_term_budget(fitted.len())?;
+        self.check_budgets(&fitted)?;
         check_generated_name_collisions(
             &x,
             self.named_pairs(&fitted).map(|(_, _, name)| name),
@@ -300,12 +340,10 @@ impl Transform<DataFrame> for RatioFeatures {
             })?;
         }
 
-        let n = self.fitted_columns.len();
-        if n < 2 {
-            // Fewer than two columns → no pairs → pass-through.
+        self.check_budgets(&self.fitted_columns)?;
+        if self.fitted_columns.len() == 1 {
             return Ok(out);
         }
-        self.check_term_budget(n)?;
 
         check_generated_name_collisions(
             &out,
@@ -336,7 +374,7 @@ impl Transform<DataFrame> for RatioFeatures {
                 })?
                 .as_materialized_series();
 
-            let mut ratio = series_div(s_i, s_j, self.epsilon, who)?;
+            let mut ratio = series_div(s_i, s_j, self.epsilon, who, &out_name)?;
             ratio.rename(out_name.as_str().into());
 
             out.with_column(ratio.into())
@@ -352,19 +390,19 @@ impl FeatureNamesOut for RatioFeatures {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "RatioFeatures")?;
         ensure_required_present(input_columns, &self.fitted_columns, "RatioFeatures")?;
-        self.check_term_budget(self.fitted_columns.len())?;
+        self.check_budgets(&self.fitted_columns)?;
         let generated: Vec<String> = self
             .named_pairs(&self.fitted_columns)
             .map(|(_, _, name)| name)
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "RatioFeatures")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "RatioFeatures")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::FitTransform;
     use approx::assert_relative_eq;
 
     fn make_two_col_df() -> DataFrame {
@@ -382,6 +420,46 @@ mod tests {
 
     fn ratio_values(df: &DataFrame, name: &str) -> Vec<Option<f64>> {
         df.column(name).unwrap().f64().unwrap().iter().collect()
+    }
+
+    #[test]
+    fn rejects_excessive_generated_name_bytes() {
+        crate::util::assert_generated_name_budget(RatioFeatures::default(), |model, names| {
+            model.fitted = true;
+            model.fitted_columns = names;
+        });
+    }
+
+    #[test]
+    fn rejects_overflow_from_finite_ratio_inputs() {
+        let df = df!("a" => [1e300, 1.0], "b" => [1e-300, 1.0]).unwrap();
+        for epsilon in [0.0, 1e-12] {
+            let err = RatioFeatures::new()
+                .epsilon(epsilon)
+                .fit_transform(df.clone())
+                .unwrap_err();
+            let Error::Computation(message) = err else {
+                panic!("expected a computation error, got {err:?}");
+            };
+            assert!(message.contains("a_div_b"), "{message}");
+            assert!(message.contains("overflow"), "{message}");
+        }
+    }
+
+    #[test]
+    fn rejects_overflow_in_the_reciprocal_and_keeps_the_fit() {
+        let mut features = RatioFeatures::new().include_reciprocal(true);
+        let finite = make_two_col_df();
+        features.fit(finite.clone()).unwrap();
+
+        let df = df!("a" => [1e-300], "b" => [-1e300]).unwrap();
+        let err = features.transform(df).unwrap_err();
+        let Error::Computation(message) = err else {
+            panic!("expected a computation error, got {err:?}");
+        };
+        assert!(message.contains("b_div_a"), "{message}");
+        assert!(message.contains("overflow"), "{message}");
+        assert!(features.transform(finite).is_ok());
     }
 
     #[test]
@@ -520,6 +598,65 @@ mod tests {
         assert_relative_eq!(vals[0].unwrap(), 1.0, epsilon = 1e-9);
         assert_relative_eq!(vals[1].unwrap(), 1.0, epsilon = 1e-9);
         assert_relative_eq!(vals[2].unwrap(), 1.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_ratio_large_values_preserve_ratio() {
+        // Regression for issue #500: when divisor + epsilon overflows to inf,
+        // the ratio should still be computed from finite operands.
+        for v in [1.0_f64, 1e308] {
+            let a = Column::from(Series::new("a".into(), &[v]));
+            let b = Column::from(Series::new("b".into(), &[v]));
+            let df = DataFrame::new(1, vec![a, b]).unwrap();
+
+            let mut rf = RatioFeatures::new().epsilon(v);
+            rf.fit(df.clone()).unwrap();
+            let out = rf.transform(df).unwrap();
+
+            let val = out.column("a_div_b").unwrap().f64().unwrap().get(0);
+            assert_relative_eq!(val.unwrap(), 0.5, epsilon = 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_ratio_large_negative_divisor_preserves_sign() {
+        // Regression for issue #500: sign-aware epsilon must keep negative divisors.
+        let a = Column::from(Series::new("a".into(), &[1e308_f64]));
+        let b = Column::from(Series::new("b".into(), &[-1e308_f64]));
+        let df = DataFrame::new(1, vec![a, b]).unwrap();
+
+        let mut rf = RatioFeatures::new().epsilon(1e308);
+        rf.fit(df.clone()).unwrap();
+        let out = rf.transform(df).unwrap();
+
+        let val = out
+            .column("a_div_b")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_relative_eq!(val, -0.5, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn test_ratio_epsilon_zero_large_values_preserves_zero_epsilon_behavior() {
+        let a = Column::from(Series::new("a".into(), &[1e308_f64]));
+        let b = Column::from(Series::new("b".into(), &[1e308_f64]));
+        let df = DataFrame::new(1, vec![a, b]).unwrap();
+
+        let mut rf = RatioFeatures::new().epsilon(0.0);
+        rf.fit(df.clone()).unwrap();
+        let out = rf.transform(df).unwrap();
+
+        let val = out
+            .column("a_div_b")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_relative_eq!(val, 1.0, epsilon = 1e-12);
     }
 
     #[test]
@@ -944,20 +1081,97 @@ mod tests {
         );
     }
 
-    /// #391: `include_reciprocal` can change after `fit`, so `transform` and
+    /// #391: `max_terms` can change after `fit`, so `transform` and
     /// `feature_names_out` check the budget again.
     #[test]
     fn test_transform_rejects_ratios_over_max_terms_after_fit() {
         let df = make_three_col_df();
-        let mut rf = RatioFeatures::new().max_terms(3);
+        let mut rf = RatioFeatures::new().include_reciprocal(true);
         rf.fit(df.clone()).unwrap();
-        let rf = rf.include_reciprocal(true);
+        let rf = rf.max_terms(5);
         let err = rf.transform(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err}");
         assert!(err.to_string().contains("6 terms"), "{err}");
-        let names: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let names = ["a", "b", "c"].map(String::from);
         let err = rf.feature_names_out(&names).unwrap_err();
         assert!(err.to_string().contains("6 terms"), "{err}");
+    }
+
+    /// #281, #296: changing `columns`, `epsilon` or `include_reciprocal` after
+    /// `fit` must clear the fitted state for both `transform` and
+    /// `feature_names_out`, and a refit must apply the new configuration.
+    #[test]
+    fn test_ratio_reconfiguration_clears_fitted_state_and_allows_refit() {
+        let df = make_three_col_df();
+        let names: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+
+        type Reconfig = fn(RatioFeatures) -> RatioFeatures;
+        let reconfigs: [Reconfig; 3] = [
+            |rf| rf.columns(&["a", "b"]),
+            |rf| rf.epsilon(0.0),
+            |rf| rf.include_reciprocal(true),
+        ];
+
+        for reconfig in reconfigs {
+            let mut rf = RatioFeatures::new();
+            rf.fit(df.clone()).unwrap();
+
+            let mut rf = reconfig(rf);
+            let err = rf.transform(df.clone()).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+            let err = rf.feature_names_out(&names).unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)), "{err}");
+
+            rf.fit(df.clone()).unwrap();
+            let mut fresh = reconfig(RatioFeatures::new());
+            fresh.fit(df.clone()).unwrap();
+            assert!(
+                rf.transform(df.clone())
+                    .unwrap()
+                    .equals(&fresh.transform(df.clone()).unwrap())
+            );
+            assert_eq!(
+                rf.feature_names_out(&names).unwrap(),
+                fresh.feature_names_out(&names).unwrap()
+            );
+        }
+    }
+
+    /// Repeating an equivalent configuration is a no-op, so it must not force
+    /// a refit. `fit` sorts and dedupes the column selection, making order and
+    /// duplicates irrelevant.
+    #[test]
+    fn test_ratio_reconfiguration_noop_preserves_fitted_state() {
+        let df = make_three_col_df();
+        let names = ["a", "b", "c"].map(String::from);
+
+        let mut rf = RatioFeatures::new().columns(&["a", "b"]);
+        rf.fit(df.clone()).unwrap();
+        let expected_df = rf.transform(df.clone()).unwrap();
+        let expected_names = rf.feature_names_out(&names).unwrap();
+
+        let rf = rf
+            .columns(&["b", "a", "a"])
+            .epsilon(1e-12)
+            .include_reciprocal(false);
+        assert!(rf.transform(df).unwrap().equals(&expected_df));
+        assert_eq!(rf.feature_names_out(&names).unwrap(), expected_names);
+    }
+
+    #[test]
+    fn test_ratio_reconfiguration_checks_epsilon_at_refit() {
+        let df = make_two_col_df();
+        let mut rf = RatioFeatures::new();
+        rf.fit(df.clone()).unwrap();
+
+        let mut rf = rf.epsilon(f64::NAN);
+        let err = rf.transform(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::NotFitted(_)), "{err}");
+        let err = rf.fit(df).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(msg) if msg.contains("epsilon")),
+            "{err}"
+        );
     }
 
     /// #391: a wide frame of a single row is rejected at the default budget

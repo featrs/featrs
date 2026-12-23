@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_generated_fresh, ensure_required_present, with_generated_names,
+    ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::TimeUnit as PolarsTimeUnit;
@@ -20,11 +20,12 @@ use polars::prelude::*;
 /// Number of microseconds in one day (used to floor a fixed reference to the
 /// containing day for `Date` columns).
 const MICROS_PER_DAY_I64: i64 = 86_400_000_000;
-/// Number of nanoseconds in one day, as a float for duration conversion.
-const NANOS_PER_DAY: f64 = 86_400_000_000_000.0;
+/// Number of nanoseconds in one day.
+const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 /// The unit in which elapsed time is expressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimeUnit {
     /// Elapsed time in seconds.
     Seconds,
@@ -51,6 +52,17 @@ impl TimeUnit {
         }
     }
 
+    /// Nanoseconds per unit.
+    fn nanos_per_unit(self) -> i128 {
+        match self {
+            TimeUnit::Seconds => 1_000_000_000,
+            TimeUnit::Minutes => 60_000_000_000,
+            TimeUnit::Hours => 3_600_000_000_000,
+            TimeUnit::Days => NANOS_PER_DAY,
+            TimeUnit::Weeks => 7 * NANOS_PER_DAY,
+        }
+    }
+
     /// Convert a duration measured in days into this unit.
     ///
     /// [`Days`](TimeUnit::Days) returns the input unchanged; [`Weeks`](TimeUnit::Weeks)
@@ -74,6 +86,7 @@ impl TimeUnit {
 /// column. [`Min`](ReferenceTime::Min) and [`Max`](ReferenceTime::Max) learn
 /// the per-column reference from the fit-time data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ReferenceTime {
     /// A user-supplied reference timestamp, as microseconds since the Unix epoch.
     Fixed(i64),
@@ -85,13 +98,14 @@ pub enum ReferenceTime {
 
 /// The per-column learned reference, in canonical physical units.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum ReferenceValue {
     /// Days since the Unix epoch (`Date` columns).
     Days(i64),
     /// Nanoseconds since the Unix epoch (`Datetime` columns). Nanoseconds are
     /// the finest polars time unit, so a learned reference round-trips exactly
     /// for `Nanoseconds`, `Microseconds`, and `Milliseconds` columns.
-    Nanos(i64),
+    Nanos(i128),
 }
 
 /// Compute the elapsed time from a reference timestamp for date/datetime columns.
@@ -153,6 +167,7 @@ enum ReferenceValue {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimeSince {
     fitted: bool,
     /// Resolved at fit time: either the explicit configuration from
@@ -225,30 +240,14 @@ fn dedup_preserve_order<T: Clone + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> 
     items.iter().filter(|i| seen.insert(*i)).cloned().collect()
 }
 
-/// Nanoseconds in one native time unit of a `Datetime` column.
-fn nanos_per_native_unit(tu: PolarsTimeUnit) -> f64 {
-    match tu {
-        PolarsTimeUnit::Nanoseconds => 1.0,
-        PolarsTimeUnit::Microseconds => 1_000.0,
-        PolarsTimeUnit::Milliseconds => 1_000_000.0,
-    }
-}
-
-/// Convert a native `Datetime` value to nanoseconds since the Unix epoch.
-fn native_to_nanos(native: i64, tu: PolarsTimeUnit) -> i64 {
+/// Convert a native `Datetime` value to nanoseconds since the Unix epoch. `i128` holds
+/// every valid microsecond and millisecond value, which `i64` nanoseconds do not past 2262.
+fn native_to_nanos(native: i64, tu: PolarsTimeUnit) -> i128 {
+    let native = i128::from(native);
     match tu {
         PolarsTimeUnit::Nanoseconds => native,
         PolarsTimeUnit::Microseconds => native * 1_000,
         PolarsTimeUnit::Milliseconds => native * 1_000_000,
-    }
-}
-
-/// Convert nanoseconds since the Unix epoch to a native `Datetime` value.
-fn nanos_to_native(nanos: i64, tu: PolarsTimeUnit) -> i64 {
-    match tu {
-        PolarsTimeUnit::Nanoseconds => nanos,
-        PolarsTimeUnit::Microseconds => nanos.div_euclid(1_000),
-        PolarsTimeUnit::Milliseconds => nanos.div_euclid(1_000_000),
     }
 }
 
@@ -275,7 +274,7 @@ fn learn_reference(s: &Series, reference: ReferenceTime, col: &str) -> Result<Re
         }
         DataType::Datetime(tu, _) => {
             let nanos = match reference {
-                ReferenceTime::Fixed(epoch_us) => epoch_us * 1_000,
+                ReferenceTime::Fixed(epoch_us) => i128::from(epoch_us) * 1_000,
                 ReferenceTime::Min => {
                     let v = s.to_physical_repr().min::<i64>().map_err(|e| {
                         Error::Computation(format!("TimeSince.fit: column '{col}': {e}"))
@@ -324,16 +323,20 @@ fn elapsed_series(
         }
         (DataType::Datetime(tu, _), ReferenceValue::Nanos(nanos)) => {
             let ca = s.to_physical_repr().i64().map_err(c_err)?.clone();
-            let ref_native = nanos_to_native(*nanos, *tu);
-            let nanos_per_native = nanos_per_native_unit(*tu);
+            let nanos_per_unit = unit.nanos_per_unit();
+            let nanos_per_unit_f64 = nanos_per_unit as f64;
             ca.iter()
                 .map(|opt| {
                     opt.map(|v| {
-                        // i128 keeps the subtraction exact even for extreme
-                        // i64 timestamps near their range limits.
-                        let delta_nanos =
-                            (i128::from(v) - i128::from(ref_native)) as f64 * nanos_per_native;
-                        unit.convert_days(delta_nanos / NANOS_PER_DAY)
+                        // Subtract in nanoseconds so a reference between two
+                        // native ticks is not rounded to the column's unit.
+                        // i128 keeps it exact even for extreme i64 timestamps.
+                        let delta_nanos = native_to_nanos(v, *tu) - nanos;
+                        // Split before casting so a large nanosecond delta
+                        // cannot round away from a representable whole unit.
+                        let whole = delta_nanos / nanos_per_unit;
+                        let remainder = delta_nanos % nanos_per_unit;
+                        whole as f64 + remainder as f64 / nanos_per_unit_f64
                     })
                 })
                 .collect()
@@ -512,8 +515,7 @@ impl FeatureNamesOut for TimeSince {
             .iter()
             .map(|col| format!("{col}_since_{}", self.unit.suffix()))
             .collect();
-        ensure_generated_fresh(input_columns, &generated, "TimeSince")?;
-        Ok(with_generated_names(input_columns, generated))
+        with_fresh_generated_names(input_columns, generated, "TimeSince")
     }
 }
 
@@ -626,6 +628,53 @@ mod tests {
             hours.column("t_since_hours").unwrap().f64().unwrap().get(1),
             Some(24.0)
         );
+    }
+
+    #[test]
+    fn test_whole_datetime_seconds_are_exact() {
+        let col = datetime_col("t", &[Some(T0), Some(T0 + 11_000_000)]);
+        let df = DataFrame::new(2, vec![col]).unwrap();
+
+        let mut xf = TimeSince::new().unit(TimeUnit::Seconds);
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+
+        let seconds = out.column("t_since_seconds").unwrap().f64().unwrap();
+        assert_eq!(seconds.get(1), Some(11.0));
+    }
+
+    #[test]
+    fn test_whole_datetime_minutes_are_exact() {
+        let col = datetime_col("t", &[Some(T0), Some(T0 + 13 * 60_000_000)]);
+        let df = DataFrame::new(2, vec![col]).unwrap();
+
+        let mut xf = TimeSince::new().unit(TimeUnit::Minutes);
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+
+        let minutes = out.column("t_since_minutes").unwrap().f64().unwrap();
+        assert_eq!(minutes.get(1), Some(13.0));
+    }
+
+    #[test]
+    fn test_whole_datetime_seconds_over_large_span_are_exact() {
+        let start = -3_155_673_600_000_000; // 1870-01-01T00:00:00Z
+        let end = 1_577_836_801_000_000; // 2020-01-01T00:00:01Z
+        let df = DataFrame::new(2, vec![datetime_col("t", &[Some(start), Some(end)])]).unwrap();
+
+        for (reference, row, expected) in [
+            (ReferenceTime::Min, 1, 4_733_510_401.0),
+            (ReferenceTime::Max, 0, -4_733_510_401.0),
+        ] {
+            let mut xf = TimeSince::new()
+                .unit(TimeUnit::Seconds)
+                .reference(reference);
+            xf.fit(df.clone()).unwrap();
+            let out = xf.transform(df.clone()).unwrap();
+
+            let seconds = out.column("t_since_seconds").unwrap().f64().unwrap();
+            assert_eq!(seconds.get(row), Some(expected));
+        }
     }
 
     #[test]
@@ -981,6 +1030,81 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(max_days.get(1), Some(0.0));
+    }
+
+    #[test]
+    fn test_references_past_2262_are_learned_exactly() {
+        // Issue #261: these microsecond and millisecond values overflow i64 nanoseconds.
+        let elapsed = |tu: PolarsTimeUnit, vals: [i64; 2], reference: ReferenceTime| {
+            let col = Column::from(
+                Series::new("t".into(), &vals)
+                    .cast(&DataType::Datetime(tu, None))
+                    .unwrap(),
+            );
+            let df = DataFrame::new(2, vec![col]).unwrap();
+            let mut xf = TimeSince::new()
+                .columns(&["t"])
+                .reference(reference)
+                .unit(TimeUnit::Seconds);
+            xf.fit(df.clone()).unwrap();
+            let out = xf.transform(df).unwrap();
+            let secs = out
+                .column("t_since_seconds")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .clone();
+            [secs.get(0).unwrap(), secs.get(1).unwrap()]
+        };
+        let us = [10_000_000_000_000_000, 10_000_000_001_000_000];
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Microseconds, us, ReferenceTime::Min),
+            [0.0, 1.0]
+        );
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Microseconds, us, ReferenceTime::Max),
+            [-1.0, 0.0]
+        );
+        assert_eq!(
+            elapsed(
+                PolarsTimeUnit::Microseconds,
+                us,
+                ReferenceTime::Fixed(us[0])
+            ),
+            [0.0, 1.0]
+        );
+        let ms = [i64::MIN, i64::MIN + 1_000];
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Milliseconds, ms, ReferenceTime::Min),
+            [0.0, 1.0]
+        );
+        let ms = [i64::MAX - 1_000, i64::MAX];
+        assert_eq!(
+            elapsed(PolarsTimeUnit::Milliseconds, ms, ReferenceTime::Max),
+            [-1.0, 0.0]
+        );
+    }
+
+    /// #237: a fixed reference between two millisecond ticks is not rounded
+    /// to the column's unit, so the elapsed time keeps its sign.
+    #[test]
+    fn test_fixed_reference_finer_than_column_unit() {
+        let values = [1_704_067_200_000_i64, 1_704_067_200_001];
+        let col = Column::from(
+            Series::new("t".into(), &values)
+                .cast(&DataType::Datetime(PolarsTimeUnit::Milliseconds, None))
+                .unwrap(),
+        );
+        let df = DataFrame::new(2, vec![col]).unwrap();
+        let mut xf = TimeSince::new()
+            .columns(&["t"])
+            .unit(TimeUnit::Seconds)
+            .reference(ReferenceTime::Fixed(1_704_067_200_000_500));
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+        let secs = out.column("t_since_seconds").unwrap().f64().unwrap();
+        assert_eq!(secs.get(0), Some(-0.0005));
+        assert_eq!(secs.get(1), Some(0.0005));
     }
 
     #[test]

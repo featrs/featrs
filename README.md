@@ -2,11 +2,13 @@
 
 [![Crates.io](https://img.shields.io/crates/v/featrs)](https://crates.io/crates/featrs)
 [![Docs.rs](https://img.shields.io/docsrs/featrs)](https://docs.rs/featrs)
+[![PyPI](https://img.shields.io/pypi/v/featrs)](https://pypi.org/project/featrs/)
+[![Python](https://img.shields.io/pypi/pyversions/featrs)](https://pypi.org/project/featrs/)
 [![CI](https://github.com/featrs/featrs/actions/workflows/ci.yml/badge.svg)](https://github.com/featrs/featrs/actions/workflows/ci.yml)
 [![GitHub Stars](https://img.shields.io/github/stars/featrs/featrs?style=social)](https://github.com/featrs/featrs)
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Feature engineering library for Rust, inspired by scikit-learn.
+Feature engineering library for Rust and Python, inspired by scikit-learn.
 
 Built on [Polars](https://pola.rs) — all transformations operate natively on `DataFrame` and preserve column names.
 
@@ -17,10 +19,100 @@ Built on [Polars](https://pola.rs) — all transformations operate natively on `
 
 ## Installation
 
+Rust:
+
 ```toml
 [dependencies]
-featrs = "0.6"
+featrs = "0.7"
 ```
+
+Python (3.11 or newer):
+
+```bash
+pip install featrs
+```
+
+See [Python](#python) for the optional extras and supported platforms.
+
+## Python
+
+The [`featrs` package on PyPI](https://pypi.org/project/featrs/) exposes 50
+of the crate's transformers behind scikit-learn's estimator API: scalers,
+imputers, encoders, discretizers, feature selection, text vectorizers,
+datetime and time-series features, and the `Auto*` transformers. They are
+the same Rust code, not a Python port.
+
+```bash
+pip install featrs                 # polars + numpy
+pip install "featrs[pandas]"       # + pandas and pyarrow, for pandas input/output
+pip install "featrs[sklearn]"      # + scikit-learn, for Pipeline / clone / check_estimator
+pip install "featrs[all]"          # everything above
+```
+
+Wheels are built for CPython 3.11 and newer (one abi3 wheel per platform) on
+Linux (x86_64 and aarch64, glibc 2.28 or newer), macOS (Apple silicon,
+Intel) and Windows (x64). Elsewhere, including Alpine and other musl-based
+Linux, pip builds from source, which needs Rust 1.91 or newer.
+
+- **Inputs and outputs:** Polars, pandas or NumPy in; the same container
+  type out by default, or choose with `set_output`. Polars and pandas keep
+  column names, nulls and the dtypes of the columns a transformer does not
+  change. NumPy input is converted to float64.
+- **Speed at the boundary:** a Polars frame crosses into Rust without a
+  copy (about 0.03-0.2 ms at any row count). NumPy and pandas input is
+  converted first. Rust releases the GIL while it computes, so other Python
+  threads keep running.
+- **scikit-learn:** `get_params` / `set_params`, `clone`, `Pipeline`,
+  `ColumnTransformer`, cross-validation, `get_feature_names_out` and
+  `check_estimator`.
+- **Pickling:** fitted transformers pickle, and load in the same featrs
+  version. The exceptions are fitted `AutoScaler`, `AutoImputer` and
+  `AutoTypeDetector`, which raise `SerializationError`.
+- **Errors:** Rust errors become Python exceptions (subclasses of
+  `featrs.exceptions.FeatrsError`); a Rust panic becomes
+  `featrs.exceptions.InternalError` instead of crashing the interpreter.
+
+```python
+import polars as pl
+import featrs
+from sklearn.pipeline import make_pipeline
+
+df = pl.DataFrame({
+    "age": [23.0, 35.0, None, 52.0],
+    "income": [32_000.0, 54_000.0, 61_000.0, 120_000.0],
+    "city": ["Paris", "Lyon", "Paris", "Nice"],
+})
+
+pipe = make_pipeline(featrs.SimpleImputer(strategy="median"), featrs.StandardScaler())
+out = pipe.fit_transform(df)   # polars.DataFrame; "city" passes through untouched
+```
+
+```mermaid
+flowchart LR
+    A["polars / pandas / NumPy"] --> B["featrs (Python)<br/>sklearn API, input conversion"]
+    B -- "Arrow C Data Interface<br/>(Polars: no copy)" --> C["featrs._featrs<br/>PyO3 extension, GIL released"]
+    C --> D["featrs crate<br/>Fit / Transform"]
+    D --> C --> B --> E["same container as the input"]
+```
+
+**Differences from scikit-learn** worth knowing before switching:
+`SimpleImputer` and `AutoImputer` only fill columns that had missing values
+at `fit`; `NaN` in a Polars float column stays `NaN` rather than becoming
+null (in NumPy and pandas input it becomes null), and only the imputers
+fill it; and numeric transformers act on `Float64` columns, passing other
+columns through, but reject a frame that has no `Float64` column at all.
+
+**Benchmarks** (Ryzen 7 7700X, 10k-1M rows, full results in
+[`bindings/python/benchmarks/RESULTS.md`](bindings/python/benchmarks/RESULTS.md)):
+`fit` is usually faster than scikit-learn (scalers 1.0-5.3x,
+`QuantileTransformer` 1.8-4.1x), and `transform` is usually slower
+(scalers 0.3-0.8x). `QuantileTransformer` transforms faster (1.7-2.4x)
+and `PowerTransformer` is 0.8-2.0x, faster on most shapes measured. Hand-written Polars expressions are faster than
+featrs for the same computation.
+
+[`docs/python.md`](docs/python.md) is the full guide: data conversion and
+where copies happen, every difference from scikit-learn, pickling, threads,
+the API table, and building from source.
 
 ## Quick start
 
@@ -44,6 +136,9 @@ let scaled = scaler.transform(data)?;
 | | `Winsorizer` | Clip extreme values at configurable quantiles (outlier capping) |
 | | `OutlierClipper` | Clip outliers via IQR, Z-score, or MAD statistical fences |
 | | `KBinsDiscretizer` | Bin continuous features into `n_bins` discrete bins (uniform, quantile, or k-means) as ordinal or one-hot |
+| **Distribution Transforms** | `LogTransformer` | Apply `ln`, `log1p`, `log2`, `log10`, or a logarithm with a custom base |
+| | `PowerTransformer` | Apply Yeo-Johnson or Box-Cox with a power fitted per column by maximum likelihood |
+| | `QuantileTransformer` | Map values to a uniform or normal distribution using fitted quantiles |
 | **Normalization** | `Normalizer` | Row-wise L1, L2, or Max normalization |
 | | `Binarizer` | Threshold-based binarization; in Float64 columns, nulls and NaN pass through as null |
 | **Encoding** | `OneHotEncoder` | Create binary dummy columns for categories; unseen categories error by default (`HandleUnknown`) |
@@ -62,6 +157,8 @@ let scaled = scaler.transform(data)?;
 | | `AutoImputer` | Pick the imputation strategy per column from the column's null fraction and skew |
 | | `MissingIndicator` | Binary columns marking where values were missing |
 | **Feature Generation** | `PolynomialFeatures` | Generate polynomial and interaction features |
+| | `InteractionFeatures` | Append pairwise products of `Float64` columns, optionally including squares |
+| | `RatioFeatures` | Append pairwise ratios of `Float64` columns, optionally in both directions |
 | | `Lagger` | Create lag features for time-series forecasting |
 | | `RollingAggregator` | Rolling window mean, std, min, max, sum |
 | | `ExpandingAggregator` | Expanding (cumulative) window mean, sum, min, max, std |
@@ -79,6 +176,8 @@ let scaled = scaler.transform(data)?;
 | | `ConditionalPipeline` | Route each column to a transformer by dtype, name pattern, or custom predicate |
 | | `CachedPipeline` | Cache each step's output and replay it for a repeated input |
 | **Selection** | `VarianceThreshold` | Remove low-variance features |
+| | `ConstantColumnRemover` | Drop columns of any dtype with at most one distinct non-null value by default |
+| | `DuplicateColumnRemover` | Keep the first of each group of columns with identical dtypes and values |
 | | `SelectKBest` | Select top-k features by statistical test (ANOVA F) |
 | | `SelectPercentile` | Select the top N% of features by statistical test |
 | | `CorrelationThreshold` | Drop features highly correlated with others |
@@ -87,7 +186,19 @@ let scaled = scaler.transform(data)?;
 | | `AutoPipeline` | Infer a preprocessing plan from the frame and assemble a fitted, inspectable `Pipeline`: cleaning, encoding, imputation and scaling |
 | **Schema** | `SchemaSpec` / `validate_schema` | Describe a transformer's required input columns and dtypes, check a frame before transforming, and report every mismatch in one error |
 | **Output schema** | `FeatureNamesOut` | Report the exact output column names, in order, that a fitted transformer's `transform` emits — without materialising data. Implemented by every transformer and threaded through `Pipeline`, `ColumnTransformer`, `FeatureUnion`, `ConditionalPipeline`, and `CachedPipeline` |
+| **Streaming** | `FitPartial` | Fit `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`, `VarianceThreshold`, `SimpleImputer`, `TargetEncoder` and `LeaveOneOutEncoder` one batch at a time, and with the `quantiles` feature `RobustScaler`, `Winsorizer`, `OutlierClipper`, `KBinsDiscretizer` and `QuantileTransformer` from approximate quantiles; `StreamingPipeline` chains the ones that fit on a `DataFrame` alone (not the two encoders), one pass per step; `TransformStreaming` transforms any stream of batches lazily |
+| | `OnlineStatistics` | Running count, mean, variance, min and max in O(1) memory, mergeable across batches; approximate quantiles with the `quantiles` feature |
+| | `PerColumnOnlineStatistics` | One `OnlineStatistics` per `Float64` column of a stream of `DataFrame` batches |
 | **Diagnostics** | `DataQualityReport` | Summarise nulls, per-column stats and outliers, cardinality, duplicate rows/columns, constant columns, and the preprocessing it recommends |
+
+## Cargo features
+
+| Feature | What it enables |
+|---|---|
+| `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). Needs Rust 1.95+. |
+| `parallel` | Runs `Normalizer::transform` and `FeatureHasher::transform` on the rayon thread pool. Output is identical to the default build. |
+| `quantiles` | Approximate quantiles from a t-digest, for `OnlineStatistics::new_with_quantiles` and for fitting the quantile-based transformers (`RobustScaler`, `Winsorizer`, `OutlierClipper` IQR, `KBinsDiscretizer` quantile, `QuantileTransformer`, `SimpleImputer` median) in batches. Adds the `tdigest` dependency. |
+| `serde` | `Serialize`/`Deserialize` for every leaf transformer's parameters and finalized fitted state (pickling, saving fitted models); an in-progress `FitPartial` batch fit is not serialized, and the `Auto*` transformers and pipeline/automation types are excluded. Enables `polars/serde`. |
 
 ## Examples
 
@@ -321,6 +432,56 @@ enc.fit(df.clone())?;
 let result = enc.transform(df)?;  // adds hour_sin, hour_cos
 ```
 
+### Fitting in batches
+
+Data larger than memory can be fitted one batch at a time with `FitPartial`:
+`partial_fit` per batch, then `finalize_fit` (or `fit_batches` for an
+iterator). `TransformStreaming::transform_batches` transforms a stream of
+batches lazily, for every transformer.
+
+| Fits in batches | Notes |
+|---|---|
+| `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`, `VarianceThreshold` | Running statistics in O(columns) memory |
+| `SimpleImputer` | Mean, constant and most-frequent are exact; the median needs `quantiles` and is approximate |
+| `TargetEncoder`, `LeaveOneOutEncoder` | Take `(features, target)` batches; one entry per category |
+| `RobustScaler`, `Winsorizer`, `OutlierClipper` (IQR), `KBinsDiscretizer` (quantile), `QuantileTransformer` | Need `quantiles`; parameters come from a t-digest, so they are approximate |
+
+`PowerTransformer` does not fit in batches yet ([#565](https://github.com/featrs/featrs/issues/565)).
+
+```rust
+use featrs::prelude::*;
+
+let mut scaler = StandardScaler::new();
+for batch in batches.iter().cloned() {   // e.g. chunks read from disk
+    scaler.partial_fit(batch)?;
+}
+scaler.finalize_fit()?;                   // or: scaler.fit_batches(batches)?
+
+for scaled in scaler.transform_batches(more_batches) {
+    let scaled = scaled?;                 // one batch in memory at a time
+}
+```
+
+`StreamingPipeline` chains steps that fit on a `DataFrame` alone and fits them
+with one pass over the data per step, so the source is a closure that opens
+the batches again each time:
+
+```rust
+let mut pipeline = StreamingPipeline::new(vec![
+    ("standard".into(), Box::new(StandardScaler::new())),
+    ("minmax".into(), Box::new(MinMaxScaler::new())),
+])?;
+pipeline.fit_batches(|| read_chunks().map(Ok))?;  // read_chunks() yields DataFrames
+```
+
+The fitted parameters match `fit` on the concatenated batches: exactly for
+`MinMaxScaler` and `MaxAbsScaler`, and up to floating-point rounding for the
+means and variances. The quantile-based fits are approximate. A
+`LeaveOneOutEncoder` fitted in batches keeps no rows, so `transform` (and
+`transform_batches`) is rejected: map `transform_unseen` over the batches
+instead. Every batch must hold the `Float64` columns of the first. Each impl's
+documentation lists how its batched fit can differ from `fit`.
+
 ### Feature Hasher
 
 ```rust
@@ -340,6 +501,11 @@ so refit downstream models after switching it.
 ```rust
 let mut fh = FeatureHasher::new(&["user_id", "category"], 100).field_aware(true);
 ```
+
+Buckets come from XXH3-64 with fixed seeds, so a value lands in the same
+bucket in every release from 0.7.0 on, on every target except big-endian
+AArch64 (see the `FeatureHasher` docs). Hashed output can be stored, and a
+model trained on it stays valid after an upgrade.
 
 ### Target encoding (leave-one-out)
 
@@ -455,8 +621,8 @@ Work is tracked in [GitHub milestones](https://github.com/featrs/featrs/mileston
 | [v0.4.0](https://github.com/featrs/featrs/milestone/1) | New transformers: scalers, encoders, cleaners | Released (Aug 2026) |
 | [v0.4.1](https://github.com/featrs/featrs/milestone/7) | Correctness fixes for encoders, discretizers, and variance | Released (Sep 2026) |
 | [v0.5.0](https://github.com/featrs/featrs/milestone/2) | Text, time-series, feature selection | Released (Oct 2026) |
-| [v0.6.0](https://github.com/featrs/featrs/milestone/3) | Pipeline composition & automation (FeatureUnion, AutoPipeline, SchemaValidator) | Nov 2026 |
-| [v0.7.0](https://github.com/featrs/featrs/milestone/4) | Performance workstream (benchmarks, Polars-native kernels, rayon, ahash) + LazyFrame & streaming | Dec 2026 |
+| [v0.6.0](https://github.com/featrs/featrs/milestone/3) | Pipeline composition & automation (FeatureUnion, AutoPipeline, SchemaValidator) | Released (Nov 2026) |
+| [v0.7.0](https://github.com/featrs/featrs/milestone/4) | Performance workstream (benchmarks, Polars-native kernels, rayon, ahash) + LazyFrame & streaming | Released (Dec 2026) |
 | [v0.8.0](https://github.com/featrs/featrs/milestone/5) | Quality & docs hardening (lints, doc tests) | Dec 2026 |
 | [v1.0.0](https://github.com/featrs/featrs/milestone/6) | Persistence (serde), tracing, ONNX export, pipeline versioning | Mar 2027 |
 
@@ -468,6 +634,8 @@ New contributors: start with a `good first issue` in the next milestone.
 
 - [Crates.io](https://crates.io/crates/featrs)
 - [Docs.rs](https://docs.rs/featrs)
+- [PyPI](https://pypi.org/project/featrs/)
+- [Python guide](docs/python.md)
 - [GitHub](https://github.com/featrs/featrs)
 
 ## Star History

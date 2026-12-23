@@ -1,0 +1,83 @@
+name: Python release
+
+# Publishes the featrs Python package to PyPI with trusted publishing (OIDC);
+# no API token is stored in the repository.
+#
+# This workflow never runs on its own. A maintainer starts it by pushing a
+# `py-v<version>` tag (or with "Run workflow"), and the `publish` job then
+# waits for approval on the `pypi` environment, which must be configured
+# with required reviewers. Before the first release, register this
+# repository, this workflow file and the `pypi` environment as a trusted
+# publisher for the `featrs` project on PyPI.
+#
+# Python releases are versioned independently of the crate: the version is
+# `bindings/python/Cargo.toml`'s, and the tag must match it.
+
+on:
+  push:
+    tags: ["py-v*"]
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Upload target"
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-release
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    name: Check tag matches the package version
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare tag and Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/py-v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('bindings/python/Cargo.toml','rb'))['package']['version'])")
+          if [ "py-v$version" != "$TAG" ]; then
+            echo "Tag $TAG does not match bindings/python/Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+  build:
+    name: Build and test
+    needs: check-version
+    uses: ./.github/workflows/python.yml
+
+  publish:
+    name: Publish to ${{ inputs.repository || 'pypi' }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.repository || 'pypi' }}
+      url: https://${{ inputs.repository == 'testpypi' && 'test.' || '' }}pypi.org/project/featrs/
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: "*"
+          merge-multiple: true
+
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          repository-url: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
