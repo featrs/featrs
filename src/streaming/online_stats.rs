@@ -25,11 +25,15 @@
 //! LeVeque, so no sum of squares is ever formed. Two further steps keep the
 //! state finite and precise:
 //!
-//! * Every value is taken relative to the first finite value seen. A large
-//!   common offset therefore cancels exactly, and a spread of `1.0` on top of
-//!   `2^52` keeps its variance of `0.25`.
-//! * Values are accumulated at a quarter of their offset from that first
-//!   value, so no intermediate overflows even when the values span the whole
+//! * Every value is taken relative to an origin, at first the first finite
+//!   value seen. A large common offset therefore cancels exactly, and a spread
+//!   of `1.0` on top of `2^52` keeps its variance of `0.25`. Once the values
+//!   cancel and the origin is more than twice both the mean and the next value
+//!   (`1e16`, `-1e16`, then `1.0`), [`add`](OnlineStatistics::add) and
+//!   [`merge`](OnlineStatistics::merge) move the origin to the mean, so the
+//!   small value is not rounded away.
+//! * Values are accumulated at a quarter of their offset from the origin, so
+//!   no intermediate overflows even when the values span the whole
 //!   `f64` range. Scaling by a power of two is exact for every value of at
 //!   least about `1e-307` in magnitude, so nothing is lost on ordinary data.
 //!
@@ -90,7 +94,8 @@ pub struct OnlineStatistics {
     count: u64,
     /// `NaN` and `±Inf` values seen and skipped.
     non_finite: u64,
-    /// The first finite value; every value is accumulated relative to it.
+    /// Every value is accumulated relative to this: the first finite value,
+    /// or the mean once the values have cancelled (see the module docs).
     origin: f64,
     /// Running mean of `(x - origin) / 4`.
     quarter_mean: f64,
