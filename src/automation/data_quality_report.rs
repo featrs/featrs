@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use polars::prelude::*;
 
-use crate::preprocessing::imputer::median_of_sorted;
+use crate::preprocessing::imputer::{compensated_mean, median_of_sorted};
 use crate::preprocessing::max_abs_scaler::MaxAbsScaler;
 use crate::preprocessing::power_transformer::PowerTransformer;
 use crate::preprocessing::scaler::{MinMaxScaler, RobustScaler, StandardScaler, percentile_sorted};
@@ -866,8 +866,8 @@ fn build_recommendations(
 /// Return the preferred strategy when its actual fill value is finite.
 ///
 /// `vals` holds the finite values and `sorted` a sorted copy. The `Mean` fill
-/// is the direct mean `SimpleImputer` computes, which can overflow even when
-/// the reported `stats.mean` (computed at a safe scale) is finite.
+/// is the mean `SimpleImputer` computes; it is finite unless an infinity is
+/// among the values.
 fn imputation_advice(
     stats: &NumericStats,
     vals: &[f64],
@@ -884,7 +884,7 @@ fn imputation_advice(
         let middle = sorted.get(left..=right)?;
         median_of_sorted(middle).is_finite().then_some("Median")
     } else {
-        let mean_fill = vals.iter().sum::<f64>() / vals.len() as f64;
+        let mean_fill = compensated_mean(vals);
         (inf_count == 0 && mean_fill.is_finite()).then_some("Mean")
     }
 }
@@ -1542,8 +1542,10 @@ mod tests {
         ));
     }
 
+    /// #652: the Mean fill of extreme finite values is finite, so
+    /// `SimpleImputer::mean` fits and the report recommends it.
     #[test]
-    fn test_extreme_constant_mean_is_finite_but_mean_fill_overflows() {
+    fn test_extreme_finite_values_get_a_mean_fill() {
         for value in [f64::MAX, -f64::MAX] {
             let values = [Some(value), Some(value), Some(f64::NAN), None];
             let frame = df(vec![Column::from(Series::new("num".into(), &values))]);
@@ -1554,14 +1556,16 @@ mod tests {
             assert!(stats.skew.is_nan());
             assert!(stats.kurtosis.is_nan());
 
-            let err = SimpleImputer::mean().fit(frame).unwrap_err();
-            assert!(matches!(err, Error::InvalidInput(_)));
-            assert!(!r.recommendations.iter().any(|rec| matches!(
+            SimpleImputer::mean().fit(frame).unwrap();
+            assert!(r.recommendations.iter().any(|rec| matches!(
                 rec,
                 Recommendation::ImputeColumn { suggested_strategy, .. }
                     if suggested_strategy == "Mean"
             )));
         }
+        let values = [Some(f64::MAX), Some(f64::MAX), Some(-f64::MAX), None];
+        let frame = df(vec![Column::from(Series::new("num".into(), &values))]);
+        SimpleImputer::mean().fit(frame).unwrap();
     }
 
     #[test]
@@ -1570,7 +1574,6 @@ mod tests {
             &[1.0, 2.0, 3.0, f64::INFINITY][..],
             &[1.0, 2.0, 3.0, f64::NEG_INFINITY],
             &[1.0, 2.0, 3.0, f64::NEG_INFINITY, f64::INFINITY],
-            &[f64::MAX, f64::MAX, -f64::MAX],
         ] {
             for missing in [Some(f64::NAN), None] {
                 let values: Vec<_> = values.iter().copied().map(Some).chain([missing]).collect();
