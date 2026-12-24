@@ -723,7 +723,7 @@ impl AutoPipeline {
             .cat_threshold(config.cat_threshold)
             .hash_buckets(1)
             .max_output_cells(usize::MAX);
-        detector.fit(detection_frame)?;
+        detector.detect(&detection_frame)?;
         let detected: HashMap<String, ColumnType> = detector
             .column_types()
             .unwrap_or(&[])

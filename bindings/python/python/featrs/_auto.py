@@ -25,7 +25,7 @@ class AutoTypeDetector(FeatrsTransformer):
     * ``"categorical"``: other string columns with fewer than
       ``cat_threshold`` distinct values. One-hot encoded.
     * ``"high_cardinality"``: other string columns. Feature-hashed into
-      ``hash_buckets`` columns.
+      ``hash_buckets`` columns named ``<column>_hashed_<i>``.
 
     Encoded columns replace their source column in place; the encoders are
     learned in ``fit`` and reused by ``transform``.
