@@ -86,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OnlineStatistics` moves its origin to the mean once the values have
   cancelled, so a later small value is not rounded away: `1e16, -1e16, 1.0`
   (added or merged) had mean 0 instead of 1/3 (#655).
+- `StandardScaler` and `MinMaxScaler` `transform_lazy` fail the collect on a
+  finite value whose scaled result overflows, as eager `transform` does,
+  instead of returning `±inf` (#650).
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for

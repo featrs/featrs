@@ -19,6 +19,8 @@ use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
+#[cfg(feature = "lazy")]
+use crate::util::check_no_overflow;
 use crate::util::{
     finite_f64_values, replace_f64_column, replace_f64_column_finite, require_f64_columns,
 };
@@ -372,12 +374,36 @@ impl FitLazy for StandardScaler {
     }
 }
 
+/// `f` applied to every value of column `name` in a lazy plan, failing the
+/// collect where eager `transform` fails: on a finite value that `f` maps to
+/// `±inf` (#650).
+#[cfg(feature = "lazy")]
+fn finite_map(
+    name: &str,
+    who: &'static str,
+    f: impl Fn(f64) -> f64 + Copy + Send + Sync + 'static,
+) -> Expr {
+    let owned = name.to_owned();
+    literal_column(name).map(
+        move |c: Column| {
+            let ca = c.f64()?;
+            let mapped = ca.apply_values(f);
+            check_no_overflow(ca, &mapped, &owned, who, "transform_lazy")
+                .map_err(|e| PolarsError::ComputeError(e.to_string().into()))?;
+            Ok(mapped.into_column())
+        },
+        |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
+    )
+}
+
 #[cfg(feature = "lazy")]
 impl TransformLazy for StandardScaler {
     type Output = LazyFrame;
 
     /// Append `(col - mean) / std` for every fitted column to the plan.
-    /// Nulls stay null, and no data is collected.
+    /// Nulls stay null, and no data is collected. As with `transform`, a
+    /// finite value that scales past `f64::MAX` is an error, raised when the
+    /// plan is collected.
     ///
     /// # Errors
     ///
@@ -401,7 +427,8 @@ impl TransformLazy for StandardScaler {
             "StandardScaler",
         )?;
         for p in params {
-            let scaled = (literal_column(&p.name) - lit(p.mean)) / lit(p.std);
+            let (mean, std) = (p.mean, p.std);
+            let scaled = finite_map(&p.name, "StandardScaler", move |v| (v - mean) / std);
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
         Ok(out)
@@ -888,9 +915,9 @@ impl TransformLazy for MinMaxScaler {
 
     /// Append the min-max scaling of every fitted column to the plan, using
     /// the same per-value function as the eager `transform`, so the results
-    /// match bit for bit. Nulls stay null, and no data is collected. Unlike
-    /// `transform`, a finite value that scales past `f64::MAX` comes out as
-    /// `±inf` rather than an error.
+    /// match bit for bit. Nulls stay null, and no data is collected. As with
+    /// `transform`, a finite value that scales past `f64::MAX` is an error,
+    /// raised when the plan is collected.
     ///
     /// # Errors
     ///
@@ -915,11 +942,10 @@ impl TransformLazy for MinMaxScaler {
         )?;
         for p in params {
             let (min, span) = (p.min, p.span());
-            let scaled = with_lerp!(p.to_range(), lerp => literal_column(&p.name).map(
-                move |c: Column| {
-                    Ok(c.f64()?.apply_values(|v| lerp((v - min) / span)).into_column())
-                },
-                |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
+            let scaled = with_lerp!(p.to_range(), lerp => finite_map(
+                &p.name,
+                "MinMaxScaler",
+                move |v| lerp((v - min) / span),
             ));
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
