@@ -122,6 +122,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nulls instead of a `String` one that supervised estimators reject, and
   `pd.NA` or `pd.NaT` in an object array is missing instead of the category
   `"<NA>"` (#660).
+- `QuantileTransformer` maps a value equal to a run of tied quantile
+  references to the middle rank of the run. It took the
+  rank of whichever duplicate the search found, so a tied value jumped half
+  the output range away from values just below it (#201).
 
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
