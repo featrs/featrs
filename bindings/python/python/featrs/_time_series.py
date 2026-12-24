@@ -118,6 +118,8 @@ class RollingAggregator(_WindowTransformer):
       ``min_periods=window`` agrees). A Polars ``NaN`` is a value: it makes
       ``mean``/``sum``/``std`` ``NaN`` and is skipped by ``min``/``max``.
     * ``window=1`` is rejected.
+    * A result beyond the float64 range from finite values is missing,
+      where pandas gives ``±inf``.
     """
 
     _native_name = "RollingAggregator"
@@ -174,6 +176,8 @@ class ExpandingAggregator(_WindowTransformer):
       statistic of the earlier values.
     * A Polars ``NaN`` is a value: it makes every later ``mean``/``sum``/
       ``std`` ``NaN`` and is skipped by ``min``/``max``.
+    * A result beyond the float64 range from finite values is missing,
+      where pandas gives ``±inf``.
     """
 
     _native_name = "ExpandingAggregator"
@@ -248,6 +252,8 @@ class ExponentiallyWeightedMovingAverage(_WindowTransformer):
       makes that row and every later row missing (pandas keeps going). A
       Polars ``NaN`` is a value and propagates.
     * There is no ``times`` argument.
+    * A result beyond the float64 range from finite values is missing,
+      where pandas gives ``±inf``.
     """
 
     _native_name = "ExponentiallyWeightedMovingAverage"
@@ -313,7 +319,8 @@ class Difference(_WindowTransformer):
     Values equal pandas' ``diff(periods)`` and
     ``pct_change(periods, fill_method=None)``, except that a percentage
     change from a previous value of exactly ``0`` is missing where pandas
-    gives ``±inf`` (or ``NaN`` for ``0 → 0``).
+    gives ``±inf`` (or ``NaN`` for ``0 → 0``), and that a result beyond the
+    float64 range from finite values is missing where pandas gives ``±inf``.
     """
 
     _native_name = "Difference"

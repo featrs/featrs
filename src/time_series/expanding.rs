@@ -10,7 +10,7 @@ use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
-use super::{OutputNamePlanner, column_names, ensure_new_column};
+use super::{OutputNamePlanner, column_names, ensure_new_column, null_unrepresentable};
 
 /// Expanding window function to apply.
 #[derive(Clone, Copy)]
@@ -251,6 +251,7 @@ impl Transform<DataFrame> for ExpandingAggregator {
             let expanded_name = format!("{}_expanding_{}", col, fn_name);
             ensure_new_column(&out, &expanded_name, "ExpandingAggregator")?;
             let expanded = self.expanding_series(&s)?;
+            let expanded = null_unrepresentable(&s, expanded, None, "ExpandingAggregator")?;
             out.with_column(expanded.with_name(expanded_name.as_str().into()).into())
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
@@ -402,11 +403,9 @@ mod tests {
             sum_of(&[1e16, 1.0, -1e16]),
             vec![Some(1e16), Some(1e16), Some(1.0)]
         );
-        // The prefix total overflows; the cancelling prefix comes back finite.
-        assert_eq!(
-            sum_of(&[max, max, -max]),
-            vec![Some(max), Some(f64::INFINITY), Some(max)]
-        );
+        // The prefix total overflows and is null (#556); the cancelling
+        // prefix comes back finite.
+        assert_eq!(sum_of(&[max, max, -max]), vec![Some(max), None, Some(max)]);
         // Non-finite inputs still propagate as a plain sum would.
         assert_eq!(
             sum_of(&[f64::INFINITY, 1.0]),

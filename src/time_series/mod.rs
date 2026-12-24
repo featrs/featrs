@@ -2,6 +2,10 @@
 //!
 //! Provides lag features, rolling window aggregations, differencing,
 //! and cyclical encoding for temporal data.
+//!
+//! A rolling, expanding, EWMA or difference result that is beyond the `f64`
+//! range although every input it depends on is finite is `null`, not `±inf`
+//! (#556). Infinity or `NaN` in the input is carried through.
 
 pub mod cyclical;
 pub mod diff;
@@ -12,7 +16,7 @@ pub mod rolling;
 mod statistics;
 
 use crate::traits::{Error, Result};
-use polars::prelude::DataFrame;
+use polars::prelude::{DataFrame, Float64Chunked, IntoSeries, Series};
 use std::collections::HashSet;
 
 /// Plan names in frame order while indexing the growing schema for lookups.
@@ -55,6 +59,45 @@ impl<'a> OutputNamePlanner<'a> {
     pub(crate) fn into_names(self) -> Vec<String> {
         self.names
     }
+}
+
+/// Null each `±inf` cell of `output` whose window of non-null input values is
+/// all finite: the true result is outside the `f64` range (#556), and a null
+/// keeps the representable cells of the column. `window` is the trailing
+/// window length, or `None` when the output depends on every row up to and
+/// including its own (expanding statistics, EWMA). Infinity or NaN carried
+/// through from the input is kept.
+pub(crate) fn null_unrepresentable(
+    input: &Series,
+    output: Series,
+    window: Option<usize>,
+    who: &str,
+) -> Result<Series> {
+    let expected_f64 = |e| Error::Computation(format!("{who}: expected f64 series. {e}"));
+    let (input_ca, output_ca) = (
+        input.f64().map_err(expected_f64)?,
+        output.f64().map_err(expected_f64)?,
+    );
+    if !output_ca.iter().any(|v| v.is_some_and(f64::is_infinite)) {
+        return Ok(output);
+    }
+    // non_finite[t] counts the non-finite input values in rows 0..t.
+    let mut non_finite = Vec::with_capacity(input_ca.len() + 1);
+    non_finite.push(0usize);
+    for v in input_ca.iter() {
+        let last = non_finite[non_finite.len() - 1];
+        non_finite.push(last + usize::from(v.is_some_and(|v| !v.is_finite())));
+    }
+    let nulled: Float64Chunked = output_ca
+        .iter()
+        .enumerate()
+        .map(|(row, value)| {
+            let start = window.map_or(0, |w| (row + 1).saturating_sub(w));
+            let overflowed = non_finite[row + 1] == non_finite[start];
+            value.filter(|v| !(v.is_infinite() && overflowed))
+        })
+        .collect();
+    Ok(nulled.into_series().with_name(output.name().clone()))
 }
 
 fn column_collision(who: &str, phase: &str, generated: &str) -> Error {
