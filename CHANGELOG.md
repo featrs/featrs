@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `PolynomialFeatures` names a power with its exponent: `a^2` (was `a^`), and
+  a product with powers as `a^2_b_inter`. Products of distinct columns keep
+  their `a_b_inter` names. `degree >= 3` without `interaction_only` now works,
+  in Rust and Python, instead of failing on colliding names (#691).
+
 - `RollingAggregator` now limits work across all columns in each transform
   to 100 million units by default. Mean, sum and standard deviation count
   each element in complete windows without nulls. Min and max count rows
