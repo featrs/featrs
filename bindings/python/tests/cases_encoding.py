@@ -39,7 +39,6 @@ _MESSY = pl.DataFrame(
     }
 )
 
-_INT_CODES = "{} emits UInt32 {} instead of preserving the float64 input dtype"
 _STRING_OUTPUT = (
     "{} returns String columns; scikit-learn's transformer checks compare outputs "
     "numerically (subtraction / assert_allclose), which cannot apply to strings"
@@ -74,38 +73,22 @@ CASES = [
         "OrdinalEncoder",
         featrs.OrdinalEncoder,
         _X_strings,
-        expected_failed_checks={
-            "check_transformer_preserve_dtypes": _INT_CODES.format(
-                "OrdinalEncoder", "category codes"
-            )
-        },
     ),
     Case(
         "OrdinalEncoder-ignore",
         lambda: featrs.OrdinalEncoder(handle_unknown="ignore"),
         _X_strings,
-        expected_failed_checks={
-            "check_transformer_preserve_dtypes": _INT_CODES.format(
-                "OrdinalEncoder", "category codes"
-            )
-        },
     ),
     Case(
         "CountEncoder",
         featrs.CountEncoder,
         _X_no_nulls,
-        expected_failed_checks={
-            "check_transformer_preserve_dtypes": _INT_CODES.format("CountEncoder", "counts")
-        },
     ),
     Case("FrequencyEncoder", featrs.FrequencyEncoder, _X),
     Case(
         "BinaryEncoder",
         featrs.BinaryEncoder,
         _X_no_nulls,
-        expected_failed_checks={
-            "check_transformer_preserve_dtypes": _INT_CODES.format("BinaryEncoder", "bit columns")
-        },
     ),
     Case(
         "TargetEncoder",

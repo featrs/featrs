@@ -184,6 +184,7 @@ class OrdinalEncoder(_StringEncoder):
     """
 
     _native_name = "OrdinalEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self, *, handle_unknown: HandleUnknown = "error") -> None:
         self.handle_unknown = handle_unknown
@@ -202,6 +203,7 @@ class CountEncoder(_StringEncoder):
     """
 
     _native_name = "CountEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self) -> None:
         pass
@@ -244,6 +246,7 @@ class BinaryEncoder(_StringEncoder):
     """
 
     _native_name = "BinaryEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self) -> None:
         pass

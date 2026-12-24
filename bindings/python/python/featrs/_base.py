@@ -15,6 +15,7 @@ pickling. scikit-learn is imported lazily, only by ``__sklearn_tags__``.
 from __future__ import annotations
 
 import inspect
+import sys
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -72,6 +73,9 @@ class FeatrsTransformer:
     #: Whether the native code reads String columns only, so that Categorical
     #: and Enum input has to be cast (#647).
     _casts_categoricals: ClassVar[bool] = False
+    #: The input dtypes ``transform`` keeps; empty when it emits its own
+    #: dtype, such as the ``UInt32`` codes of ``OrdinalEncoder``.
+    _preserves_dtype: ClassVar[list[str]] = ["float64"]
     #: Whether each output row depends only on the matching input row.
     #: False for time-series transformers (lags, rolling windows, ...).
     _row_independent: ClassVar[bool] = True
@@ -226,8 +230,12 @@ class FeatrsTransformer:
             # keep it there.
             n_rows = source.height
             df = source.drop(source.columns)
-        config = self.__dict__.get("_sklearn_output_config", {})
-        return from_polars(df, container, _OUTPUTS.get(config.get("transform")), n_rows=n_rows)
+        transform = self.__dict__.get("_sklearn_output_config", {}).get("transform")
+        if transform is None and (sklearn := sys.modules.get("sklearn")) is not None:
+            # Without set_output, follow scikit-learn's global config, as its
+            # own transformers do; never import scikit-learn for it.
+            transform = sklearn.get_config().get("transform_output")
+        return from_polars(df, container, _OUTPUTS.get(transform), n_rows=n_rows)
 
     def fit(self, X: Any, y: Any = None) -> Self:
         """Fit the transformer on ``X``.
@@ -328,7 +336,7 @@ class FeatrsTransformer:
         return Tags(
             estimator_type=None,
             target_tags=TargetTags(required=bool(getattr(self, "_supervised", False))),
-            transformer_tags=TransformerTags(preserves_dtype=["float64"]),
+            transformer_tags=TransformerTags(preserves_dtype=list(self._preserves_dtype)),
             input_tags=InputTags(
                 two_d_array=True,
                 allow_nan=self._allow_nan,
