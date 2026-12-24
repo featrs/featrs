@@ -301,11 +301,12 @@ impl FitSupervised<DataFrame, DataFrame> for MutualInformationSelector {
         scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let k = self.k.min(scores.len());
-        let selected: Vec<String> = scores
+        let top: Vec<String> = scores
             .iter()
             .take(k)
             .map(|(name, _)| name.clone())
             .collect();
+        let selected = super::in_input_order(&x, &top);
 
         self.selected_columns = Some(selected);
         self.scores = Some(scores);

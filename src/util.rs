@@ -50,6 +50,55 @@ pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
     Ok(cols)
 }
 
+/// The `InvalidInput` error for a computed statistic that is not finite.
+///
+/// `who` names the transformer, as in [`require_f64_columns`], and `what`
+/// names the statistic and where it was computed (e.g. `"column 'x' mean"`).
+/// Every estimator that rejects an overflowed statistic uses this one message,
+/// so callers can match on it (#373).
+pub(crate) fn not_finite_error(who: &str, what: &str) -> Error {
+    Error::InvalidInput(format!(
+        "{who}: {what} overflowed or is not finite. \
+         Input values are too large for f64 computation."
+    ))
+}
+
+/// `Ok(value)` when `value` is finite, else [`not_finite_error`].
+pub(crate) fn require_finite(value: f64, who: &str, what: &str) -> Result<f64> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(not_finite_error(who, what))
+    }
+}
+
+/// Add `value` to an exact sum held as non-overlapping parts, smallest first
+/// (Shewchuk's expansion, as in Python's `math.fsum`).
+/// The sum is zero exactly when `parts` is empty. No partial sum may overflow.
+pub(crate) fn add_exact(parts: &mut Vec<f64>, value: f64) {
+    let mut carry = value;
+    let mut kept = 0;
+    for i in 0..parts.len() {
+        let part = parts[i];
+        let (large, small) = if carry.abs() >= part.abs() {
+            (carry, part)
+        } else {
+            (part, carry)
+        };
+        let next = large + small;
+        let error = small - (next - large);
+        if error != 0.0 {
+            parts[kept] = error;
+            kept += 1;
+        }
+        carry = next;
+    }
+    parts.truncate(kept);
+    if carry != 0.0 {
+        parts.push(carry);
+    }
+}
+
 /// The default `max_terms` budget for transformers that generate one output
 /// column per combination of input columns: one million **distinct** terms.
 ///
@@ -330,11 +379,24 @@ where
     F: Fn(f64) -> f64,
 {
     let ca = f64_column(df, name, who, op)?;
-    // Map the value buffers as `replace_f64_column` does (#628), then scan
-    // input and output slices together. Null slots hold arbitrary values, so
-    // a hit is confirmed against the validity bitmap before it is reported.
+    // Map the value buffers as `replace_f64_column` does (#628).
     let mapped = ca.apply_values(&f);
-    for (input, output) in ca.downcast_iter().zip(mapped.downcast_iter()) {
+    check_no_overflow(ca, &mapped, name, who, op)?;
+    replace_column(df, name, who, op, mapped)
+}
+
+/// Reject a finite value of `input` that `output`, its element-wise image,
+/// holds as `±inf`, as [`replace_f64_column_finite`] does. Scans input and
+/// output slices together. Null slots hold arbitrary values, so a hit is
+/// confirmed against the validity bitmap before it is reported.
+pub(crate) fn check_no_overflow(
+    input: &ChunkedArray<Float64Type>,
+    output: &ChunkedArray<Float64Type>,
+    name: &str,
+    who: &str,
+    op: &str,
+) -> Result<()> {
+    for (input, output) in input.downcast_iter().zip(output.downcast_iter()) {
         let (vals, outs) = (input.values().as_slice(), output.values().as_slice());
         let overflowed = |(v, r): (&f64, &f64)| r.is_infinite() && v.is_finite();
         // Branchless over the output alone, so it vectorizes; an infinite
@@ -352,7 +414,7 @@ where
             }
         }
     }
-    replace_column(df, name, who, op, mapped)
+    Ok(())
 }
 
 /// Apply a per-element optional f64 transform to a single named column of `df`,
@@ -731,6 +793,19 @@ pub(crate) fn assert_generated_name_budget<T>(
 mod tests {
     use super::*;
     use polars::prelude::{Column, NamedFrom};
+
+    #[test]
+    fn test_require_finite_passes_finite_values_and_names_the_statistic_otherwise() {
+        assert_eq!(
+            require_finite(1.5, "StandardScaler", "column 'x' mean").unwrap(),
+            1.5
+        );
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let err = require_finite(value, "StandardScaler", "column 'x' mean").unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(ref m)
+                if m.starts_with("StandardScaler: column 'x' mean overflowed or is not finite.")));
+        }
+    }
 
     #[test]
     fn pair_budgets_reject_empty_plans_but_allow_a_single_column() {

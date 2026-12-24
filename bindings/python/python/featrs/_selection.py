@@ -43,10 +43,9 @@ class _SelectorMixin:
 
         Notes
         -----
-        The mask is over the input features in input order. The *output*
-        column order of ``transform`` is given by ``get_feature_names_out``,
-        which for score-based selectors is highest score first (see the
-        class notes).
+        The mask is over the input features in input order, and the output
+        of ``transform`` keeps that order, so ``X[:, get_support()]`` equals
+        ``transform(X)``.
         """
         selected = set(self.get_feature_names_out())
         mask = np.array([name in selected for name in self._input_names], dtype=bool)
@@ -248,8 +247,8 @@ class SelectKBest(SupervisedMixin, _ScoresMixin, _SelectorMixin, FeatrsTransform
 
     * ``score_func`` is a string, not a callable; there are no p-values
       (``pvalues_``).
-    * The output columns are ordered **by score, highest first**, not in
-      input order. Equal scores keep input order.
+    * Among equal scores at the cut-off, the feature earlier in the input is
+      kept.
     * Only ``Float64`` columns are scored; columns of other dtypes are
       dropped from the output.
     * ``k`` larger than the number of features keeps all of them instead of
@@ -301,8 +300,8 @@ class SelectPercentile(SupervisedMixin, _ScoresMixin, _SelectorMixin, FeatrsTran
       one); scikit-learn keeps the features scoring above the
       ``100 - percentile`` percentile of the scores, which can keep a
       different count when scores tie.
-    * Output columns are ordered by score, highest first; ties are broken by
-      column name.
+    * Among equal scores at the cut-off, the feature whose name sorts first
+      is kept.
     * ``percentile=0`` is rejected (scikit-learn keeps no features).
     * See :class:`SelectKBest` for scoring, dtype and target differences.
     """
@@ -357,8 +356,8 @@ class MutualInformationSelector(SupervisedMixin, _ScoresMixin, _SelectorMixin, F
       where scikit-learn scales to unit variance; the estimate is invariant
       under either in theory but the finite-sample values differ. Expect
       similar rankings for clearly informative features, not equal scores.
-    * Output columns are ordered by score, highest first; ties are broken by
-      column name.
+    * Among equal scores at the cut-off, the feature whose name sorts first
+      is kept.
     * Rows with a missing or non-finite feature or target are excluded per
       feature instead of raising. ``y`` must be numeric.
     * The estimator is brute force: ``O(rows^2 * features)``.

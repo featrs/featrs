@@ -300,6 +300,24 @@ fn elementwise_transforms_roundtrip() {
 fn imputers_roundtrip() {
     check(SimpleImputer::mean(), missing_df());
     check(SimpleImputer::median(), missing_df());
+    // A complete column with an infinite mean has no fill value to restore.
+    let infinite = frame(
+        2,
+        vec![
+            opt_f64_col("a", &[Some(1.0), None]),
+            f64_col("b", &[1.0, f64::INFINITY]),
+        ],
+    );
+    check(SimpleImputer::mean(), infinite.clone());
+    let mut fitted = SimpleImputer::mean();
+    fitted.fit(infinite).unwrap();
+    let restored: SimpleImputer =
+        serde_json::from_str(&serde_json::to_string(&fitted).unwrap()).unwrap();
+    let missing = frame(1, vec![f64_col("a", &[1.0]), opt_f64_col("b", &[None])]);
+    assert_eq!(
+        restored.transform(missing.clone()).unwrap_err().to_string(),
+        fitted.transform(missing).unwrap_err().to_string()
+    );
     check(SimpleImputer::most_frequent(), missing_df());
     check(SimpleImputer::constant(-7.5), missing_df());
     check(MissingIndicator::new(&["a"]), missing_df());

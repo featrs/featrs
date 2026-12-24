@@ -212,3 +212,38 @@ def test_target_conversion() -> None:
         target_to_polars([1, 2], 3)
     with pytest.raises(InvalidInputError, match="1-dimensional"):
         target_to_polars(np.zeros((2, 2)), 2)
+
+
+@pytest.mark.parametrize(
+    "y",
+    [
+        [1.0, None, 0.0, 1.0],
+        [1, pd.NA, 0, 1],
+        np.array([1, np.float32("nan"), 0, 1], dtype=object),
+        np.array([np.int64(1), None, np.int64(0), np.int64(1)], dtype=object),
+        pd.Series([True, None, False, True], dtype="boolean"),
+        pd.Series([1, None, 0, 1], dtype="Int64"),
+    ],
+)
+def test_numeric_target_with_missing_values_is_float64(y) -> None:
+    out = target_to_polars(y, 4)["target"]
+    assert out.dtype == pl.Float64
+    assert out.to_list() == [1.0, None, 0.0, 1.0]
+    X = pl.DataFrame({"c": ["a", "a", "b", "b"]})
+    featrs.TargetEncoder().fit(X, y)
+
+
+def test_object_target_of_strings_and_missing_values_stays_string() -> None:
+    out = target_to_polars(np.array(["a", None, pd.NA], dtype=object), 3)["target"]
+    assert out.dtype == pl.String
+    assert out.to_list() == ["a", None, None]
+
+
+def test_object_target_past_the_float_range_stays_string() -> None:
+    out = target_to_polars(np.array([10**400, None], dtype=object), 2)["target"]
+    assert out.dtype == pl.String
+
+
+def test_pandas_na_in_an_object_array_is_missing() -> None:
+    ohe = featrs.OneHotEncoder().fit(np.array([["a"], [pd.NA], ["b"]], dtype=object))
+    assert list(ohe.get_feature_names_out()) == ["x0_a", "x0_b"]

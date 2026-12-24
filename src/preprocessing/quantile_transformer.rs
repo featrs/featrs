@@ -524,6 +524,7 @@ fn is_degenerate(lo: f64, hi: f64) -> bool {
 /// - Values below `min_ref` map to `0.0`.
 /// - Values above `max_ref` map to `1.0`.
 /// - Values between adjacent references get a linearly interpolated rank.
+/// - A value equal to a run of tied references gets the middle rank of the run.
 fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q: usize) -> f64 {
     if is_degenerate(min_ref, max_ref) {
         return 0.5;
@@ -536,8 +537,14 @@ fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q
     }
 
     let lo = match references.binary_search_by(|r| r.partial_cmp(&v).unwrap_or(Ordering::Equal)) {
-        Ok(i) => {
-            return i as f64 / (n_q - 1) as f64;
+        Ok(_) => {
+            // Tied training values repeat a reference. Use the middle of the
+            // run, so the result does not depend on which duplicate the
+            // search lands on (issue #201).
+            // Two binary searches: a long run of ties costs no more than a short one.
+            let first = references.partition_point(|r| *r < v);
+            let last = references.partition_point(|r| *r <= v) - 1;
+            return (first + last) as f64 / 2.0 / (n_q - 1) as f64;
         }
         Err(i) => {
             if i == 0 {
@@ -593,6 +600,20 @@ mod tests {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0, 4.0, 5.0]));
         let b = Column::from(Series::new("b".into(), &[10.0f64, 20.0, 30.0, 40.0, 50.0]));
         DataFrame::new(5, vec![a, b]).unwrap()
+    }
+
+    #[test]
+    fn test_a_tied_reference_maps_to_the_middle_of_its_run() {
+        let refs = [0.0, 1.0, 1.0, 1.0, 2.0];
+        let rank = |v| map_value_to_rank(v, 0.0, 2.0, &refs, refs.len());
+        assert_eq!(rank(1.0), 0.5);
+        // Either side of the run interpolates to its first and last knot.
+        assert!((rank(1.0 - 1e-12) - 0.25).abs() < 1e-9);
+        assert!((rank(1.0 + 1e-12) - 0.75).abs() < 1e-9);
+        // A run that reaches the top still has the bounds of the grid.
+        let refs = [0.0, 1.0, 2.0, 2.0];
+        assert_eq!(map_value_to_rank(1.0, 0.0, 2.0, &refs, 4), 1.0 / 3.0);
+        assert_eq!(map_value_to_rank(2.0, 0.0, 2.0, &refs, 4), 1.0);
     }
 
     #[test]

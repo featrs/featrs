@@ -11,25 +11,21 @@ from hypothesis.extra.numpy import arrays
 from sklearn import preprocessing as skp
 
 import featrs
-from featrs.exceptions import InvalidInputError, InvalidParameterError
+from featrs.exceptions import ComputationError, InvalidInputError, InvalidParameterError
 
 
 def _powers(name: str, n_features: int) -> tuple[int, ...]:
     """The exponent vector a featrs PolynomialFeatures column name stands for.
 
-    Names (for inputs ``x0, x1, ...``): ``bias``, ``x0``, ``x0^`` (square),
-    ``x0_x2_inter`` (product of distinct features).
+    Names (for inputs ``x0, x1, ...``): ``bias``, ``x0``, ``x0^3`` (cube),
+    ``x0^2_x2_inter`` (product of more than one feature).
     """
     powers = [0] * n_features
     if name == "bias":
         return tuple(powers)
-    if name.endswith("_inter"):
-        for part in name.removesuffix("_inter").split("_"):
-            powers[int(part[1:])] = 1
-    elif name.endswith("^"):
-        powers[int(name[1:-1])] = 2
-    else:
-        powers[int(name[1:])] = 1
+    for part in name.removesuffix("_inter").split("_"):
+        column, _, exponent = part.partition("^")
+        powers[int(column[1:])] = int(exponent or 1)
     return tuple(powers)
 
 
@@ -41,7 +37,9 @@ def _powers(name: str, n_features: int) -> tuple[int, ...]:
         (2, False, False),
         (2, True, True),
         (3, True, False),
+        (3, False, True),
         (4, True, True),
+        (4, False, False),
     ],
 )
 def test_polynomial_features_parity(degree, interaction_only, include_bias, rng) -> None:
@@ -63,14 +61,14 @@ def test_polynomial_features_parity(degree, interaction_only, include_bias, rng)
 def test_polynomial_features_names_and_order() -> None:
     df = pl.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
     out = featrs.PolynomialFeatures().fit_transform(df)
-    assert out.columns == ["bias", "b", "a", "b^", "a_b_inter", "a^"]
+    assert out.columns == ["bias", "b", "a", "b^2", "a_b_inter", "a^2"]
     assert out.row(1) == (1.0, 4.0, 2.0, 16.0, 8.0, 4.0)
 
 
 def test_polynomial_features_passes_other_columns_through() -> None:
     df = pl.DataFrame({"a": [1.0, 2.0], "id": [7, 8], "s": ["u", "v"]})
     out = featrs.PolynomialFeatures(include_bias=False).fit_transform(df)
-    assert out.columns == ["a", "a^", "id", "s"]
+    assert out.columns == ["a", "a^2", "id", "s"]
     assert out["s"].to_list() == ["u", "v"]
 
 
@@ -78,16 +76,15 @@ def test_polynomial_features_nulls_propagate() -> None:
     df = pl.DataFrame({"a": [1.0, None, 3.0], "b": [2.0, 2.0, None]})
     out = featrs.PolynomialFeatures(include_bias=False).fit_transform(df)
     assert out["a_b_inter"].to_list() == [2.0, None, None]
-    assert out["a^"].to_list() == [1.0, None, 9.0]
+    assert out["a^2"].to_list() == [1.0, None, 9.0]
     arr = featrs.PolynomialFeatures().fit_transform(df.to_numpy())
-    assert np.isnan(arr[1]).sum() == 3  # x0, x0^ and the interaction
+    assert np.isnan(arr[1]).sum() == 3  # x0, x0^2 and the interaction
 
 
 @pytest.mark.parametrize(
     ("params", "match"),
     [
         ({"degree": 0}, "degree must be >= 1"),
-        ({"degree": 3}, "requires interaction_only=True"),
         ({"degree": -1}, "negative"),
     ],
 )
@@ -95,6 +92,15 @@ def test_polynomial_features_invalid_degree(params, match) -> None:
     est = featrs.PolynomialFeatures(**params)
     with pytest.raises(InvalidParameterError, match=match):
         est.fit(np.ones((3, 2)))
+
+
+def test_polynomial_features_degree_three_names_every_power() -> None:
+    df = pl.DataFrame({"a": [2.0], "b": [3.0]})
+    out = featrs.PolynomialFeatures(degree=3, include_bias=False).fit_transform(df)
+    assert out.columns == [
+        "b", "a", "b^2", "a_b_inter", "a^2", "b^3", "a_b^2_inter", "a^2_b_inter", "a^3",
+    ]  # fmt: skip
+    assert out.row(0) == (3.0, 2.0, 9.0, 6.0, 4.0, 27.0, 18.0, 12.0, 8.0)
 
 
 def test_polynomial_features_bias_name_collision() -> None:
@@ -176,6 +182,13 @@ def test_ratio_features_reciprocal_and_zero_epsilon() -> None:
     assert out.columns == ["x", "y", "x_div_y", "y_div_x"]
     assert out["x_div_y"].to_list() == [0.5, np.inf]
     assert out["y_div_x"].to_list() == [2.0, 0.0]
+
+
+def test_ratio_features_zero_divisor_overflow_raises() -> None:
+    # 1e300 / 1e-12 is outside the Float64 range (issue #639).
+    df = pl.DataFrame({"a": [1e300], "b": [0.0]})
+    with pytest.raises(ComputationError, match="overflow"):
+        featrs.RatioFeatures().fit_transform(df)
 
 
 def test_ratio_features_missing_values() -> None:

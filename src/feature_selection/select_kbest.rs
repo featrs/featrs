@@ -7,6 +7,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::subset_names;
 use crate::traits::{Error, FitSupervised, Result, Transform};
+use crate::util::add_exact;
 use polars::prelude::*;
 
 /// Scoring function for [`SelectKBest`].
@@ -299,6 +300,74 @@ impl ScoreFunction for FClassif {
     }
 }
 
+/// The squared correlation from which [`FRegression`] scores a feature by its
+/// residuals instead of by `1 - r²`.
+const NEAR_PERFECT_R_SQUARED: f64 = 1.0 - 1e-6;
+
+/// `a - b` as a rounded difference and its exact rounding error.
+fn exact_difference(a: f64, b: f64) -> (f64, f64) {
+    let difference = a - b;
+    let b_part = a - difference;
+    let a_part = difference + b_part;
+    (difference, (a - a_part) + (b_part - b))
+}
+
+/// `a * b` as a rounded product and its exact rounding error.
+fn exact_product(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b;
+    (product, a.mul_add(b, -product))
+}
+
+/// Whether every `(feature, target)` pair lies exactly on one line.
+///
+/// Compares the slopes from the first point without any rounding, so a
+/// feature that is off by one bit is told apart from an exact one (gh-502).
+/// The caller has checked that the feature varies and that differences
+/// between its values, and between target values, are finite.
+fn exactly_linear(points: &[(f64, f64)]) -> bool {
+    // A power of two at most twice as small as the largest magnitude. Dividing
+    // by it is exact, and keeps the products below in range.
+    let unit = |max: f64| f64::from_bits(max.to_bits() & 0x7ff0_0000_0000_0000);
+    let (max_x, max_y) = points.iter().fold((0.0_f64, 0.0_f64), |(x, y), p| {
+        (x.max(p.0.abs()), y.max(p.1.abs()))
+    });
+    let unit_x = unit(max_x).max(f64::MIN_POSITIVE);
+    let unit_y = unit(max_y).max(f64::MIN_POSITIVE);
+    let Some(&(x0, y0)) = points.first() else {
+        return true;
+    };
+    let from_first = |&(x, y): &(f64, f64)| {
+        (
+            exact_difference(x / unit_x, x0 / unit_x),
+            exact_difference(y / unit_y, y0 / unit_y),
+        )
+    };
+    let Some((dx, dy)) = points
+        .iter()
+        .max_by(|a, b| (a.0 - x0).abs().total_cmp(&(b.0 - x0).abs()))
+        .map(from_first)
+    else {
+        return true;
+    };
+
+    points.iter().all(|point| {
+        let (px, py) = from_first(point);
+        // px * dy == py * dx, as sums of exact products.
+        if px.1 == 0.0 && py.1 == 0.0 && dx.1 == 0.0 && dy.1 == 0.0 {
+            return exact_product(px.0, dy.0) == exact_product(py.0, dx.0);
+        }
+        let mut difference = Vec::with_capacity(16);
+        for (a, b, sign) in [(px, dy, 1.0), (py, dx, -1.0)] {
+            for (p, q) in [(a.0, b.0), (a.0, b.1), (a.1, b.0), (a.1, b.1)] {
+                let (product, error) = exact_product(p, q);
+                add_exact(&mut difference, sign * product);
+                add_exact(&mut difference, sign * error);
+            }
+        }
+        difference.is_empty()
+    })
+}
+
 /// F-value from regression scoring function.
 ///
 /// Computes the F-statistic for the significance of the linear relationship
@@ -310,11 +379,12 @@ impl ScoreFunction for FClassif {
 ///
 /// Where `r` is the Pearson correlation between the feature and the target and
 /// `n` is the number of usable observations. Higher F-values indicate a
-/// stronger linear relationship. A feature that is perfectly linearly related
-/// to the target scores positive infinity; a constant feature, a constant
-/// target, and any feature with fewer than three usable observations score
-/// zero. Rows with a null or non-finite feature or target value are excluded per
-/// column, and `n` is the number of remaining observations. Deviations outside the
+/// stronger linear relationship. A feature whose values lie exactly on a line
+/// with the target scores positive infinity; any other feature stays finite,
+/// even when its squared correlation rounds to one. A constant feature, a
+/// constant target, and any feature with fewer than three usable observations
+/// score zero. Rows with a null or non-finite feature or target value are
+/// excluded per column, and `n` is the number of remaining observations. Deviations outside the
 /// finite `f64` range are rejected with [`Error::InvalidInput`]; center or
 /// scale the feature and target before scoring.
 ///
@@ -453,10 +523,29 @@ impl ScoreFunction for FRegression {
                 0.0
             } else {
                 let r_squared = (ss_cross * ss_cross) / (ss_feature * ss_target);
-                if r_squared >= 1.0 {
+                if r_squared < NEAR_PERFECT_R_SQUARED {
+                    r_squared / (1.0 - r_squared) * (n - 2.0)
+                } else if exactly_linear(&observed) {
                     f64::INFINITY
                 } else {
-                    r_squared / (1.0 - r_squared) * (n - 2.0)
+                    // `1 - r²` is mostly rounding error this close to one, and
+                    // can be zero for an imperfect fit (gh-502). The residuals
+                    // do not subtract two nearly equal sums.
+                    let slope = ss_cross / ss_feature;
+                    let residuals: Vec<f64> = feature_devs
+                        .iter()
+                        .zip(&target_devs)
+                        .map(|(&feature_dev, &target_dev)| {
+                            target_dev / target_scale - slope * (feature_dev / feature_scale)
+                        })
+                        .collect();
+                    // The rounded means can leave a common offset.
+                    let offset = residuals.iter().sum::<f64>() / n;
+                    let ss_residual: f64 = residuals.iter().map(|r| (r - offset).powi(2)).sum();
+                    // Residuals below the rounding of the deviations carry no
+                    // information; the floor keeps the score finite.
+                    let floor = n * f64::EPSILON * f64::EPSILON;
+                    ss_cross * slope / ss_residual.max(floor) * (n - 2.0)
                 }
             };
 
@@ -589,7 +678,8 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
         });
 
         let k = self.k.min(scores.len());
-        let selected: Vec<String> = scores.iter().take(k).map(|(n, _)| n.clone()).collect();
+        let top: Vec<String> = scores.iter().take(k).map(|(n, _)| n.clone()).collect();
+        let selected = super::in_input_order(&x, &top);
 
         self.scores = Some(scores);
         self.selected_columns = Some(selected);
@@ -1145,6 +1235,52 @@ mod tests {
     }
 
     #[test]
+    fn test_score_selectors_emit_selected_columns_in_input_order() {
+        // "perfect" scores highest but comes last, so a score-ordered output
+        // would put it first (#687).
+        let features = df!(
+            "weak" => [0.0f64, 0.4, 0.2, 0.9, 1.0, 0.6],
+            "flat" => [1.0f64, 2.0, 1.0, 2.0, 1.0, 2.0],
+            "perfect" => [0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0]
+        )
+        .unwrap();
+        let y = DataFrame::new(6, vec![make_target_col()]).unwrap();
+        let names = |df: DataFrame| -> Vec<String> {
+            df.get_column_names()
+                .iter()
+                .map(|n| n.to_string())
+                .collect()
+        };
+
+        let mut skb = SelectKBest::new(2, Box::new(FClassif::new()));
+        skb.fit(features.clone(), y.clone()).unwrap();
+        assert_eq!(skb.scores().unwrap()[0].0, "perfect");
+        assert_eq!(
+            names(skb.transform(features.clone()).unwrap()),
+            ["weak", "perfect"]
+        );
+
+        let mut sp = crate::feature_selection::SelectPercentile::new().percentile(50.0);
+        sp.fit(features.clone(), y.clone()).unwrap();
+        assert_eq!(
+            names(sp.transform(features.clone()).unwrap()),
+            ["weak", "perfect"]
+        );
+
+        let mut mi = crate::feature_selection::MutualInformationSelector::new().k(2);
+        mi.fit(features.clone(), y).unwrap();
+        let top: Vec<&str> = mi.scores().unwrap()[..2]
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let expected: Vec<&str> = ["weak", "flat", "perfect"]
+            .into_iter()
+            .filter(|n| top.contains(n))
+            .collect();
+        assert_eq!(names(mi.transform(features).unwrap()), expected);
+    }
+
+    #[test]
     fn test_select_kbest_ranks_perfect_separator_first() {
         let features = DataFrame::new(
             6,
@@ -1260,6 +1396,19 @@ mod tests {
         let scores = f_regression_scores(feature, target);
 
         assert_eq!(scores, vec![("linear".to_string(), f64::INFINITY)]);
+    }
+
+    #[test]
+    fn test_f_regression_near_perfect_stays_finite() {
+        // gh-502: a 1e-9 residual rounds r² to exactly one, but the fit is
+        // not exact. The score must stay finite and below the exact fit.
+        let feature = Column::from(Series::new("near".into(), &[0.0f64, 1.0 + 1e-9, 2.0, 3.0]));
+        let target = Column::from(Series::new("target".into(), &[0.0f64, 1.0, 2.0, 3.0]));
+
+        let scores = f_regression_scores(feature, target);
+
+        assert!(scores[0].1.is_finite(), "near scored {}", scores[0].1);
+        assert!(scores[0].1 > 1e18, "near scored {}", scores[0].1);
     }
 
     #[test]

@@ -24,6 +24,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `PolynomialFeatures` names a power with its exponent: `a^2` (was `a^`), and
+  a product with powers as `a^2_b_inter`. Products of distinct columns keep
+  their `a_b_inter` names. `degree >= 3` without `interaction_only` now works,
+  in Rust and Python, instead of failing on colliding names (#691).
+- `SelectKBest`, `SelectPercentile` and `MutualInformationSelector` emit
+  the selected columns in input order instead of highest score first, so
+  `transform` matches `get_support()` and `get_feature_names_out()` as in
+  scikit-learn. Which columns are selected is unchanged, and `scores()`
+  still lists the scores highest first (#687).
+- `SimpleImputer` learns a fill value for every `Float64` column, so a value
+  that first goes missing at `transform` is filled instead of passed through.
+  Every `Float64` column of the fit frame is now required at `transform`
+  (#202).
 - `RollingAggregator` now limits work across all columns in each transform
   to 100 million units by default. Mean, sum and standard deviation count
   each element in complete windows without nulls. Min and max count rows
@@ -83,6 +96,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Winsorizer` clips at the exact data point when a quantile falls on one.
+  Going through a percentage turned `quantiles(0.29, 0.57)` on `0..=100` into
+  `28.999999999999996` and `56.99999999999999` (#654).
+- `OnlineStatistics` moves its origin to the mean once the values have
+  cancelled, so a later small value is not rounded away: `1e16, -1e16, 1.0`
+  (added or merged) had mean 0 instead of 1/3 (#655).
+- `StandardScaler` and `MinMaxScaler` `transform_lazy` fail the collect on a
+  finite value whose scaled result overflows, as eager `transform` does,
+  instead of returning `±inf` (#650).
+- The error for an overflowed statistic reads the same in `StandardScaler`,
+  `MinMaxScaler`, `RobustScaler`, `MaxAbsScaler`, `Normalizer` and
+  `SimpleImputer`: `<who>: <statistic> overflowed or is not finite. Input
+  values are too large for f64 computation.` `RobustScaler`'s median and
+  `MaxAbsScaler` lacked the "overflowed or" clause (#373).
+- `PowerTransformer` with `standardize(true)` fits varying columns whose
+  transformed standard deviation is below `f64::EPSILON`, such as
+  `[1e-20, 2e-20, 3e-20, 5e-20, 8e-20]`, instead of rejecting them as
+  constant. Constant columns, and columns the power transform collapses to
+  rounding noise, are still rejected (#641).
+- `MissingIndicator` now marks `NaN` in float columns as missing, like
+  `SimpleImputer` and `AutoImputer`, so the indicator flags exactly the cells
+  the imputers fill. A Polars `NaN` was marked `0.0` before (#690).
+- `DataQualityReport` no longer misses outliers at extreme scales: a column
+  whose squared deviations underflow (eleven zeros and one `1e-200`) now gets
+  its true standard deviation and z-score outlier, and the MAD rule compares
+  deviations past `f64::MAX` at half scale instead of as `inf > inf` (#657).
+- `OrdinalEncoder`, `CountEncoder` and `FrequencyEncoder` no longer drop a
+  `String` column that is all null at `fit`: it stays in the output and
+  encodes to all null. `OneHotEncoder` documents that such a column has no
+  categories and so no output column (#203).
+- Python `TimeSince(reference=...)` rejects `NaT` (`np.datetime64("NaT")` or
+  `pd.NaT`) with `InvalidParameterError`. A NumPy `NaT` was read as
+  `i64::MIN` microseconds, so every duration came out about 1e8 days (#661).
+- Python: a numeric or nullable boolean target with `None` or `pd.NA` (such as
+  `[1.0, None, 0.0]` or a pandas `boolean` Series) is a `Float64` target with
+  nulls instead of a `String` one that supervised estimators reject, and
+  `pd.NA` or `pd.NaT` in an object array is missing instead of the category
+  `"<NA>"` (#660).
+- `QuantileTransformer` maps a value equal to a run of tied quantile
+  references to the middle rank of the run. It took the
+  rank of whichever duplicate the search found, so a tied value jumped half
+  the output range away from values just below it (#201).
+- `AutoPipeline` no longer target-encodes against a single-class integer or
+  boolean target, which turned every high-cardinality category into the same
+  constant. It needs exactly two classes, as documented, and hashes
+  otherwise (#645).
+- `CorrelationThreshold` with `threshold(1.0)` keeps a pair whose Pearson
+  correlation is close to but below 1, such as `[0, 1, 2]` and
+  `[0, 1.000001, 2]`. Only a gap within the rounding error of the sums
+  (`4 * n * EPSILON`, at most the old `1e-12`) still counts as a perfect
+  correlation (#656).
+- Python: the encoders, `AutoTypeDetector` and the other estimators that
+  accept string columns read pandas `Categorical`, Polars `Categorical` and
+  `Enum`, and Arrow dictionary columns as strings. They were dropped,
+  rejected or classified as numeric (#647).
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
@@ -106,6 +174,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SelectKBest` does, so the column name breaks the tie between them (#658).
 - `TimeSince` converts `Datetime` deltas directly to the requested unit so
   values such as 11 seconds and 13 minutes are returned exactly (#653).
+- `DatetimeFeatures` day-of-year and `HolidayEncoder` now use the local
+  calendar date of timezone-aware datetimes (#642).
+- `FRegression` scores infinity only for a feature exactly on a line with the
+  target. A near-perfect feature could tie with it and win by column order
+  (#502).
+- `RollingAggregator` and `ExpandingAggregator` sums and means no longer lose
+  small values next to large ones that cancel, in any order or at any scale
+  (#507).
 - `RatioFeatures` reports the generated column when finite inputs overflow
   with a nonzero adjusted divisor. With the divisor floor disabled, exact
   division by zero retains its IEEE-754 behavior (#555).

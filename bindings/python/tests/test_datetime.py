@@ -235,6 +235,9 @@ def test_time_since_timezone_aware() -> None:
         ({"unit": "years"}, "unit must be one of"),
         ({"reference": "median"}, "reference must be"),
         ({"reference": 1_700_000_000}, "reference must be"),
+        ({"reference": np.datetime64("NaT")}, "must not be NaT"),
+        ({"reference": np.datetime64("NaT", "us")}, "must not be NaT"),
+        ({"reference": pd.NaT}, "must not be NaT"),
         ({"columns": []}, "columns must not be empty"),
     ],
 )

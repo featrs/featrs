@@ -94,14 +94,57 @@ def _nan_to_null(df: pl.DataFrame) -> pl.DataFrame:
     return df.with_columns(pl.col(floats).fill_nan(None))
 
 
+def _is_missing(v: object) -> bool:
+    """None, a Python or NumPy NaN, or pandas' NA or NaT (without importing pandas)."""
+    if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)):
+        return True
+    t = type(v)
+    return t.__module__.startswith("pandas") and t.__name__ in ("NAType", "NaTType")
+
+
+def categoricals_as_strings(df: pl.DataFrame, columns: Sequence[str] | None) -> pl.DataFrame:
+    """Cast ``Categorical`` and ``Enum`` columns, all or those named, to ``String``.
+
+    pandas ``Categorical`` and Arrow dictionary columns arrive as Polars
+    ``Categorical``; the encoders read ``String`` columns only.
+    """
+    cats = [
+        n
+        for n, dt in df.schema.items()
+        if isinstance(dt, (pl.Categorical, pl.Enum)) and (columns is None or n in columns)
+    ]
+    if not cats:
+        return df
+    return df.with_columns(pl.col(cats).cast(pl.String))
+
+
 def _string_column(name: str, values: npt.NDArray[Any]) -> pl.Series:
     out: list[str | None] = []
     for v in values.tolist():
-        if v is None or (isinstance(v, float) and np.isnan(v)):
-            out.append(None)
-        else:
-            out.append(str(v))
+        out.append(None if _is_missing(v) else str(v))
     return pl.Series(name, out, dtype=pl.String)
+
+
+def _numeric_object_target(values: npt.NDArray[Any]) -> pl.Series | None:
+    """A ``Float64`` target from an object array of numbers and missing values.
+
+    ``np.asarray([1.0, None])`` and a pandas nullable ``boolean`` Series are
+    ``object`` arrays; without this they would become ``String`` targets.
+    """
+    out: list[float | None] = []
+    for v in values.tolist():
+        if _is_missing(v):
+            out.append(None)
+        elif isinstance(v, (bool, int, float, np.bool_, np.integer, np.floating)):
+            try:
+                out.append(float(v))
+            except OverflowError:  # a Python int past the Float64 range
+                return None
+        else:
+            return None
+    if all(v is None for v in out):
+        return None
+    return pl.Series("target", out, dtype=pl.Float64)
 
 
 def _from_array(X: Any, names: Sequence[str] | None, dtype: ArrayDtype) -> pl.DataFrame:
@@ -218,7 +261,8 @@ def to_polars(
 def target_to_polars(y: Any, n_rows: int) -> pl.DataFrame:
     """Convert a target to the single-column frame featrs' supervised fit takes.
 
-    Numeric targets become ``Float64``; anything else becomes ``String``.
+    Numeric targets, including numbers mixed with ``None`` or ``pd.NA``, become
+    ``Float64``; anything else becomes ``String``.
     """
     if isinstance(y, pl.DataFrame) or _is_pandas_frame(y):
         if y.shape[1] != 1:
@@ -238,6 +282,8 @@ def target_to_polars(y: Any, n_rows: int) -> pl.DataFrame:
             raise InvalidInputError(f"y must be 1-dimensional, got shape {arr.shape}.")
         if arr.dtype.kind in "biuf":
             s = pl.Series("target", arr.astype(np.float64)).fill_nan(None)
+        elif arr.dtype == object and (numeric := _numeric_object_target(arr)) is not None:
+            s = numeric
         else:
             s = _string_column("target", arr)
     if s.len() != n_rows:

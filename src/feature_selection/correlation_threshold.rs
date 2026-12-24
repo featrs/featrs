@@ -299,8 +299,12 @@ fn pearson_values(a: &[f64], b: &[f64]) -> f64 {
     // exactly ±1. Floating-point noise can otherwise leave a perfectly
     // correlated pair at 0.9999999999999998, which would wrongly survive a
     // `threshold = 1.0` filter (the issue contract requires it to be removed).
+    // Only a gap within the rounding error of the length-n sums counts as
+    // noise, so a genuinely imperfect pair such as `[0, 1, 2]` vs
+    // `[0, 1.000001, 2]` (gap ~1.7e-13) keeps its value (issue #656).
     let r = r.clamp(-1.0, 1.0);
-    if (1.0 - r.abs()) < 1e-12 {
+    let tolerance = (4.0 * a.len() as f64 * f64::EPSILON).min(1e-12);
+    if (1.0 - r.abs()) < tolerance {
         r.signum()
     } else {
         r
@@ -500,6 +504,19 @@ mod tests {
         let out = ct.transform(df).unwrap();
         assert_eq!(out.width(), 1);
         assert_eq!(out.get_column_names()[0].as_str(), "a");
+    }
+
+    #[test]
+    fn test_threshold_one_keeps_an_imperfect_correlation() {
+        // The true correlation is ~0.999999999999833: close to 1, but well
+        // above rounding noise for three rows, so `threshold = 1.0` keeps both.
+        let df = frame(vec![
+            f64_col("a", &[0.0, 1.0, 2.0]),
+            f64_col("b", &[0.0, 1.000001, 2.0]),
+        ]);
+        let mut ct = CorrelationThreshold::new().threshold(1.0);
+        ct.fit(df.clone()).unwrap();
+        assert_eq!(ct.transform(df).unwrap().width(), 2);
     }
 
     #[test]

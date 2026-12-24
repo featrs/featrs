@@ -473,3 +473,38 @@ fn log_and_binarizer_literal_pattern_names_match_eager() {
         assert!(lazy.equals_missing(&eager), "binarizer: {lazy} vs {eager}");
     }
 }
+
+#[test]
+fn lazy_scalers_reject_overflow_like_eager() {
+    // Eager transform rejects a finite value whose scaled result overflows; the lazy plan
+    // returned inf for it (issue #650). Now its collect fails too, and a null stays null.
+    let one = |vals: &[f64]| frame(vec![Column::from(Series::new("x".into(), vals))]);
+    let mut standard = StandardScaler::new();
+    standard.fit(one(&[0.0, 1e-150])).unwrap();
+    let mut min_max = MinMaxScaler::new();
+    min_max.fit(one(&[0.0, 1e-300])).unwrap();
+    let scalers: [&dyn Fn(DataFrame) -> (bool, bool); 2] = [
+        &|x| {
+            let lazy = standard.transform_lazy(x.clone().lazy()).unwrap().collect();
+            (standard.transform(x).is_err(), lazy.is_err())
+        },
+        &|x| {
+            let lazy = min_max.transform_lazy(x.clone().lazy()).unwrap().collect();
+            (min_max.transform(x).is_err(), lazy.is_err())
+        },
+    ];
+    for check in scalers {
+        assert_eq!(check(one(&[1e200])), (true, true));
+        assert_eq!(check(one(&[0.5e-300, f64::INFINITY])), (false, false));
+    }
+    let with_null = frame(vec![Column::from(Series::new(
+        "x".into(),
+        &[Some(1e-150), None],
+    ))]);
+    let lazy = standard
+        .transform_lazy(with_null.clone().lazy())
+        .unwrap()
+        .collect()
+        .unwrap();
+    assert_frames_close(&lazy, &standard.transform(with_null).unwrap(), 0.0);
+}
