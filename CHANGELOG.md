@@ -106,6 +106,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MissingIndicator` now marks `NaN` in float columns as missing, like
   `SimpleImputer` and `AutoImputer`, so the indicator flags exactly the cells
   the imputers fill. A Polars `NaN` was marked `0.0` before (#690).
+- `DataQualityReport` no longer misses outliers at extreme scales: a column
+  whose squared deviations underflow (eleven zeros and one `1e-200`) now gets
+  its true standard deviation and z-score outlier, and the MAD rule compares
+  deviations past `f64::MAX` at half scale instead of as `inf > inf` (#657).
 
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic

@@ -607,11 +607,15 @@ fn mean_and_spread(vals: &[f64]) -> (f64, f64, f64) {
     let n = vals.len() as f64;
     let mean = vals.iter().sum::<f64>() / n;
     let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-    if mean.is_finite() && variance.is_finite() {
+    // A variance below the normal range may have lost squared deviations to
+    // underflow (eleven zeros and one 1e-200 give 0.0), so rescale it too.
+    if mean.is_finite() && variance.is_finite() && variance >= f64::MIN_POSITIVE {
         return (mean, variance, variance.sqrt());
     }
-    // Finite values that overflow are non-zero, so the scale is positive.
     let scale = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return (mean, variance, 0.0);
+    }
     // Keep a finite direct mean: recomputing it at the reduced scale would
     // drop contributions far below `scale` (e.g. the 1e-16 in
     // `[1e308, -1e308, 1e-16]`).
@@ -709,13 +713,20 @@ fn outlier_info(vals: &[f64], sorted: &[f64]) -> OutlierInfo {
 
     let median = percentile_sorted(sorted, 50.0);
     let mut devs: Vec<f64> = vals.iter().map(|v| (v - median).abs()).collect();
-    devs.sort_by(|a, b| a.total_cmp(b));
-    let mad = percentile_sorted(&devs, 50.0);
+    // A deviation past `f64::MAX` makes `inf > inf` false. Measure every
+    // deviation at half scale then, where none can overflow.
+    if devs.iter().any(|d| d.is_infinite()) {
+        devs = vals
+            .iter()
+            .map(|v| (v / 2.0 - median / 2.0).abs())
+            .collect();
+    }
+    let mut sorted_devs = devs.clone();
+    sorted_devs.sort_by(|a, b| a.total_cmp(b));
+    let mad = percentile_sorted(&sorted_devs, 50.0);
     let spread = 1.4826 * mad;
     let mad_outlier_count = if spread > 0.0 {
-        vals.iter()
-            .filter(|v| (**v - median).abs() > 3.0 * spread)
-            .count()
+        devs.iter().filter(|d| **d > 3.0 * spread).count()
     } else {
         0
     };
@@ -2060,6 +2071,30 @@ mod tests {
         let stats = c.statistics.as_ref().unwrap();
         assert!(stats.mean.is_finite() && stats.std.is_finite());
         assert_eq!(c.outliers.as_ref().unwrap().zscore_outlier_count, 1);
+    }
+
+    #[test]
+    fn test_zscore_outlier_is_counted_when_the_variance_underflows() {
+        // The squared deviations underflow to 0, but std = sqrt(11) * 1e-200
+        // / 12 is representable and the last value lies sqrt(11) > 3 sds out.
+        let mut vals = vec![0.0_f64; 11];
+        vals.push(1e-200);
+        let r = report(&df(vec![col("x", &vals)]));
+        let c = column(&r, "x");
+        let std = c.statistics.as_ref().unwrap().std;
+        let expected = 11.0_f64.sqrt() * 1e-200 / 12.0;
+        assert!((std - expected).abs() <= 1e-15 * expected, "{std:e}");
+        assert_eq!(c.outliers.as_ref().unwrap().zscore_outlier_count, 1);
+    }
+
+    #[test]
+    fn test_mad_outlier_past_f64_max_deviation_is_counted() {
+        // Median 1e308, MAD 4.5e307: -1.7e308 is 2.7e308 from the median,
+        // past the 2.0e308 fence, and both sides overflow when unscaled.
+        let vals = [-1.7e308_f64, 5.5e307, 1e308, 1.45e308, 1.5e308];
+        let r = report(&df(vec![col("x", &vals)]));
+        let o = column(&r, "x").outliers.as_ref().unwrap();
+        assert_eq!(o.mad_outlier_count, 1);
     }
 
     #[test]
