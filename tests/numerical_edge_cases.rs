@@ -410,15 +410,19 @@ fn run(case: &Case, df: &DataFrame) -> Outcome {
 
 /// The non-null values of every float column in `df`, with the column name.
 fn float_values(df: &DataFrame) -> Vec<(String, f64)> {
-    df.columns()
-        .iter()
-        .filter(|c| c.dtype().is_float())
-        .flat_map(|c| {
-            let values = c.cast(&DataType::Float64).unwrap();
-            let values: Vec<f64> = values.f64().unwrap().iter().flatten().collect();
-            values.into_iter().map(|v| (c.name().to_string(), v))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for c in df.columns().iter().filter(|c| c.dtype().is_float()) {
+        let values = c.cast(&DataType::Float64).unwrap();
+        out.extend(
+            values
+                .f64()
+                .unwrap()
+                .iter()
+                .flatten()
+                .map(|v| (c.name().to_string(), v)),
+        );
+    }
+    out
 }
 
 fn all_finite(df: &DataFrame) -> bool {
@@ -786,10 +790,7 @@ fn f01_degenerate_columns_error_rather_than_warn() {
         ),
         ("MinMaxScaler", MinMaxScaler::new().fit(constant.clone())),
         ("RobustScaler", RobustScaler::new().fit(constant.clone())),
-        (
-            "PowerTransformer",
-            PowerTransformer::new().fit(constant.clone()),
-        ),
+        ("PowerTransformer", PowerTransformer::new().fit(constant)),
     ];
     for (name, result) in results {
         let err = result.expect_err(name);

@@ -720,7 +720,7 @@ mod tests {
             .rule(ColumnPredicate::IsInt, Box::new(Passthrough));
         let df = make_test_df();
 
-        cp.fit(df.clone()).unwrap();
+        cp.fit(df).unwrap();
         let a = cp.assignments().unwrap();
         assert_eq!(
             a,
@@ -1037,7 +1037,7 @@ mod tests {
         let mut cp = ConditionalPipeline::new()
             .rule(ColumnPredicate::IsFloat64, Box::new(StandardScaler::new()));
         let df = make_test_df();
-        cp.fit(df.clone()).unwrap();
+        cp.fit(df).unwrap();
         let renamed = DataFrame::new(3, vec![f64_col("other", &[1.0, 2.0, 3.0])]).unwrap();
         let err = cp.transform(renamed).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");

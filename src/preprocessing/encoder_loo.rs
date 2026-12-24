@@ -1988,7 +1988,7 @@ mod tests {
 
     #[test]
     fn test_transform_unseen_order_invariant_across_multilevel_cancellation() {
-        fn permutations(values: Vec<f64>) -> Vec<Vec<f64>> {
+        fn permutations(mut values: Vec<f64>) -> Vec<Vec<f64>> {
             fn permute(values: &mut Vec<f64>, start: usize, out: &mut Vec<Vec<f64>>) {
                 if start == values.len() {
                     out.push(values.clone());
@@ -2001,7 +2001,7 @@ mod tests {
                 }
             }
             let mut out = Vec::new();
-            permute(&mut values.clone(), 0, &mut out);
+            permute(&mut values, 0, &mut out);
             out
         }
         fn encode_unseen(targets: &[f64]) -> Vec<f64> {

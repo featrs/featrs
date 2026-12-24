@@ -14,6 +14,16 @@ categories = ["science", "data-structures"]
 [package.metadata.docs.rs]
 all-features = true
 
+[lints.rust]
+future_incompatible = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+
+[lints.clippy]
+perf = { level = "deny", priority = -1 }
+# Not in `perf`: `redundant_clone` and `needless_collect` are nursery lints.
+redundant_clone = "deny"
+needless_collect = "deny"
+
 [workspace]
 # The Python bindings (bindings/python) are a workspace member so they share
 # Cargo.lock and target/ with the core crate. `default-members` keeps plain

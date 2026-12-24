@@ -132,7 +132,7 @@ impl Transform<DataFrame> for Difference {
         if !self.fitted {
             return Err(Error::NotFitted("Difference".into()));
         }
-        let mut out = x.clone();
+        let mut out = x;
 
         for col in &self.columns {
             let s = out.column(col.as_str()).map_err(|e| {

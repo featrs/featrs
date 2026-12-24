@@ -674,7 +674,7 @@ impl AutoPipeline {
         // Duplicate removal is probed on the post-constant frame so the plan
         // names the columns that actually reach the encoder.
         let mut deduplicated = false;
-        let mut planned_names = survivors_after_constant.clone();
+        let mut planned_names = survivors_after_constant;
         if config.remove_duplicates {
             let mut remover = DuplicateColumnRemover::new();
             remover.fit(after_constant.clone())?;
@@ -1784,7 +1784,7 @@ mod tests {
             f64_column("b", &[4.0, 5.0, 6.0]),
         ]);
         let mut auto = AutoPipeline::new(AutoPipelineConfig::default());
-        auto.fit(x.clone()).unwrap();
+        auto.fit(x).unwrap();
 
         let missing = frame(vec![f64_column("a", &[1.0, 2.0, 3.0])]);
         assert!(matches!(
@@ -1856,7 +1856,7 @@ mod tests {
             f64_column("b", &[4.0, 5.0, 6.0, 7.0]),
         ]);
         let mut auto = AutoPipeline::new(AutoPipelineConfig::default().target("y"));
-        auto.fit(x.clone()).unwrap();
+        auto.fit(x).unwrap();
 
         // The target may sit anywhere, or be absent: only feature order counts.
         let moved_target = frame(vec![
@@ -2129,7 +2129,7 @@ mod tests {
         let first = frame(vec![f64_column("a", &[1.0, 2.0, 3.0])]);
         let mut auto =
             AutoPipeline::new(AutoPipelineConfig::default().scaler(AutoScalerConfig::default()));
-        auto.fit(first.clone()).unwrap();
+        auto.fit(first).unwrap();
         assert_eq!(
             auto.prepared_pipeline().unwrap().steps()[0].0,
             "column_transformers"

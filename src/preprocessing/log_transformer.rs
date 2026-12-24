@@ -354,7 +354,7 @@ impl Transform<DataFrame> for LogTransformer {
             ));
         }
 
-        let mut out = x.clone();
+        let mut out = x;
 
         for name in &self.fitted_columns {
             replace_f64_column(&mut out, name, "LogTransformer", "transform", |v| {
@@ -446,7 +446,7 @@ impl InverseTransform<DataFrame> for LogTransformer {
             ));
         }
 
-        let mut out = x.clone();
+        let mut out = x;
 
         for name in &self.fitted_columns {
             replace_f64_column(

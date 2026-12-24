@@ -974,7 +974,7 @@ mod tests {
         let expected = two_pass.transform(df.clone()).unwrap();
 
         let mut one_pass = CachedPipeline::new(two_step_pipeline());
-        let got = one_pass.fit_transform(df.clone()).unwrap();
+        let got = one_pass.fit_transform(df).unwrap();
 
         assert!(got.equals_missing(&expected), "{got:?} != {expected:?}");
         // Not merely null-tolerant equality: same schema, values and order.

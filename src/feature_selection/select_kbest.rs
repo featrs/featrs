@@ -1333,7 +1333,7 @@ mod tests {
     fn test_select_kbest_failed_refit_clears_state() {
         let mut sel = SelectKBest::new(1, Box::new(FClassif::new()));
         let target = DataFrame::new(6, vec![make_target_col()]).unwrap();
-        sel.fit(make_features(), target.clone()).unwrap();
+        sel.fit(make_features(), target).unwrap();
 
         let two_targets = DataFrame::new(
             6,

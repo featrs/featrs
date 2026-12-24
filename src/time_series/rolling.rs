@@ -368,7 +368,7 @@ impl Transform<DataFrame> for RollingAggregator {
             return Err(Error::NotFitted("RollingAggregator".into()));
         }
         let mut budget = self.reserve_work(&x)?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for col in &self.columns {
             let s = Self::source(&out, col)?.as_materialized_series();

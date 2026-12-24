@@ -561,10 +561,7 @@ mod tests {
         let x = df!("huge" => [-1.5e154_f64, 1.5e154], "small" => [1.0, 5.0]).unwrap();
         let mut eager = VarianceThreshold::new(f64::INFINITY);
         eager.fit(x.clone()).unwrap();
-        assert_eq!(
-            eager.transform(x.clone()).unwrap().get_column_names(),
-            &["huge"]
-        );
+        assert_eq!(eager.transform(x).unwrap().get_column_names(), &["huge"]);
 
         let wide = df!("huge" => [-1e200_f64, 1e200], "small" => [1.0, 5.0]).unwrap();
         let mut batched = VarianceThreshold::new(f64::INFINITY);

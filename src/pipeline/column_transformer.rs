@@ -821,7 +821,7 @@ mod tests {
             Remainder::Passthrough,
         );
         let df = make_test_df();
-        ct.fit(df.clone()).unwrap();
+        ct.fit(df).unwrap();
 
         let no_cols = DataFrame::new(3, vec![]).unwrap();
         let err = ct.transform(no_cols).unwrap_err();

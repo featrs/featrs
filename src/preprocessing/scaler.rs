@@ -272,7 +272,7 @@ impl Transform<DataFrame> for StandardScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let mean = p.mean;
@@ -447,7 +447,7 @@ impl InverseTransform<DataFrame> for StandardScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let mean = p.mean;
@@ -787,7 +787,7 @@ impl Transform<DataFrame> for MinMaxScaler {
                     .into(),
             ));
         }
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
@@ -966,7 +966,7 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let (r_min, width) = (p.r_min, p.width());
@@ -1336,7 +1336,7 @@ impl Transform<DataFrame> for RobustScaler {
                     .into(),
             ));
         }
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
@@ -1372,7 +1372,7 @@ impl InverseTransform<DataFrame> for RobustScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let center = p.center;
@@ -1543,7 +1543,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = MinMaxScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-null column must error, not silently fit NaN params"
@@ -1557,7 +1557,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[f64::NAN, f64::NAN, f64::NAN]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = MinMaxScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-NaN column must error, not silently fit NaN params"
@@ -1650,7 +1650,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = StandardScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-null column must error, not silently fit NaN params"
@@ -1663,7 +1663,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[f64::NAN, f64::NAN, f64::NAN]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = StandardScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-NaN column must error, not silently fit NaN params"
@@ -1739,7 +1739,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = RobustScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-null column must error, not silently fit NaN params"
@@ -1752,7 +1752,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[f64::NAN, f64::NAN, f64::NAN]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = RobustScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-NaN column must error, not silently fit NaN params"
@@ -1937,7 +1937,7 @@ mod tests {
         scaler.fit(df.clone()).unwrap();
         let scaler = scaler.feature_range((-1.0, 1.0));
 
-        let scaled = scaler.transform(df.clone()).unwrap();
+        let scaled = scaler.transform(df).unwrap();
         let vals: Vec<f64> = scaled["x"].f64().unwrap().iter().flatten().collect();
         for (got, want) in vals.iter().zip([0.0, 0.5, 1.0]) {
             assert_relative_eq!(*got, want, epsilon = 1e-9);
@@ -2608,7 +2608,7 @@ mod tests {
 
         let mut max_abs = crate::preprocessing::max_abs_scaler::MaxAbsScaler::new();
         max_abs.fit(one_col(&[1e-15])).unwrap();
-        assert_overflow_error(max_abs.transform(big.clone()), "MaxAbsScaler");
+        assert_overflow_error(max_abs.transform(big), "MaxAbsScaler");
 
         // The negative direction overflows to -inf and is refused the same way.
         assert_overflow_error(standard.transform(one_col(&[-1e305])), "StandardScaler");

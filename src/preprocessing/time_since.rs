@@ -464,7 +464,7 @@ impl Transform<DataFrame> for TimeSince {
             ));
         }
 
-        let mut out = x.clone();
+        let mut out = x;
 
         // The transform input may contain columns absent at fit time; guard
         // against silently overwriting them, mirroring the fit-time check.
@@ -742,7 +742,7 @@ mod tests {
             .reference(fixed)
             .unit(TimeUnit::Weeks);
         weeks_xf.fit(df.clone()).unwrap();
-        let weeks = weeks_xf.transform(df.clone()).unwrap();
+        let weeks = weeks_xf.transform(df).unwrap();
         let w = weeks.column("d_since_weeks").unwrap().f64().unwrap();
         assert_eq!(w.get(0), Some(0.0));
         assert_eq!(w.get(1), Some(1.0));

@@ -422,7 +422,7 @@ mod tests {
         // duplicates; strict mode does not.
         let nan_col = Column::from(Series::new("nan".into(), &[f64::NAN]));
         let null_col = Column::from(Series::new("null".into(), &[None::<f64>]));
-        let df = DataFrame::new(1, vec![nan_col.clone(), null_col.clone()]).unwrap();
+        let df = DataFrame::new(1, vec![nan_col, null_col]).unwrap();
 
         let mut permissive = DuplicateColumnRemover::new().consider_nulls(true);
         permissive.fit(df.clone()).unwrap();
