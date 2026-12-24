@@ -110,6 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose squared deviations underflow (eleven zeros and one `1e-200`) now gets
   its true standard deviation and z-score outlier, and the MAD rule compares
   deviations past `f64::MAX` at half scale instead of as `inf > inf` (#657).
+- `OrdinalEncoder`, `CountEncoder` and `FrequencyEncoder` no longer drop a
+  `String` column that is all null at `fit`: it stays in the output and
+  encodes to all null. `OneHotEncoder` documents that such a column has no
+  categories and so no output column (#203).
 
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
