@@ -6,6 +6,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::identity_names;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::not_finite_error;
 use polars::prelude::*;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -352,11 +353,10 @@ impl Transform<DataFrame> for Normalizer {
         // so the parallel build is bit-identical to the sequential one.
         let norms = Self::row_norms(&inputs, n_rows, self.norm);
         if let Some(i) = norms.iter().position(|norm| !norm.divisor.is_finite()) {
-            return Err(Error::InvalidInput(format!(
-                "Normalizer.transform: row {} norm overflowed or is not finite. \
-                 Input values are too large for f64 norm computation.",
-                i
-            )));
+            return Err(not_finite_error(
+                "Normalizer.transform",
+                &format!("row {i} norm"),
+            ));
         }
         // Scale the value buffers and keep each column's validity: a null
         // slot holds an arbitrary value whose result stays masked.

@@ -89,6 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StandardScaler` and `MinMaxScaler` `transform_lazy` fail the collect on a
   finite value whose scaled result overflows, as eager `transform` does,
   instead of returning `±inf` (#650).
+- The error for an overflowed statistic reads the same in `StandardScaler`,
+  `MinMaxScaler`, `RobustScaler`, `MaxAbsScaler`, `Normalizer` and
+  `SimpleImputer`: "<who>: <statistic> overflowed or is not finite. Input
+  values are too large for f64 computation." `RobustScaler`'s median and
+  `MaxAbsScaler` lacked the "overflowed or" clause (#373).
 - `SimpleImputer` `Mean` and `Median` fit finite columns whose sum overflows,
   such as `[1e308, 1.5e308]`, and fill with their representable statistic
   instead of rejecting them. `DataQualityReport` now recommends `Mean` for
