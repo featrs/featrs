@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their `a_b_inter` names. `degree >= 3` without `interaction_only` now works,
   in Rust and Python, instead of failing on colliding names (#691).
 
+- `SelectKBest`, `SelectPercentile` and `MutualInformationSelector` emit
+  the selected columns in input order instead of highest score first, so
+  `transform` matches `get_support()` and `get_feature_names_out()` as in
+  scikit-learn. Which columns are selected is unchanged, and `scores()`
+  still lists the scores highest first (#687).
 - `RollingAggregator` now limits work across all columns in each transform
   to 100 million units by default. Mean, sum and standard deviation count
   each element in complete windows without nulls. Min and max count rows

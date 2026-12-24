@@ -183,11 +183,12 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
         let exact = f64::from(self.percentile) * n as f64 / 100.0;
         let keep = exact.ceil() as usize;
         let keep = keep.clamp(1, n);
-        let selected: Vec<String> = scores
+        let top: Vec<String> = scores
             .iter()
             .take(keep)
             .map(|(name, _)| name.clone())
             .collect();
+        let selected = super::in_input_order(&x, &top);
 
         self.selected_columns = Some(selected);
         self.scores = Some(scores);
