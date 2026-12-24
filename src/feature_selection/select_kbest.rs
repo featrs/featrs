@@ -671,9 +671,11 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
         }
         let position_of = |name: &str| positions.get(name).copied().unwrap_or(usize::MAX);
         let normalized = |v: f64| if v == 0.0 { 0.0 } else { v };
+        // NaN ranks after every number, -inf included (issue #226).
         scores.sort_by(|a, b| {
-            normalized(b.1)
-                .total_cmp(&normalized(a.1))
+            a.1.is_nan()
+                .cmp(&b.1.is_nan())
+                .then_with(|| normalized(b.1).total_cmp(&normalized(a.1)))
                 .then_with(|| position_of(&a.0).cmp(&position_of(&b.0)))
         });
 
@@ -1301,6 +1303,54 @@ mod tests {
         assert_eq!(skb.scores().unwrap()[0].0, "perfect");
         let selected = skb.transform(features).unwrap();
         assert_eq!(selected.get_column_names(), &["perfect"]);
+    }
+
+    /// Scorer returning fixed scores, so ranking can be tested on any score.
+    struct FixedScores(Vec<(&'static str, f64)>);
+
+    impl ScoreFunction for FixedScores {
+        fn score(&self, _x: &DataFrame, _y: &Column) -> Result<Vec<(String, f64)>> {
+            Ok(self
+                .0
+                .iter()
+                .map(|(name, score)| (name.to_string(), *score))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn test_select_kbest_ranks_nan_scores_after_every_number() {
+        let x = DataFrame::new(
+            4,
+            vec![
+                Column::from(Series::new("nan".into(), &[1.0_f64, 2.0, 3.0, 4.0])),
+                Column::from(Series::new("neg_inf".into(), &[1.0_f64, 2.0, 3.0, 4.0])),
+                Column::from(Series::new("low".into(), &[1.0_f64, 2.0, 3.0, 4.0])),
+            ],
+        )
+        .unwrap();
+        let y = DataFrame::new(4, vec![make_target_col().slice(0, 4)]).unwrap();
+        let scores = vec![
+            ("nan", f64::NAN),
+            ("neg_inf", f64::NEG_INFINITY),
+            ("low", -1.0),
+        ];
+        let mut skb = SelectKBest::new(2, Box::new(FixedScores(scores)));
+
+        skb.fit(x.clone(), y).unwrap();
+
+        let ranked: Vec<&str> = skb
+            .scores()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(ranked, ["low", "neg_inf", "nan"]);
+        assert!(skb.scores().unwrap()[2].1.is_nan());
+        assert_eq!(
+            skb.transform(x).unwrap().get_column_names(),
+            &["neg_inf", "low"]
+        );
     }
 
     #[test]
