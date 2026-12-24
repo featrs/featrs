@@ -95,20 +95,24 @@ def _nan_to_null(df: pl.DataFrame) -> pl.DataFrame:
 
 
 def _is_missing(v: object) -> bool:
-    """None, a float NaN, or pandas' NA or NaT (checked without importing pandas)."""
-    if v is None or (isinstance(v, float) and np.isnan(v)):
+    """None, a Python or NumPy NaN, or pandas' NA or NaT (without importing pandas)."""
+    if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)):
         return True
     t = type(v)
     return t.__module__.startswith("pandas") and t.__name__ in ("NAType", "NaTType")
 
 
-def categoricals_as_strings(df: pl.DataFrame) -> pl.DataFrame:
-    """Cast ``Categorical`` and ``Enum`` columns to ``String``.
+def categoricals_as_strings(df: pl.DataFrame, columns: Sequence[str] | None) -> pl.DataFrame:
+    """Cast ``Categorical`` and ``Enum`` columns, all or those named, to ``String``.
 
     pandas ``Categorical`` and Arrow dictionary columns arrive as Polars
     ``Categorical``; the encoders read ``String`` columns only.
     """
-    cats = [n for n, dt in df.schema.items() if isinstance(dt, (pl.Categorical, pl.Enum))]
+    cats = [
+        n
+        for n, dt in df.schema.items()
+        if isinstance(dt, (pl.Categorical, pl.Enum)) and (columns is None or n in columns)
+    ]
     if not cats:
         return df
     return df.with_columns(pl.col(cats).cast(pl.String))

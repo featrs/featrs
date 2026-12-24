@@ -69,6 +69,9 @@ class FeatrsTransformer:
     _allow_nan: ClassVar[bool] = True
     #: Whether the transformer reads string columns.
     _accepts_strings: ClassVar[bool] = False
+    #: Whether the native code reads String columns only, so that Categorical
+    #: and Enum input has to be cast (#647).
+    _casts_categoricals: ClassVar[bool] = False
     #: Whether each output row depends only on the matching input row.
     #: False for time-series transformers (lags, rolling windows, ...).
     _row_independent: ClassVar[bool] = True
@@ -155,9 +158,12 @@ class FeatrsTransformer:
 
     def _to_polars(self, X: Any) -> tuple[pl.DataFrame, Container]:
         df, container = to_polars(X, array_dtype=self._array_dtype)
-        if self._accepts_strings:
-            # These estimators advertise categorical input: read it as strings (#647).
-            df = categoricals_as_strings(df)
+        if self._casts_categoricals:
+            # An unselected column passes through, so it keeps its dtype.
+            selected = getattr(self, "columns", None)
+            if selected is None and getattr(self, "column", None) is not None:
+                selected = [getattr(self, "column", None)]
+            df = categoricals_as_strings(df, selected)
         return df, container
 
     def _input(self, X: Any, *, reset: bool) -> tuple[pl.DataFrame, Container]:
