@@ -341,6 +341,22 @@ def test_supervised_target_errors(make, classification) -> None:
         make().fit(X)
     with pytest.raises(InvalidInputError, match="inconsistent numbers of samples"):
         make().fit(X, y[:-1])
+    # class names score as their indices (#692)
+    names = make().fit(X, np.where(y > 0, "pos", "neg"))
+    numeric = make().fit(X, (y > 0).astype(float))
+    np.testing.assert_allclose(names.scores_, numeric.scores_, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: featrs.SelectKBest(k=2, score_func="f_regression"),
+        lambda: featrs.SelectPercentile(percentile=50, score_func="f_regression"),
+        lambda: featrs.MutualInformationSelector(k=2, task="regression"),
+    ],
+)
+def test_regression_targets_must_be_numeric(make, classification) -> None:
+    X, y = classification
     with pytest.raises(InvalidInputError, match="expected Float64"):
         make().fit(X, np.where(y > 0, "pos", "neg"))
 
