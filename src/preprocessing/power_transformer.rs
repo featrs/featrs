@@ -221,6 +221,29 @@ fn yeo_johnson_inverse(y: f64, lambda: f64) -> Option<f64> {
     }
 }
 
+/// Mean, population standard deviation and log of the population variance.
+///
+/// Squared deviations below about `1e-154` are subnormal or zero, so they are
+/// taken relative to the largest deviation there.
+fn mean_std_ln_var(values: &[f64]) -> (f64, f64, f64) {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let mean_square = |scale: f64| {
+        let square = |v: &f64| ((v - mean) / scale).powi(2);
+        values.iter().map(square).sum::<f64>() / n
+    };
+    let var = mean_square(1.0);
+    if var >= f64::MIN_POSITIVE || var.is_nan() {
+        return (mean, var.sqrt(), var.ln());
+    }
+    let scale = values.iter().fold(0.0_f64, |m, v| m.max((v - mean).abs()));
+    if scale == 0.0 {
+        return (mean, 0.0, f64::NEG_INFINITY);
+    }
+    let scaled = mean_square(scale);
+    (mean, scaled.sqrt() * scale, scaled.ln() + 2.0 * scale.ln())
+}
+
 /// Log-likelihood `lambda` under MLE criterion scikit-learn uses:
 /// maximize `-n/2 * ln(var(y)) + (lambda - 1) * sum(log_terms)`.
 fn log_likelihood(vals: &[f64], lambda: f64, method: PowerMethod) -> f64 {
@@ -233,10 +256,8 @@ fn log_likelihood(vals: &[f64], lambda: f64, method: PowerMethod) -> f64 {
         })
         .collect();
 
-    let mean = transformed.iter().sum::<f64>() / n;
-    let var = transformed.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-
-    if !var.is_finite() || var <= 0.0 {
+    let (_, _, ln_var) = mean_std_ln_var(&transformed);
+    if !ln_var.is_finite() {
         return f64::NEG_INFINITY;
     }
 
@@ -247,7 +268,7 @@ fn log_likelihood(vals: &[f64], lambda: f64, method: PowerMethod) -> f64 {
         PowerMethod::YeoJohnson => vals.iter().map(|v| v.signum() * v.abs().ln_1p()).sum(),
     };
 
-    let ll = -0.5 * n * var.ln() + (lambda - 1.0) * log_terms;
+    let ll = -0.5 * n * ln_var + (lambda - 1.0) * log_terms;
     if ll.is_nan() { f64::NEG_INFINITY } else { ll }
 }
 
@@ -355,10 +376,7 @@ impl Fit<DataFrame> for PowerTransformer {
                 .collect();
 
             let (mean, std) = if self.standardize {
-                let n = transformed.len() as f64;
-                let mean = transformed.iter().sum::<f64>() / n;
-                let var = transformed.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-                let std = var.sqrt();
+                let (mean, std, _) = mean_std_ln_var(&transformed);
                 if !mean.is_finite() || !std.is_finite() {
                     return Err(Error::Computation(format!(
                         "PowerTransformer: column '{name}' has non-finite mean or standard \
@@ -1048,23 +1066,26 @@ mod tests {
             );
         }
 
-        // Varying values far below f64::EPSILON in scale (#641).
-        let df = df!("x" => [1e-20f64, 2e-20, 3e-20, 5e-20, 8e-20]).unwrap();
-        let mut t = PowerTransformer::new();
-        t.fit(df.clone()).unwrap();
-        let out = t.transform(df).unwrap();
-        let vals: Vec<f64> = out
-            .column("x")
-            .unwrap()
-            .f64()
-            .unwrap()
-            .into_no_null_iter()
-            .collect();
-        assert!(vals.iter().all(|v| v.is_finite()));
-        assert!(vals.windows(2).all(|w| w[0] < w[1]), "order kept: {vals:?}");
-        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-        let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
-        assert_relative_eq!(var, 1.0, epsilon = 1e-9);
+        // Varying values far below f64::EPSILON in scale (#641), including
+        // where the squared deviations underflow.
+        for scale in [1e-20f64, 1e-162, 1e-200, 1e-300] {
+            let df = df!("x" => [1.0, 2.0, 3.0, 5.0, 8.0].map(|v| v * scale)).unwrap();
+            let mut t = PowerTransformer::new();
+            t.fit(df.clone()).unwrap();
+            let out = t.transform(df).unwrap();
+            let vals: Vec<f64> = out
+                .column("x")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect();
+            assert!(vals.iter().all(|v| v.is_finite()));
+            assert!(vals.windows(2).all(|w| w[0] < w[1]), "order kept: {vals:?}");
+            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+            let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+            assert_relative_eq!(var, 1.0, epsilon = 1e-9);
+        }
     }
 
     #[test]

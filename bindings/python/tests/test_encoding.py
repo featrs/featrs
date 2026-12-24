@@ -728,3 +728,16 @@ def test_encoders_encode_categorical_columns_like_strings(make, encoder) -> None
     expected = encoder().fit_transform(as_strings)
     out = encoder().set_output(transform="polars").fit_transform(X)
     assert_frame_equal(out, expected)
+
+
+def test_categorical_columns_that_are_not_encoded_keep_their_dtype() -> None:
+    cat = pl.Series(["a", "b", "b"], dtype=pl.Enum(["a", "b"]))
+    X = pl.DataFrame({"cat": cat, "text": ["a", "b", "b"], "other": cat})
+    # A Categorical and a String column are never duplicates of each other.
+    kept = featrs.DuplicateColumnRemover().fit_transform(X)
+    assert kept.schema == X.select("cat", "text").schema
+    assert featrs.ConstantColumnRemover().fit_transform(X).schema == X.schema
+    marked = featrs.MissingIndicator().fit_transform(X)
+    assert marked.select(X.columns).schema == X.schema
+    cleaned = featrs.StringCleaner(columns=["cat"], lowercase=True).fit_transform(X)
+    assert cleaned.schema == {"cat": pl.String, "text": pl.String, "other": cat.dtype}

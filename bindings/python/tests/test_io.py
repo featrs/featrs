@@ -219,6 +219,7 @@ def test_target_conversion() -> None:
     [
         [1.0, None, 0.0, 1.0],
         [1, pd.NA, 0, 1],
+        np.array([1, np.float32("nan"), 0, 1], dtype=object),
         np.array([np.int64(1), None, np.int64(0), np.int64(1)], dtype=object),
         pd.Series([True, None, False, True], dtype="boolean"),
         pd.Series([1, None, 0, 1], dtype="Int64"),

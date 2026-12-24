@@ -629,7 +629,16 @@ fn mean_and_spread(vals: &[f64]) -> (f64, f64, f64) {
     // the rounding excess, or the rescaled standard deviation could overflow.
     let scaled_variance = (vals
         .iter()
-        .map(|v| (v / scale - scaled_mean).powi(2))
+        .map(|v| {
+            // Subtract first: a small spread next to a large mean would be
+            // lost once both are scaled close to 1.
+            let deviation = v - mean;
+            if deviation.is_finite() {
+                (deviation / scale).powi(2)
+            } else {
+                (v / scale - scaled_mean).powi(2)
+            }
+        })
         .sum::<f64>()
         / n)
         .min(1.0);
@@ -2084,6 +2093,16 @@ mod tests {
         let std = c.statistics.as_ref().unwrap().std;
         let expected = 11.0_f64.sqrt() * 1e-200 / 12.0;
         assert!((std - expected).abs() <= 1e-15 * expected, "{std:e}");
+        assert_eq!(c.outliers.as_ref().unwrap().zscore_outlier_count, 1);
+    }
+
+    #[test]
+    fn test_zscore_outlier_is_counted_when_the_variance_is_subnormal() {
+        // The spread is 6 units in the last places of a mean near 3.5e-142.
+        let mut vals = vec![3.542629978599832e-142_f64; 10];
+        vals.push(3.542629978599838e-142);
+        let r = report(&df(vec![col("x", &vals)]));
+        let c = column(&r, "x");
         assert_eq!(c.outliers.as_ref().unwrap().zscore_outlier_count, 1);
     }
 
