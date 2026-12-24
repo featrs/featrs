@@ -565,10 +565,11 @@ fn describe(input: &DataFrame, outcome: &Outcome) -> String {
 ///
 /// Scalers reject a degenerate column with `Computation` rather than warning
 /// and passing it through (the F-01 warn-vs-error question). `MinMaxScaler`
-/// and `RobustScaler` test constancy exactly and scale `tiny` (#558).
+/// and `RobustScaler` test constancy exactly and scale `tiny` (#558), and so
+/// does Yeo-Johnson, which is the identity near zero (#641).
 /// `StandardScaler` still rejects it because its variance underflows to zero,
-/// and `PowerTransformer` because the transform itself rounds `tiny` to a
-/// constant column. Changing either is a policy decision: update this table
+/// and Box-Cox because the transform itself rounds `tiny` to a constant
+/// column. Changing either is a policy decision: update this table
 /// in the same change.
 const PINNED: &str = "\
 StandardScaler | zerorange | fit error Computation
@@ -588,7 +589,7 @@ AutoScaler | allnull | ok, a all null
 AutoScaler | tiny | ok, a varies
 PowerTransformer(YeoJohnson) | zerorange | fit error Computation
 PowerTransformer(YeoJohnson) | allnull | fit error Computation
-PowerTransformer(YeoJohnson) | tiny | fit error Computation
+PowerTransformer(YeoJohnson) | tiny | ok, a varies
 PowerTransformer(BoxCox) | zerorange | fit error Computation
 PowerTransformer(BoxCox) | allnull | fit error Computation
 PowerTransformer(BoxCox) | tiny | fit error Computation
