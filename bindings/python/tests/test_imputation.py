@@ -74,12 +74,21 @@ def test_simple_imputer_most_frequent_tie_takes_smallest() -> None:
     assert a[4, 0] == 1.0
 
 
-def test_simple_imputer_fills_only_columns_missing_at_fit() -> None:
-    # Documented difference: scikit-learn fills every column at transform.
+def test_simple_imputer_fills_columns_complete_at_fit() -> None:
+    # As in scikit-learn (issue #202).
     est = featrs.SimpleImputer().fit(pl.DataFrame({"a": [1.0, None, 3.0], "b": [1.0, 2.0, 3.0]}))
     out = est.transform(pl.DataFrame({"a": [None, 5.0], "b": [None, 5.0]}))
     assert out["a"].to_list() == [2.0, 5.0]
-    assert out["b"].to_list() == [None, 5.0]
+    assert out["b"].to_list() == [2.0, 5.0]
+
+
+def test_simple_imputer_complete_column_without_a_finite_mean() -> None:
+    est = featrs.SimpleImputer().fit(pl.DataFrame({"a": [1.0, None], "b": [1.0, float("inf")]}))
+    same = pl.DataFrame({"a": [1.0], "b": [float("inf")]})
+    assert est.transform(same).equals(same)
+    missing = pl.DataFrame({"a": [1.0], "b": [None]}, schema={"a": pl.Float64, "b": pl.Float64})
+    with pytest.raises(ComputationError, match="'b' has missing values"):
+        pickle.loads(pickle.dumps(est)).transform(missing)
 
 
 def test_simple_imputer_polars_nan_counts_as_missing() -> None:

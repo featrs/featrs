@@ -96,8 +96,8 @@ flowchart LR
 ```
 
 **Differences from scikit-learn** worth knowing before switching:
-`SimpleImputer` and `AutoImputer` only fill columns that had missing values
-at `fit`; `NaN` in a Polars float column stays `NaN` rather than becoming
+`AutoImputer` only fills columns that had missing values at `fit`
+(`SimpleImputer` fills every `Float64` column); `NaN` in a Polars float column stays `NaN` rather than becoming
 null (in NumPy and pandas input it becomes null), and only the imputers
 fill it; and numeric transformers act on `Float64` columns, passing other
 columns through, but reject a frame that has no `Float64` column at all.

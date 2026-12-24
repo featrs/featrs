@@ -230,10 +230,10 @@ General:
   reject a column with zero variance / range / IQR with
   `ComputationError`, instead of scaling it by 1. Drop such columns first
   (`featrs.ConstantColumnRemover`, `featrs.VarianceThreshold`).
-- **Imputation is planned at fit.** `SimpleImputer` (and `AutoImputer`)
-  only fill columns that had a missing value at `fit`; a null that first
-  appears at `transform` in another column stays null. scikit-learn fills
-  every column. If test data can have nulls where training data had none,
+- **`AutoImputer` plans at fit.** It only fills columns that had a missing
+  value at `fit`; a null that first appears at `transform` in another column
+  stays null. `SimpleImputer` fills every `Float64` column, as scikit-learn
+  does. If test data can have nulls where training data had none,
   check for them (`MissingIndicator`, or `df.null_count()`) before relying
   on the imputer.
 - **Dtype-driven column selection.** The transformers in the table above

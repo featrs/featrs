@@ -30,10 +30,9 @@ class SimpleImputer(FeatrsTransformer):
     -----
     Differences from scikit-learn:
 
-    * Only columns that had a missing value at ``fit`` are filled at
-      ``transform``; scikit-learn fills every column. Missing values that
-      appear at ``transform`` in a column that had none at ``fit`` stay
-      missing.
+    * A mean or median that is not finite (such as the mean of a column with
+      ``inf``) is rejected at ``fit`` if the column has a missing value, and
+      otherwise at ``transform`` once a missing value appears in it.
     * A column with no observed value is rejected (``ComputationError``)
       for ``"mean"``, ``"median"`` and ``"most_frequent"``; scikit-learn
       drops it (``keep_empty_features=False``).

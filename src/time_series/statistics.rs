@@ -130,13 +130,28 @@ impl ExactSum {
         if self.huge_parts.is_empty() {
             return (round_exact(&self.parts), 1.0);
         }
-        // The huge values leave at least `2^848`, so anything the division
-        // rounds away here is far below the last bit of the sum.
         let mut parts = self.huge_parts.clone();
-        for &part in &self.parts {
-            add_exact(&mut parts, part / HUGE_UNIT);
+        for &part in self.parts.iter().rev() {
+            let scaled = part / HUGE_UNIT;
+            if scaled * HUGE_UNIT != part {
+                // Too small for this unit. Next to a huge sum, only the sign
+                // of what is left matters, to break a rounding tie.
+                add_exact(&mut parts, f64::from_bits(1).copysign(part));
+                break;
+            }
+            add_exact(&mut parts, scaled);
         }
-        (round_exact(&parts), HUGE_UNIT)
+        let sum = round_exact(&parts);
+        if sum.abs() >= HUGE {
+            return (sum, HUGE_UNIT);
+        }
+        // The sum is far from overflowing, and smaller values may have
+        // cancelled the huge ones, so add up in the original unit.
+        let mut parts = self.parts.clone();
+        for &part in &self.huge_parts {
+            add_exact(&mut parts, part * HUGE_UNIT);
+        }
+        (round_exact(&parts), 1.0)
     }
 
     /// The sum: infinite when it is past `f64::MAX`.

@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `transform` matches `get_support()` and `get_feature_names_out()` as in
   scikit-learn. Which columns are selected is unchanged, and `scores()`
   still lists the scores highest first (#687).
+- `SimpleImputer` learns a fill value for every `Float64` column, so a value
+  that first goes missing at `transform` is filled instead of passed through.
+  Every `Float64` column of the fit frame is now required at `transform`
+  (#202).
 - `RollingAggregator` now limits work across all columns in each transform
   to 100 million units by default. Mean, sum and standard deviation count
   each element in complete windows without nulls. Min and max count rows
@@ -172,6 +176,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values such as 11 seconds and 13 minutes are returned exactly (#653).
 - `DatetimeFeatures` day-of-year and `HolidayEncoder` now use the local
   calendar date of timezone-aware datetimes (#642).
+- `FRegression` scores infinity only for a feature exactly on a line with the
+  target. A near-perfect feature could tie with it and win by column order
+  (#502).
+- `RollingAggregator` and `ExpandingAggregator` sums and means no longer lose
+  small values next to large ones that cancel, in any order or at any scale
+  (#507).
 - `RatioFeatures` reports the generated column when finite inputs overflow
   with a nonzero adjusted divisor. With the divisor floor disabled, exact
   division by zero retains its IEEE-754 behavior (#555).

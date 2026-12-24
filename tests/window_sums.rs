@@ -200,6 +200,8 @@ fn last(values: Vec<Option<f64>>) -> f64 {
 fn sums_and_means_are_exact_across_scales() {
     const M: f64 = f64::MAX;
     let tiny = f64::from_bits(1);
+    let huge = 2f64.powi(900);
+    let half = 2f64.powi(1023).next_down();
     for (values, sum) in [
         // Rescaling the overflowing total must not lose the small value.
         (vec![M, M, 1e-16, -M, -M], 1e-16),
@@ -208,6 +210,10 @@ fn sums_and_means_are_exact_across_scales() {
         // One correction term is not enough for three magnitudes.
         (vec![1e100, 1e50, 1.0, -1e50, -1e100], 1.0),
         (vec![M, 1e100, 1.0, -1e100, -M], 1.0),
+        // Two halves that are not huge cancel a value that is.
+        (vec![huge, tiny, -huge / 2.0, -huge / 2.0], tiny),
+        // The small value decides whether the total rounds to MAX or overflows.
+        (vec![half, half.next_up(), -1e-300], M),
     ] {
         assert_eq!(last(rolling(&values, values.len())), sum, "{values:?}");
         assert_eq!(
