@@ -4,7 +4,7 @@
 //! deviation over a growing window: at each row `i` the statistic is
 //! computed over all rows `0..=i`. Analogous to `df.expanding()` in pandas.
 
-use super::statistics::{RunningStdDev, RunningSum};
+use super::statistics::{ExactSum, RunningStdDev};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -107,7 +107,7 @@ impl ExpandingAggregator {
             .f64()
             .map_err(|_| Error::InvalidInput("column must be f64".into()))?;
         let mut seen: usize = 0;
-        let mut sum = RunningSum::new();
+        let mut sum = ExactSum::default();
         let mut min: Option<f64> = None;
         let mut max: Option<f64> = None;
         let mut std_dev = RunningStdDev::new();
@@ -123,8 +123,7 @@ impl ExpandingAggregator {
                     ExpandingFn::Max => {
                         max = Some(max.map_or(x, |cur| cur.max(x)));
                     }
-                    // Mean and sum share one compensated accumulator, so the mean
-                    // keeps a contribution that the running total would round away.
+                    // The mean keeps a contribution that a running total rounds away.
                     ExpandingFn::Mean | ExpandingFn::Sum => sum.push(x),
                     ExpandingFn::Std => std_dev.push(x, seen),
                 }

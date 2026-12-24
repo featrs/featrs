@@ -191,3 +191,60 @@ fn expanding_sum_and_mean_preserve_nulls_and_min_periods() {
     assert_eq!(values[3], Some(1.0 / 3.0));
     assert_eq!(values[4], Some(1.25));
 }
+
+fn last(values: Vec<Option<f64>>) -> f64 {
+    values.last().copied().flatten().unwrap()
+}
+
+#[test]
+fn sums_and_means_are_exact_across_scales() {
+    const M: f64 = f64::MAX;
+    let tiny = f64::from_bits(1);
+    for (values, sum) in [
+        // Rescaling the overflowing total must not lose the small value.
+        (vec![M, M, 1e-16, -M, -M], 1e-16),
+        (vec![tiny, M, M, -M, -M], tiny),
+        (vec![M, M, -M, -M, tiny], tiny),
+        // One correction term is not enough for three magnitudes.
+        (vec![1e100, 1e50, 1.0, -1e50, -1e100], 1.0),
+        (vec![M, 1e100, 1.0, -1e100, -M], 1.0),
+    ] {
+        assert_eq!(last(rolling(&values, values.len())), sum, "{values:?}");
+        assert_eq!(
+            last(expanding(&values, ExpandingFn::Sum)),
+            sum,
+            "{values:?}"
+        );
+        let mean = sum / values.len() as f64;
+        assert_eq!(
+            last(expanding(&values, ExpandingFn::Mean)),
+            mean,
+            "{values:?}"
+        );
+    }
+}
+
+#[test]
+fn an_infinity_after_an_overflowing_prefix_gives_the_same_sum_in_both() {
+    // The finite values never reach infinity on their own, so there is no
+    // `inf - inf` and the result is the infinity in the data.
+    let values = [f64::MAX, f64::MAX, f64::NEG_INFINITY];
+    assert_eq!(last(rolling(&values, 3)), f64::NEG_INFINITY);
+    assert_eq!(
+        last(expanding(&values, ExpandingFn::Sum)),
+        f64::NEG_INFINITY
+    );
+
+    let values = [f64::INFINITY, 1.0, f64::NEG_INFINITY];
+    assert!(last(rolling(&values, 3)).is_nan());
+    assert!(last(expanding(&values, ExpandingFn::Sum)).is_nan());
+    assert!(last(expanding(&values, ExpandingFn::Mean)).is_nan());
+    let same = [f64::INFINITY, f64::INFINITY, 1.0];
+    assert_eq!(last(expanding(&same, ExpandingFn::Mean)), f64::INFINITY);
+}
+
+#[test]
+fn rolling_sum_of_negative_zeros_keeps_the_sign() {
+    let sum = last(rolling(&[-0.0, -0.0], 2));
+    assert!(sum == 0.0 && sum.is_sign_negative());
+}

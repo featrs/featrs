@@ -1314,6 +1314,44 @@ mod tests {
     }
 
     #[test]
+    fn test_timezone_aware_timestamps_out_of_range_are_an_error() {
+        // Polars panics on these instead of returning an error (#642).
+        let tz = TimeZone::opt_try_new(Some("America/New_York")).unwrap();
+        let frame = |value: i64, unit: TimeUnit| {
+            let column = Int64Chunked::new("t".into(), &[Some(value), None])
+                .into_datetime(unit, tz.clone())
+                .into_series();
+            DataFrame::new(2, vec![column.into()]).unwrap()
+        };
+        for unit in [
+            TimeUnit::Milliseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Nanoseconds,
+        ] {
+            let mut fitted = HolidayEncoder::new()
+                .columns(&["t"])
+                .country(HolidayCountry::US);
+            fitted.fit(frame(0, unit)).unwrap();
+            for value in [i64::MAX, i64::MIN] {
+                let mut enc = HolidayEncoder::new()
+                    .columns(&["t"])
+                    .country(HolidayCountry::US);
+                let fit = enc.fit(frame(value, unit));
+                let transform = fitted.transform(frame(value, unit));
+                if unit == TimeUnit::Nanoseconds {
+                    // Every nanosecond timestamp is within a few centuries.
+                    fit.unwrap();
+                    transform.unwrap();
+                } else {
+                    for error in [fit.unwrap_err(), transform.unwrap_err()] {
+                        assert!(error.to_string().contains("date range"), "{error}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_utc_datetime_resolves_to_calendar_day() {
         let vals = [Some(T0 + 185 * DAY_US + 3_600_000_000)];
         let df = DataFrame::new(1, vec![datetime_col("t", &vals, Some(TimeZone::UTC))]).unwrap();

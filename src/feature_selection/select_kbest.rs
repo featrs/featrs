@@ -7,6 +7,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::subset_names;
 use crate::traits::{Error, FitSupervised, Result, Transform};
+use crate::util::add_exact;
 use polars::prelude::*;
 
 /// Scoring function for [`SelectKBest`].
@@ -299,6 +300,74 @@ impl ScoreFunction for FClassif {
     }
 }
 
+/// The squared correlation from which [`FRegression`] scores a feature by its
+/// residuals instead of by `1 - r²`.
+const NEAR_PERFECT_R_SQUARED: f64 = 1.0 - 1e-6;
+
+/// `a - b` as a rounded difference and its exact rounding error.
+fn exact_difference(a: f64, b: f64) -> (f64, f64) {
+    let difference = a - b;
+    let b_part = a - difference;
+    let a_part = difference + b_part;
+    (difference, (a - a_part) + (b_part - b))
+}
+
+/// `a * b` as a rounded product and its exact rounding error.
+fn exact_product(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b;
+    (product, a.mul_add(b, -product))
+}
+
+/// Whether every `(feature, target)` pair lies exactly on one line.
+///
+/// Compares the slopes from the first point without any rounding, so a
+/// feature that is off by one bit is told apart from an exact one (gh-502).
+/// The caller has checked that the feature varies and that differences
+/// between its values, and between target values, are finite.
+fn exactly_linear(points: &[(f64, f64)]) -> bool {
+    // A power of two at most twice as small as the largest magnitude. Dividing
+    // by it is exact, and keeps the products below in range.
+    let unit = |max: f64| f64::from_bits(max.to_bits() & 0x7ff0_0000_0000_0000);
+    let (max_x, max_y) = points.iter().fold((0.0_f64, 0.0_f64), |(x, y), p| {
+        (x.max(p.0.abs()), y.max(p.1.abs()))
+    });
+    let unit_x = unit(max_x).max(f64::MIN_POSITIVE);
+    let unit_y = unit(max_y).max(f64::MIN_POSITIVE);
+    let Some(&(x0, y0)) = points.first() else {
+        return true;
+    };
+    let from_first = |&(x, y): &(f64, f64)| {
+        (
+            exact_difference(x / unit_x, x0 / unit_x),
+            exact_difference(y / unit_y, y0 / unit_y),
+        )
+    };
+    let Some((dx, dy)) = points
+        .iter()
+        .max_by(|a, b| (a.0 - x0).abs().total_cmp(&(b.0 - x0).abs()))
+        .map(from_first)
+    else {
+        return true;
+    };
+
+    points.iter().all(|point| {
+        let (px, py) = from_first(point);
+        // px * dy == py * dx, as sums of exact products.
+        if px.1 == 0.0 && py.1 == 0.0 && dx.1 == 0.0 && dy.1 == 0.0 {
+            return exact_product(px.0, dy.0) == exact_product(py.0, dx.0);
+        }
+        let mut difference = Vec::with_capacity(16);
+        for (a, b, sign) in [(px, dy, 1.0), (py, dx, -1.0)] {
+            for (p, q) in [(a.0, b.0), (a.0, b.1), (a.1, b.0), (a.1, b.1)] {
+                let (product, error) = exact_product(p, q);
+                add_exact(&mut difference, sign * product);
+                add_exact(&mut difference, sign * error);
+            }
+        }
+        difference.is_empty()
+    })
+}
+
 /// F-value from regression scoring function.
 ///
 /// Computes the F-statistic for the significance of the linear relationship
@@ -310,13 +379,12 @@ impl ScoreFunction for FClassif {
 ///
 /// Where `r` is the Pearson correlation between the feature and the target and
 /// `n` is the number of usable observations. Higher F-values indicate a
-/// stronger linear relationship. A feature that is perfectly linearly related
-/// to the target scores positive infinity; a feature with a nonzero residual
-/// stays finite even when its squared correlation rounds to one. A constant
-/// feature, a constant target, and any feature with fewer than three usable
-/// observations score zero. Rows with a null or non-finite feature or target
-/// value are excluded per
-/// column, and `n` is the number of remaining observations. Deviations outside the
+/// stronger linear relationship. A feature whose values lie exactly on a line
+/// with the target scores positive infinity; any other feature stays finite,
+/// even when its squared correlation rounds to one. A constant feature, a
+/// constant target, and any feature with fewer than three usable observations
+/// score zero. Rows with a null or non-finite feature or target value are
+/// excluded per column, and `n` is the number of remaining observations. Deviations outside the
 /// finite `f64` range are rejected with [`Error::InvalidInput`]; center or
 /// scale the feature and target before scoring.
 ///
@@ -455,34 +523,29 @@ impl ScoreFunction for FRegression {
                 0.0
             } else {
                 let r_squared = (ss_cross * ss_cross) / (ss_feature * ss_target);
-                if r_squared < 1.0 {
+                if r_squared < NEAR_PERFECT_R_SQUARED {
                     r_squared / (1.0 - r_squared) * (n - 2.0)
+                } else if exactly_linear(&observed) {
+                    f64::INFINITY
                 } else {
-                    // gh-502: a small but nonzero residual can round r² to
-                    // exactly one, which used to score the imperfect feature
-                    // positive infinity and tie the exact one. Score from the
-                    // residual sum of squares instead: it never subtracts two
-                    // nearly equal quantities, so the imperfect fit stays
-                    // finite and only an exact fit scores infinity.
+                    // `1 - r²` is mostly rounding error this close to one, and
+                    // can be zero for an imperfect fit (gh-502). The residuals
+                    // do not subtract two nearly equal sums.
                     let slope = ss_cross / ss_feature;
-                    let ss_residual: f64 = feature_devs
+                    let residuals: Vec<f64> = feature_devs
                         .iter()
                         .zip(&target_devs)
                         .map(|(&feature_dev, &target_dev)| {
-                            let residual =
-                                target_dev / target_scale - slope * (feature_dev / feature_scale);
-                            residual * residual
+                            target_dev / target_scale - slope * (feature_dev / feature_scale)
                         })
-                        .sum();
-                    // Residuals at the round-off floor of this computation
-                    // belong to an exact fit rather than a real residual.
-                    let round_off = (4.0 * n * f64::EPSILON).powi(2);
-                    if ss_residual <= round_off {
-                        f64::INFINITY
-                    } else {
-                        let ss_regression = ss_cross * ss_cross / ss_feature;
-                        ss_regression / ss_residual * (n - 2.0)
-                    }
+                        .collect();
+                    // The rounded means can leave a common offset.
+                    let offset = residuals.iter().sum::<f64>() / n;
+                    let ss_residual: f64 = residuals.iter().map(|r| (r - offset).powi(2)).sum();
+                    // Residuals below the rounding of the deviations carry no
+                    // information; the floor keeps the score finite.
+                    let floor = n * f64::EPSILON * f64::EPSILON;
+                    ss_cross * slope / ss_residual.max(floor) * (n - 2.0)
                 }
             };
 

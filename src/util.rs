@@ -72,6 +72,33 @@ pub(crate) fn require_finite(value: f64, who: &str, what: &str) -> Result<f64> {
     }
 }
 
+/// Add `value` to an exact sum held as non-overlapping parts, smallest first
+/// (Shewchuk's expansion, as in Python's `math.fsum`).
+/// The sum is zero exactly when `parts` is empty. No partial sum may overflow.
+pub(crate) fn add_exact(parts: &mut Vec<f64>, value: f64) {
+    let mut carry = value;
+    let mut kept = 0;
+    for i in 0..parts.len() {
+        let part = parts[i];
+        let (large, small) = if carry.abs() >= part.abs() {
+            (carry, part)
+        } else {
+            (part, carry)
+        };
+        let next = large + small;
+        let error = small - (next - large);
+        if error != 0.0 {
+            parts[kept] = error;
+            kept += 1;
+        }
+        carry = next;
+    }
+    parts.truncate(kept);
+    if carry != 0.0 {
+        parts.push(carry);
+    }
+}
+
 /// The default `max_terms` budget for transformers that generate one output
 /// column per combination of input columns: one million **distinct** terms.
 ///

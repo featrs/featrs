@@ -65,3 +65,48 @@ fn perfect_and_bad_predictors_keep_their_scores() {
     assert_eq!(score(perfect), f64::INFINITY);
     approx::assert_relative_eq!(score(bad), 0.5, epsilon = 1e-12);
 }
+
+/// The scores of `near` and `exact`, and the column picked with `k = 1`, for
+/// both column orders.
+fn exact_wins(near: &[f64], exact: &[f64], target: &[f64]) {
+    let y = df!("y" => target).unwrap();
+    for near_first in [true, false] {
+        let x = frame(near, exact, near_first);
+        let mut selector = SelectKBest::new(1, Box::new(FRegression::new()));
+        selector.fit(x.clone(), y.clone()).unwrap();
+        for (name, score) in selector.scores().unwrap() {
+            if name == "exact" {
+                assert_eq!(*score, f64::INFINITY);
+            } else {
+                assert!(score.is_finite() && *score > 1e18, "near scored {score}");
+            }
+        }
+        let selected = selector.transform(x).unwrap();
+        assert_eq!(selected.get_column_names()[0].as_str(), "exact");
+    }
+}
+
+#[test]
+fn one_bit_of_noise_loses_to_the_exact_feature() {
+    let target = [0.0, 1.0, 2.0];
+    exact_wins(&[0.0, 1.0 + f64::EPSILON, 2.0], &target, &target);
+    // At other scales and offsets too, including where products of the raw
+    // values overflow or underflow.
+    for scale in [2f64.powi(-600), 2f64.powi(600)] {
+        let near = [0.0, (1.0 + f64::EPSILON) * scale, 2.0 * scale];
+        exact_wins(&near, &target.map(|v| v * scale), &target);
+    }
+    let shifted = [1e15, 1e15 + 1.0, 1e15 + 2.0];
+    exact_wins(&[0.0, 1.0 + f64::EPSILON, 2.0], &shifted, &target);
+}
+
+#[test]
+fn an_exact_feature_with_many_rows_scores_infinity() {
+    // The mean of many rows is rounded, which leaves small residuals even for
+    // an exact fit.
+    let target: Vec<f64> = (0..10_007).map(|i| f64::from(i) * 0.5 - 7.0).collect();
+    let exact: Vec<f64> = target.iter().map(|v| v * -4.0 + 3.0).collect();
+    let mut near = exact.clone();
+    near[5_000] += 1e-7;
+    exact_wins(&near, &exact, &target);
+}
