@@ -691,3 +691,40 @@ def test_property_ordinal_codes_are_a_bijection(values: list[str]) -> None:
     mapping = dict(zip(values, codes, strict=True))
     assert len(set(mapping.values())) == len(mapping)
     assert [uniques[c] for c in codes] == values
+
+
+_CATEGORICAL_INPUTS = {
+    "pandas Categorical": lambda: pd.DataFrame(
+        {"color": pd.Categorical(["red", "blue", "red", "green"]), "size": ["S", "M", "S", "L"]}
+    ),
+    "polars Categorical": lambda: pl.DataFrame(
+        {
+            "color": pl.Series(["red", "blue", "red", "green"], dtype=pl.Categorical),
+            "size": ["S", "M", "S", "L"],
+        }
+    ),
+    "polars Enum": lambda: pl.DataFrame(
+        {
+            "color": pl.Series(
+                ["red", "blue", "red", "green"], dtype=pl.Enum(["blue", "green", "red"])
+            ),
+            "size": ["S", "M", "S", "L"],
+        }
+    ),
+}
+
+
+@pytest.mark.parametrize("make", _CATEGORICAL_INPUTS.values(), ids=_CATEGORICAL_INPUTS.keys())
+@pytest.mark.parametrize(
+    "encoder",
+    [featrs.OneHotEncoder, featrs.OrdinalEncoder, featrs.CountEncoder, featrs.FrequencyEncoder],
+)
+def test_encoders_encode_categorical_columns_like_strings(make, encoder) -> None:
+    # Categorical and Enum columns used to be dropped or rejected (#647).
+    X = make()
+    as_strings = pl.DataFrame(
+        {"color": ["red", "blue", "red", "green"], "size": ["S", "M", "S", "L"]}
+    )
+    expected = encoder().fit_transform(as_strings)
+    out = encoder().set_output(transform="polars").fit_transform(X)
+    assert_frame_equal(out, expected)
