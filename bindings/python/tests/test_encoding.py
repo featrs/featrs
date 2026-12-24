@@ -731,7 +731,8 @@ def test_encoders_encode_categorical_columns_like_strings(make, encoder) -> None
 
 
 def test_categorical_columns_that_are_not_encoded_keep_their_dtype() -> None:
-    cat = pl.Series(["a", "b", "b"], dtype=pl.Enum(["a", "b"]))
+    # Not an Enum: old Polars versions hand one back as a Categorical.
+    cat = pl.Series(["a", "b", "b"], dtype=pl.Categorical)
     X = pl.DataFrame({"cat": cat, "text": ["a", "b", "b"], "other": cat})
     # A Categorical and a String column are never duplicates of each other.
     kept = featrs.DuplicateColumnRemover().fit_transform(X)
