@@ -739,5 +739,5 @@ def test_categorical_columns_that_are_not_encoded_keep_their_dtype() -> None:
     assert featrs.ConstantColumnRemover().fit_transform(X).schema == X.schema
     marked = featrs.MissingIndicator().fit_transform(X)
     assert marked.select(X.columns).schema == X.schema
-    cleaned = featrs.StringCleaner(columns=["cat"], lowercase=True).fit_transform(X)
+    cleaned = featrs.StringCleaner(columns=["cat"], trim=True).fit_transform(X)
     assert cleaned.schema == {"cat": pl.String, "text": pl.String, "other": cat.dtype}
