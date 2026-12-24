@@ -28,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a product with powers as `a^2_b_inter`. Products of distinct columns keep
   their `a_b_inter` names. `degree >= 3` without `interaction_only` now works,
   in Rust and Python, instead of failing on colliding names (#691).
-
 - `SelectKBest`, `SelectPercentile` and `MutualInformationSelector` emit
   the selected columns in input order instead of highest score first, so
   `transform` matches `get_support()` and `get_feature_names_out()` as in
@@ -93,6 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Winsorizer` clips at the exact data point when a quantile falls on one.
+  Going through a percentage turned `quantiles(0.29, 0.57)` on `0..=100` into
+  `28.999999999999996` and `56.99999999999999` (#654).
 - `OnlineStatistics` moves its origin to the mean once the values have
   cancelled, so a later small value is not rounded away: `1e16, -1e16, 1.0`
   (added or merged) had mean 0 instead of 1/3 (#655).
@@ -101,13 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of returning `±inf` (#650).
 - The error for an overflowed statistic reads the same in `StandardScaler`,
   `MinMaxScaler`, `RobustScaler`, `MaxAbsScaler`, `Normalizer` and
-  `SimpleImputer`: "<who>: <statistic> overflowed or is not finite. Input
-  values are too large for f64 computation." `RobustScaler`'s median and
+  `SimpleImputer`: `<who>: <statistic> overflowed or is not finite. Input
+  values are too large for f64 computation.` `RobustScaler`'s median and
   `MaxAbsScaler` lacked the "overflowed or" clause (#373).
 - `PowerTransformer` with `standardize(true)` fits varying columns whose
   transformed standard deviation is below `f64::EPSILON`, such as
   `[1e-20, 2e-20, 3e-20, 5e-20, 8e-20]`, instead of rejecting them as
-  constant. Constant columns are still rejected by the exact check (#641).
+  constant. Constant columns, and columns the power transform collapses to
+  rounding noise, are still rejected (#641).
 - `MissingIndicator` now marks `NaN` in float columns as missing, like
   `SimpleImputer` and `AutoImputer`, so the indicator flags exactly the cells
   the imputers fill. A Polars `NaN` was marked `0.0` before (#690).
@@ -135,7 +138,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   boolean target, which turned every high-cardinality category into the same
   constant. It needs exactly two classes, as documented, and hashes
   otherwise (#645).
-
 - `CorrelationThreshold` with `threshold(1.0)` keeps a pair whose Pearson
   correlation is close to but below 1, such as `[0, 1, 2]` and
   `[0, 1.000001, 2]`. Only a gap within the rounding error of the sums

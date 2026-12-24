@@ -1204,7 +1204,7 @@ mod tests {
     #[test]
     fn test_fit_rejects_terms_over_max_terms() {
         let df = make_test_df();
-        // a, b, a^2, a_b_inter, b^: 5 terms (the bias does not count).
+        // a, b, a^2, a_b_inter, b^2: 5 terms (the bias does not count).
         let mut over = PolynomialFeatures::new(2).unwrap().max_terms(4);
         let err = over.fit(df.clone()).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err}");

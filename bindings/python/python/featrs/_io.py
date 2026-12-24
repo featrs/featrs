@@ -132,7 +132,10 @@ def _numeric_object_target(values: npt.NDArray[Any]) -> pl.Series | None:
         if _is_missing(v):
             out.append(None)
         elif isinstance(v, (bool, int, float, np.bool_, np.integer, np.floating)):
-            out.append(float(v))
+            try:
+                out.append(float(v))
+            except OverflowError:  # a Python int past the Float64 range
+                return None
         else:
             return None
     if all(v is None for v in out):

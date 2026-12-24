@@ -238,6 +238,11 @@ def test_object_target_of_strings_and_missing_values_stays_string() -> None:
     assert out.to_list() == ["a", None, None]
 
 
+def test_object_target_past_the_float_range_stays_string() -> None:
+    out = target_to_polars(np.array([10**400, None], dtype=object), 2)["target"]
+    assert out.dtype == pl.String
+
+
 def test_pandas_na_in_an_object_array_is_missing() -> None:
     ohe = featrs.OneHotEncoder().fit(np.array([["a"], [pd.NA], ["b"]], dtype=object))
     assert list(ohe.get_feature_names_out()) == ["x0_a", "x0_b"]

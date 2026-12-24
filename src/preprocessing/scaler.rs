@@ -1158,7 +1158,8 @@ pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 /// [`percentile_sorted`], but takes the quantile directly so callers do not
 /// round-trip through a percentage. An index that is an integer up to
 /// rounding error (`0.29 * 100` is `28.999999999999996`) returns that data
-/// point exactly instead of interpolating a hair away from it.
+/// point exactly instead of interpolating a hair away from it. The tolerance
+/// is relative, so a tiny positive index still interpolates.
 pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     let n = sorted.len();
     if n == 0 {
@@ -1166,7 +1167,7 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     }
     let idx = q * (n - 1) as f64;
     let nearest = idx.round();
-    if (idx - nearest).abs() <= 8.0 * f64::EPSILON * idx.abs().max(1.0) {
+    if (idx - nearest).abs() <= 8.0 * f64::EPSILON * idx {
         return sorted[nearest as usize];
     }
     let lo = idx.floor() as usize;

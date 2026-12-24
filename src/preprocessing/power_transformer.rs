@@ -368,9 +368,13 @@ impl Fit<DataFrame> for PowerTransformer {
                 let is_constant = transformed
                     .first()
                     .is_some_and(|&first| transformed.iter().all(|&v| v == first));
-                // Exact checks only: a varying small-scale column such as
-                // `[1e-20, 2e-20, 3e-20]` has a tiny but usable deviation (#641).
-                if is_constant || std == 0.0 {
+                // The transform can also collapse a varying column to values a
+                // few ulps apart, such as four `1000`s and a `1262`. Judge that
+                // against their magnitude, so a small-scale column such as
+                // `[1e-20, 2e-20, 3e-20]` keeps its usable deviation (#641).
+                let max_abs = transformed.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let rounding_noise = f64::EPSILON * (4.0 * max_abs).min(1.0);
+                if is_constant || std <= rounding_noise {
                     return Err(Error::Computation(format!(
                         "PowerTransformer: column '{name}' has zero variance after the power \
                          transform (lambda={lambda}). Cannot standardize a constant column. \

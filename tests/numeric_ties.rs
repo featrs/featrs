@@ -27,3 +27,14 @@ fn numeric_ties() {
     }
     assert_eq!(winners, ["first"; 3]);
 }
+
+#[test]
+fn a_scored_name_absent_from_the_input_fails_transform() {
+    // Dropping it would silently select fewer columns than `k`.
+    let x = df!("first" => [0.0_f64, 1.0], "other" => [2.0_f64, 3.0]).unwrap();
+    let y = df!("y" => [0.0_f64, 1.0]).unwrap();
+    let mut s = SelectKBest::new(2, Box::new(Scores(1.0, false)));
+    s.fit(x.clone(), y).unwrap();
+    let err = s.transform(x).unwrap_err();
+    assert!(err.to_string().contains("second"), "{err}");
+}
