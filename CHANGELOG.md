@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- Python `LeaveOneOutEncoder.transform` encodes any frame with the
+  full-sample smoothed category means (what `transform_unseen` did), so the
+  encoder works in a scikit-learn `Pipeline` that predicts on new data.
+  `fit_transform` still leaves each row's own target out. `transform_unseen`
+  is a deprecated alias (#686).
 - `PolynomialFeatures` names a power with its exponent: `a^2` (was `a^`), and
   a product with powers as `a^2_b_inter`. Products of distinct columns keep
   their `a_b_inter` names. `degree >= 3` without `interaction_only` now works,

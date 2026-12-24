@@ -49,9 +49,10 @@ _NUMERIC_TARGET = (
     "rejected with InvalidInputError ('expected Float64') rather than scikit-learn's "
     "'Unknown label type' message"
 )
-_LOO_TRAINING_FRAME = (
-    "LeaveOneOutEncoder.transform only accepts the exact training frame and raises "
-    "InvalidInputError for {} (new data goes through transform_unseen)"
+
+_LOO_FIT_TRANSFORM = (
+    "LeaveOneOutEncoder.fit_transform leaves each row's own target out of its encoding, "
+    "so it differs from fit().transform() on purpose"
 )
 
 CASES = [
@@ -126,21 +127,12 @@ CASES = [
         lambda: featrs.LeaveOneOutEncoder(alpha=2.0),
         _X,
         _y,
-        # transform(X_train) applies the same leave-one-out encodings as
-        # fit_transform, so the two agree on the training frame.
-        transform_matches_fit_transform=True,
-        # test_numpy_input transforms a column subset, which LOO rejects for
-        # the same reason as any non-training frame (tested in test_encoding).
-        numpy_ok=False,
+        # fit_transform leaves each row's own target out; transform does not.
+        transform_matches_fit_transform=False,
         expected_failed_checks={
             "check_dtype_object": _NUMERIC_TARGET,
-            "check_methods_sample_order_invariance": _LOO_TRAINING_FRAME.format(
-                "a row-permuted training frame"
-            ),
-            "check_methods_subset_invariance": _LOO_TRAINING_FRAME.format(
-                "a row subset of the training frame"
-            ),
-            "check_fit_idempotent": _LOO_TRAINING_FRAME.format("a held-out test split"),
+            "check_transformer_general": _LOO_FIT_TRANSFORM,
+            "check_transformer_data_not_an_array": _LOO_FIT_TRANSFORM,
         },
     ),
     Case("FeatureHasher", lambda: featrs.FeatureHasher(n_features=16), _X),

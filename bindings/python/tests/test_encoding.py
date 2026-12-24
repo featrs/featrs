@@ -12,6 +12,8 @@ from hypothesis import strategies as st
 from polars.testing import assert_frame_equal
 from sklearn import preprocessing as skp
 from sklearn.feature_extraction import FeatureHasher as SkFeatureHasher
+from sklearn.linear_model import LinearRegression
+from sklearn.pipeline import make_pipeline
 
 import featrs
 from featrs.exceptions import InvalidInputError, InvalidParameterError, NotFittedError
@@ -351,8 +353,8 @@ def test_loo_matches_reference(rng, alpha) -> None:
 
 def test_loo_two_rows_swap_targets() -> None:
     X = pl.DataFrame({"cat": ["a", "a"]})
-    enc = featrs.LeaveOneOutEncoder().fit(X, [0.0, 10.0])
-    assert enc.transform(X)["cat"].to_list() == [10.0, 0.0]
+    out = featrs.LeaveOneOutEncoder().fit_transform(X, [0.0, 10.0])
+    assert out["cat"].to_list() == [10.0, 0.0]
 
 
 def test_loo_training_encoding_ignores_own_target(rng) -> None:
@@ -366,36 +368,47 @@ def test_loo_training_encoding_ignores_own_target(rng) -> None:
     assert not np.allclose(np.delete(moved, 4), np.delete(base, 4))
 
 
-def test_loo_transform_only_accepts_the_training_frame(rng) -> None:
+def test_loo_transform_encodes_any_frame_row_by_row(rng) -> None:
+    # GH 686: transform works on subsets and new rows, so a Pipeline can predict
     X = pl.DataFrame({"c": rng.choice(["a", "b"], 20).tolist(), "x": rng.normal(size=20)})
     y = rng.normal(size=20)
     enc = featrs.LeaveOneOutEncoder().fit(X, y)
-    # Reordered columns are still the training frame.
-    assert_frame_equal(enc.transform(X.select("x", "c")).select("c", "x"), enc.transform(X))
-    with pytest.raises(InvalidInputError, match="exact training frame"):
-        enc.transform(X.head(5))
-    with pytest.raises(InvalidInputError, match="exact training frame"):
-        enc.transform(X.reverse())
+    full = enc.transform(X)
+    assert_frame_equal(enc.transform(X.head(5)), full.head(5))
+    assert_frame_equal(enc.transform(X.reverse()), full.reverse())
+    assert_frame_equal(enc.transform(X.select("x", "c")).select("c", "x"), full)
+    # only fit_transform leaves each row's own target out
+    assert not np.allclose(enc.fit_transform(X, y)["c"].to_numpy(), full["c"].to_numpy())
 
 
-def test_loo_transform_unseen_uses_full_sample_means() -> None:
+def test_loo_in_a_pipeline_predicts_on_new_data(rng) -> None:
+    X = pd.DataFrame({"c": rng.choice(["a", "b", "c"], 40)})
+    y = rng.normal(size=40)
+    model = make_pipeline(featrs.LeaveOneOutEncoder(), LinearRegression()).fit(X, y)
+    assert model.predict(pd.DataFrame({"c": ["a", "zzz"]})).shape == (2,)
+
+
+def test_loo_transform_uses_full_sample_means() -> None:
     X = pl.DataFrame({"c": ["a", "a", "b", "b", "b"]})
     y = np.array([1.0, 3.0, 4.0, 5.0, 6.0])
     alpha = 2.0
     enc = featrs.LeaveOneOutEncoder(alpha=alpha).fit(X, y)
-    out = enc.transform_unseen(pl.DataFrame({"c": ["a", "b", "zzz", None]}))
+    out = enc.transform(pl.DataFrame({"c": ["a", "b", "zzz", None]}))
     g = y.mean()
     assert out["c"].to_list() == pytest.approx(
         [(4.0 + alpha * g) / (2 + alpha), (15.0 + alpha * g) / (3 + alpha), g, None],
         nan_ok=True,
     )
-    # transform_unseen agrees with TargetEncoder's smoothed mean formula.
+    # transform agrees with TargetEncoder's smoothed mean formula.
     te = featrs.TargetEncoder(smooth=alpha).fit(X, y).transform(pl.DataFrame({"c": ["a", "b"]}))
     np.testing.assert_allclose(out["c"].to_numpy()[:2], te["c"].to_numpy(), rtol=1e-12)
-    pdf = enc.transform_unseen(pd.DataFrame({"c": ["b"]}))
+    pdf = enc.transform(pd.DataFrame({"c": ["b"]}))
     assert isinstance(pdf, pd.DataFrame)
     with pytest.raises(NotFittedError):
-        featrs.LeaveOneOutEncoder().transform_unseen(X)
+        featrs.LeaveOneOutEncoder().transform(X)
+    # the old name still works, with a FutureWarning
+    with pytest.warns(FutureWarning, match="transform_unseen is deprecated"):
+        assert_frame_equal(enc.transform_unseen(pl.DataFrame({"c": ["b"]})), out[1:2])
 
 
 def test_loo_invalid_alpha() -> None:
