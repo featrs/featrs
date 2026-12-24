@@ -368,7 +368,9 @@ impl Fit<DataFrame> for PowerTransformer {
                 let is_constant = transformed
                     .first()
                     .is_some_and(|&first| transformed.iter().all(|&v| v == first));
-                if is_constant || std < f64::EPSILON {
+                // Exact checks only: a varying small-scale column such as
+                // `[1e-20, 2e-20, 3e-20]` has a tiny but usable deviation (#641).
+                if is_constant || std == 0.0 {
                     return Err(Error::Computation(format!(
                         "PowerTransformer: column '{name}' has zero variance after the power \
                          transform (lambda={lambda}). Cannot standardize a constant column. \
@@ -1023,6 +1025,42 @@ mod tests {
             matches!(yj_err, Error::Computation(ref msg) if msg.contains("zero variance")),
             "expected zero variance Computation error for constant Yeo-Johnson column, got {yj_err:?}"
         );
+    }
+
+    #[test]
+    fn test_constant_columns_error_and_small_scale_columns_fit() {
+        for values in [
+            vec![3.0f64; 3],
+            vec![5.0; 3],
+            vec![3.0; 5],
+            vec![3.0; 7],
+            vec![1e6; 3],
+        ] {
+            let df = df!("x" => values.clone()).unwrap();
+            let err = PowerTransformer::new().fit(df).unwrap_err();
+            assert!(
+                matches!(err, Error::Computation(ref msg) if msg.contains("zero variance")),
+                "constant {values:?} must be rejected, got {err:?}"
+            );
+        }
+
+        // Varying values far below f64::EPSILON in scale (#641).
+        let df = df!("x" => [1e-20f64, 2e-20, 3e-20, 5e-20, 8e-20]).unwrap();
+        let mut t = PowerTransformer::new();
+        t.fit(df.clone()).unwrap();
+        let out = t.transform(df).unwrap();
+        let vals: Vec<f64> = out
+            .column("x")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.windows(2).all(|w| w[0] < w[1]), "order kept: {vals:?}");
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+        assert_relative_eq!(var, 1.0, epsilon = 1e-9);
     }
 
     #[test]
