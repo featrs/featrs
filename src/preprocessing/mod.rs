@@ -8,6 +8,7 @@ pub mod auto_imputer;
 pub mod auto_scaler;
 pub mod auto_type;
 pub mod binarizer;
+mod calendar;
 pub mod constant_column_remover;
 pub mod datetime_features;
 pub mod duplicate_column_remover;

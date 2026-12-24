@@ -6,6 +6,7 @@
 //! `timestamp_hour`, `timestamp_is_weekend`. The original columns are
 //! preserved unchanged.
 
+use super::calendar::local_datetime_date;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
@@ -445,7 +446,13 @@ fn extract_component(s: &Series, comp: DatetimeComponent, col: &str) -> Result<S
             let shifted: Int32Chunked = wd.iter().map(|o| o.map(|v| (v - 1) as i32)).collect();
             shifted.into_series()
         }
-        DatetimeComponent::DayOfYear => i16_to_i32(&s.ordinal_day().map_err(c_err)?),
+        DatetimeComponent::DayOfYear => {
+            let ordinal = match local_datetime_date(s).map_err(c_err)? {
+                Some(date) => date.ordinal(),
+                None => s.ordinal_day().map_err(c_err)?,
+            };
+            i16_to_i32(&ordinal)
+        }
         DatetimeComponent::WeekOfYear => i8_to_i32(&s.week().map_err(c_err)?),
         DatetimeComponent::Quarter => i8_to_i32(&s.quarter().map_err(c_err)?),
         DatetimeComponent::IsWeekend => {
@@ -531,6 +538,43 @@ mod tests {
         assert_eq!(day.get(0), Some(1));
         assert_eq!(day.get(1), Some(1));
         assert_eq!(day.get(2), Some(1));
+    }
+
+    #[test]
+    fn test_timezone_aware_day_of_year_uses_local_date() {
+        let hour_us = 3_600_000_000;
+        // Each UTC instant is 01:00 on January 1 or 2. In New York it is
+        // still 20:00 on the previous day, including the end of a leap year.
+        let values = [
+            Some(T0 + DAY_US + hour_us),
+            Some(T0 + hour_us),
+            Some(T0 + 366 * DAY_US + hour_us),
+            None,
+        ];
+        let tz = TimeZone::opt_try_new(Some("America/New_York")).unwrap();
+        let column = Int64Chunked::new("t".into(), &values)
+            .into_datetime(TimeUnit::Microseconds, tz)
+            .into_series();
+        let df = DataFrame::new(values.len(), vec![column.into()]).unwrap();
+
+        let mut xf = DatetimeFeatures::new().columns(&["t"]).components(&[
+            DatetimeComponent::Year,
+            DatetimeComponent::Month,
+            DatetimeComponent::Day,
+            DatetimeComponent::DayOfYear,
+        ]);
+        xf.fit(df.clone()).unwrap();
+        let out = xf.transform(df).unwrap();
+
+        for (name, expected) in [
+            ("t_year", [Some(2024), Some(2023), Some(2024), None]),
+            ("t_month", [Some(1), Some(12), Some(12), None]),
+            ("t_day", [Some(1), Some(31), Some(31), None]),
+            ("t_day_of_year", [Some(1), Some(365), Some(366), None]),
+        ] {
+            let values = out.column(name).unwrap().i32().unwrap();
+            assert_eq!(values.iter().collect::<Vec<_>>(), expected, "{name}");
+        }
     }
 
     #[test]
