@@ -1,7 +1,8 @@
 //! Missing value indicator.
 //!
 //! [`MissingIndicator`] adds binary columns that mark where values
-//! were missing (null / `None`) in the original data. Useful for
+//! were missing (null / `None`, or `NaN` in a float column) in the
+//! original data, matching what the imputers fill. Useful for
 //! informing models about missingness patterns.
 //!
 //! Generated indicator columns are named `{col}_missing`. If any generated
@@ -21,7 +22,8 @@ use polars::prelude::*;
 /// Add binary indicator columns for missing values.
 ///
 /// For each specified column, creates `{col_name}_missing` with `1.0`
-/// where the original value was null and `0.0` otherwise.
+/// where the original value was null or, in a float column, `NaN`, and `0.0`
+/// otherwise. This matches the cells `SimpleImputer` and `AutoImputer` fill.
 ///
 /// If a generated column name collides with an existing column in the input
 /// DataFrame or another planned indicator column, `fit` and `transform`
@@ -153,7 +155,16 @@ impl Transform<DataFrame> for MissingIndicator {
                 })?
                 .as_materialized_series()
                 .clone();
-            let null_mask = s.is_null();
+            // NaN counts as missing, as in the imputers (issue #690).
+            let null_mask = if s.dtype().is_float() {
+                let nan_mask = s.is_nan().map_err(|e| Error::Computation(e.to_string()))?;
+                s.is_null()
+                    | nan_mask
+                        .fill_null_with_values(false)
+                        .map_err(|e| Error::Computation(e.to_string()))?
+            } else {
+                s.is_null()
+            };
             let indicator_vals: ChunkedArray<Float64Type> = null_mask
                 .iter()
                 .map(|opt_b| opt_b.map(|b| if b { 1.0 } else { 0.0 }))
@@ -229,6 +240,47 @@ mod tests {
         assert_eq!(missing.get(0).unwrap(), 0.0);
         assert_eq!(missing.get(1).unwrap(), 1.0);
         assert_eq!(missing.get(2).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn test_missing_indicator_marks_the_nan_cells_simple_imputer_fills() {
+        use crate::preprocessing::imputer::{SimpleImputer, Strategy};
+        let a = Column::from(Series::new(
+            "x".into(),
+            &[Some(1.0f64), None, Some(f64::NAN), Some(4.0)],
+        ));
+        let df = DataFrame::new(4, vec![a]).unwrap();
+
+        let mut ind = MissingIndicator::new(&["x"]);
+        ind.fit(df.clone()).unwrap();
+        let marked = ind.transform(df.clone()).unwrap();
+        let missing: Vec<f64> = marked
+            .column("x_missing")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+
+        let mut imp = SimpleImputer::new(Strategy::Mean);
+        imp.fit(df.clone()).unwrap();
+        let filled = imp.transform(df.clone()).unwrap();
+        let before = df.column("x").unwrap().f64().unwrap();
+        let after = filled.column("x").unwrap().f64().unwrap();
+        let changed: Vec<f64> = before
+            .iter()
+            .zip(after.iter())
+            .map(|(b, a)| {
+                if b.map(f64::to_bits) == a.map(f64::to_bits) {
+                    0.0
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+
+        assert_eq!(missing, vec![0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(missing, changed);
     }
 
     #[test]

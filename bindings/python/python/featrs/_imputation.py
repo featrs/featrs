@@ -167,9 +167,8 @@ class MissingIndicator(FeatrsTransformer):
     * The output keeps the input columns and appends the indicators (as
       ``SimpleImputer(add_indicator=True)`` does), rather than returning the
       indicators alone; indicators are ``Float64`` 0/1, not ``bool``.
-    * Only null counts as missing. In Polars input, ``NaN`` is a value and is
-      not marked; NumPy and pandas ``NaN`` become null on input and are
-      marked.
+    * Null and, in a float column, ``NaN`` count as missing, as in
+      ``SimpleImputer``: the indicator marks the cells the imputer fills.
     * There is no ``features="missing-only"``: every selected column gets an
       indicator whether or not it had missing values at ``fit``.
     """
