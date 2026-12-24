@@ -116,6 +116,16 @@ type Encodings = (Vec<String>, Vec<HashMap<String, f64>>, f64);
 const PARTIAL_SCALE: f64 = 18_446_744_073_709_551_616.0;
 
 impl TargetEncoder {
+    /// The columns `fit` encoded: skipped columns are left out.
+    pub(crate) fn fitted_columns(&self) -> &[String] {
+        self.column_names.as_deref().unwrap_or(&[])
+    }
+
+    /// The fitted mean of every usable target, `None` before `fit`.
+    pub(crate) fn global_mean(&self) -> Option<f64> {
+        self.global_mean
+    }
+
     /// Create a new `TargetEncoder` with smoothing `alpha = 1.0`.
     ///
     /// The encoder must be fitted with [`fit`](FitSupervised::fit), which
