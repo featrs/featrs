@@ -1153,6 +1153,28 @@ pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
+/// Linear-interpolated quantile of a sorted slice, where `q` is a fraction
+/// in `[0, 1]` (e.g. `0.25` for the first quartile). Same interpolation as
+/// [`percentile_sorted`], but takes the quantile directly so callers do not
+/// round-trip through a percentage. An index that is an integer up to
+/// rounding error (`0.29 * 100` is `28.999999999999996`) returns that data
+/// point exactly instead of interpolating a hair away from it.
+pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let idx = q * (n - 1) as f64;
+    let nearest = idx.round();
+    if (idx - nearest).abs() <= 8.0 * f64::EPSILON * idx.abs().max(1.0) {
+        return sorted[nearest as usize];
+    }
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
 impl Fit<DataFrame> for RobustScaler {
     type Output = ();
 
