@@ -392,6 +392,10 @@ pub(crate) fn wrap_step_error_for(
     }
 }
 
+/// How a composite runs a child: through [`Transform::transform`] or
+/// [`Transform::transform_batch`].
+type StepTransform = fn(&dyn DataFrameTransformer, DataFrame) -> Result<DataFrame>;
+
 impl Fit<DataFrame> for Pipeline {
     type Output = ();
 
@@ -400,10 +404,9 @@ impl Fit<DataFrame> for Pipeline {
     }
 }
 
-impl Transform<DataFrame> for Pipeline {
-    type Output = DataFrame;
-
-    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+impl Pipeline {
+    /// Run the steps in order, each through `run`.
+    fn transform_with(&self, x: DataFrame, run: StepTransform) -> Result<DataFrame> {
         if !self.fitted {
             return Err(Error::NotFitted(
                 "Pipeline has not been fitted. \
@@ -415,13 +418,24 @@ impl Transform<DataFrame> for Pipeline {
         let mut x_curr = x;
         for (i, (name, transformer)) in self.steps.iter().enumerate() {
             let in_rows = x_curr.height();
-            let out = transformer
-                .transform(x_curr)
+            let out = run(&**transformer, x_curr)
                 .map_err(|e| wrap_step_error(e, i, name, "transform"))?;
             ensure_step_output(in_rows, &out, i, name, "transform")?;
             x_curr = out;
         }
         Ok(x_curr)
+    }
+}
+
+impl Transform<DataFrame> for Pipeline {
+    type Output = DataFrame;
+
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform(x))
+    }
+
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform_batch(x))
     }
 }
 

@@ -18,7 +18,9 @@
 //! - [`CachedPipeline::fit_transform`] — fit and transform in one pass, caching
 //!   the step outputs it produced on the way.
 
-use crate::pipeline::{Pipeline, ensure_non_empty_rows, ensure_step_output, wrap_step_error_for};
+use crate::pipeline::{
+    Pipeline, StepTransform, ensure_non_empty_rows, ensure_step_output, wrap_step_error_for,
+};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -64,6 +66,9 @@ const DEFAULT_MAX_CACHE_ENTRIES: usize = 16;
 /// different frame that shares the schema and height. Hashing the values
 /// instead would close the gap at the cost of hashing every input on every
 /// call, which is deliberately not done here.
+///
+/// [`transform_batches`](crate::traits::TransformStreaming::transform_batches)
+/// does not use the cache, so batches of one shape are each transformed.
 ///
 /// # Eviction and limits
 ///
@@ -192,14 +197,13 @@ impl CachedPipeline {
     /// This walks the wrapped pipeline's steps directly: going through
     /// `Pipeline::transform` would discard the intermediates the cache exists to
     /// store.
-    fn run_steps(&self, x: DataFrame) -> Result<Vec<DataFrame>> {
+    fn run_steps(&self, x: DataFrame, run: StepTransform) -> Result<Vec<DataFrame>> {
         let steps = self.pipeline()?.steps();
         let mut outputs = Vec::with_capacity(steps.len());
         let mut current = x;
         for (i, (name, step)) in steps.iter().enumerate() {
             let in_rows = current.height();
-            current = step
-                .transform(current)
+            current = run(&**step, current)
                 .map_err(|e| wrap_step_error_for("CachedPipeline", e, i, name, "transform"))?;
             ensure_step_output(in_rows, &current, i, name, "transform")?;
             outputs.push(current.clone());
@@ -325,20 +329,27 @@ impl Transform<DataFrame> for CachedPipeline {
             return Ok(final_output);
         }
 
-        let outputs = self.run_steps(x)?;
-        // `Pipeline::new` rejects an empty step list, so the walk is never empty.
-        let output = match outputs.last() {
-            Some(last) => last.clone(),
-            None => {
-                return Err(Error::Computation(
-                    "CachedPipeline: the wrapped pipeline produced no output.".into(),
-                ));
-            }
-        };
+        let outputs = self.run_steps(x, |step, x| step.transform(x))?;
+        let output = last_output(&outputs)?;
         self.lock_cache()
             .insert(key, outputs, self.max_cache_entries);
         Ok(output)
     }
+
+    /// Transform `x` without the cache: the batches of a stream usually share
+    /// a schema and row count, so they would replay the first one's output.
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.prepare(&x)?;
+        last_output(&self.run_steps(x, |step, x| step.transform_batch(x))?)
+    }
+}
+
+/// Output of the last step.
+fn last_output(outputs: &[DataFrame]) -> Result<DataFrame> {
+    // `Pipeline::new` rejects an empty step list, so the walk is never empty.
+    outputs.last().cloned().ok_or_else(|| {
+        Error::Computation("CachedPipeline: the wrapped pipeline produced no output.".into())
+    })
 }
 
 /// Map from cache key to per-step outputs, bounded by a FIFO eviction queue.
@@ -412,7 +423,7 @@ mod tests {
     use crate::pipeline::DataFrameTransformer;
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::scaler::StandardScaler;
-    use crate::traits::FitTransform;
+    use crate::traits::{FitTransform, TransformStreaming};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -511,6 +522,74 @@ mod tests {
         );
         assert_eq!(cp.cache_size(), 1);
         assert_frames_equal(&first, &second);
+    }
+
+    #[test]
+    fn streamed_batches_of_one_shape_are_each_transformed() {
+        let (mut cp, runs) = counting_pipeline();
+        let first = f64_frame(&[1.0, 2.0]);
+        let second = f64_frame(&[10.0, 20.0]);
+        cp.fit(first.clone()).unwrap();
+        cp.transform(first.clone()).unwrap();
+
+        let outputs: Vec<_> = cp
+            .transform_batches([first.clone(), second.clone()])
+            .collect::<Result<_>>()
+            .unwrap();
+
+        assert_frames_equal(&outputs[0], &first);
+        assert_frames_equal(&outputs[1], &second);
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "every batch must compute");
+        assert_eq!(cp.cache_size(), 1, "batches must not fill the cache");
+    }
+
+    #[test]
+    fn streamed_batches_reach_a_nested_cache() {
+        use crate::Remainder;
+        use crate::pipeline::{ColumnTransformer, ConditionalPipeline, FeatureUnion};
+
+        let first = f64_frame(&[1.0, 2.0]);
+        let second = f64_frame(&[10.0, 20.0]);
+        let columns: Vec<String> = first
+            .get_column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let cached = || -> Box<dyn DataFrameTransformer> { Box::new(counting_pipeline().0) };
+        let nested: Vec<(&str, Box<dyn DataFrameTransformer>)> = vec![
+            (
+                "Pipeline",
+                Box::new(Pipeline::new(vec![("cached".into(), cached())]).unwrap()),
+            ),
+            (
+                "ColumnTransformer",
+                Box::new(ColumnTransformer::new(
+                    vec![("cached".into(), cached(), columns)],
+                    Remainder::Drop,
+                )),
+            ),
+            (
+                "FeatureUnion",
+                Box::new(FeatureUnion::new(vec![("cached".into(), cached())]).unwrap()),
+            ),
+            (
+                "ConditionalPipeline",
+                Box::new(ConditionalPipeline::new().fallback(cached())),
+            ),
+            (
+                "CachedPipeline",
+                Box::new(CachedPipeline::new(
+                    Pipeline::new(vec![("cached".into(), cached())]).unwrap(),
+                )),
+            ),
+        ];
+        for (name, mut outer) in nested {
+            outer.fit(first.clone()).unwrap();
+            let batch = |x: &DataFrame| outer.transform_batch(x.clone()).unwrap();
+            let sum = |x: &DataFrame| x.columns()[0].f64().unwrap().sum().unwrap();
+            assert_eq!(sum(&batch(&first)), 3.0, "{name}");
+            assert_eq!(sum(&batch(&second)), 30.0, "{name}");
+        }
     }
 
     #[test]

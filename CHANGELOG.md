@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pandas and NumPy input is converted, and the GIL is released. Fitted
   transformers can be pickled. See `docs/python.md`. The Rust crate's API is
   unchanged.
+- `Transform::transform_batch`, a provided method that transforms one batch of
+  a stream. It calls `transform` unless a transformer overrides it (#646).
 
 ### Changed (breaking)
 
@@ -96,6 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `transform_batches` transforms every batch when a `CachedPipeline` is
+  involved, directly or inside another pipeline type. Batches with the same
+  schema and row count used to return the first batch's output (#646).
 - `Winsorizer` clips at the exact data point when a quantile falls on one.
   Going through a percentage turned `quantiles(0.29, 0.57)` on `0..=100` into
   `28.999999999999996` and `56.99999999999999` (#654).

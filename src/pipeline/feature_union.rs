@@ -5,7 +5,7 @@
 //! horizontally, so independent feature extractors operating on the same
 //! columns contribute complementary features side by side.
 
-use crate::pipeline::{DataFrameTransformer, ensure_non_empty_rows};
+use crate::pipeline::{DataFrameTransformer, StepTransform, ensure_non_empty_rows};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_unique_names};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -238,11 +238,9 @@ impl Fit<DataFrame> for FeatureUnion {
     }
 }
 
-impl Transform<DataFrame> for FeatureUnion {
-    type Output = DataFrame;
-
-    /// Transform the input with every transformer and stack the outputs.
-    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+impl FeatureUnion {
+    /// Run every transformer through `run` and stack the outputs.
+    fn transform_with(&self, x: DataFrame, run: StepTransform) -> Result<DataFrame> {
         if !self.fitted {
             return Err(Error::NotFitted(
                 "FeatureUnion has not been fitted. \
@@ -261,9 +259,8 @@ impl Transform<DataFrame> for FeatureUnion {
         let mut parts: Vec<(&str, DataFrame)> = Vec::with_capacity(self.transformers.len());
 
         for (name, transformer) in &self.transformers {
-            let out = transformer
-                .transform(x.clone())
-                .map_err(|e| wrap_error(e, name, "transform"))?;
+            let out =
+                run(&**transformer, x.clone()).map_err(|e| wrap_error(e, name, "transform"))?;
             // Check the row count first: a transformer that drops every column
             // still has to preserve the input height, and a zero-width frame
             // must not be able to skip the check.
@@ -315,6 +312,19 @@ impl Transform<DataFrame> for FeatureUnion {
             })?;
         }
         Ok(result)
+    }
+}
+
+impl Transform<DataFrame> for FeatureUnion {
+    type Output = DataFrame;
+
+    /// Transform the input with every transformer and stack the outputs.
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform(x))
+    }
+
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform_batch(x))
     }
 }
 

@@ -8,7 +8,7 @@
 //! order, so a dtype rule, a name-pattern rule and a user closure can share one
 //! pipeline.
 
-use crate::pipeline::{DataFrameTransformer, ensure_non_empty_rows};
+use crate::pipeline::{DataFrameTransformer, StepTransform, ensure_non_empty_rows};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_unique_names;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -332,6 +332,7 @@ impl ConditionalPipeline {
         columns: &[String],
         x: &DataFrame,
         label: &str,
+        run: StepTransform,
     ) -> Result<DataFrame> {
         let subset = x.select(columns).map_err(|e| {
             Error::InvalidInput(format!(
@@ -344,9 +345,7 @@ impl ConditionalPipeline {
                     .collect::<Vec<_>>()
             ))
         })?;
-        let out = transformer
-            .transform(subset)
-            .map_err(|e| wrap_error(e, label, "transform"))?;
+        let out = run(transformer, subset).map_err(|e| wrap_error(e, label, "transform"))?;
         if out.height() != x.height() {
             return Err(Error::InvalidInput(format!(
                 "ConditionalPipeline: transformer '{label}' returned {} rows but the input has \
@@ -436,12 +435,9 @@ impl Fit<DataFrame> for ConditionalPipeline {
     }
 }
 
-impl Transform<DataFrame> for ConditionalPipeline {
-    type Output = DataFrame;
-
-    /// Route every column to the transformer that claimed it during `fit` and
-    /// stack the results.
-    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+impl ConditionalPipeline {
+    /// Transform the columns of every rule through `run` and stack the outputs.
+    fn transform_with(&self, x: DataFrame, run: StepTransform) -> Result<DataFrame> {
         // Fitted state first, matching `Pipeline`/`ColumnTransformer`: an
         // unfitted pipeline reports `NotFitted` whatever the frame looks like.
         // The routing decided at `fit` is reused as-is; re-evaluating a
@@ -463,7 +459,7 @@ impl Transform<DataFrame> for ConditionalPipeline {
                 continue;
             }
             let label = rule_label(i, &self.rules[i].0);
-            let out = Self::transform_subset(&*self.rules[i].1, columns, &x, &label)?;
+            let out = Self::transform_subset(&*self.rules[i].1, columns, &x, &label, run)?;
             // A transformer that drops every column contributes nothing; the
             // row-count check already ran inside `transform_subset`.
             if out.width() == 0 {
@@ -475,7 +471,8 @@ impl Transform<DataFrame> for ConditionalPipeline {
         if let Some(fallback) = self.fallback.as_ref()
             && !plan.unmatched.is_empty()
         {
-            let out = Self::transform_subset(&**fallback, &plan.unmatched, &x, FALLBACK_LABEL)?;
+            let out =
+                Self::transform_subset(&**fallback, &plan.unmatched, &x, FALLBACK_LABEL, run)?;
             if out.width() > 0 {
                 parts.push((FALLBACK_LABEL.to_string(), out));
             }
@@ -518,6 +515,20 @@ impl Transform<DataFrame> for ConditionalPipeline {
             })?;
         }
         Ok(result)
+    }
+}
+
+impl Transform<DataFrame> for ConditionalPipeline {
+    type Output = DataFrame;
+
+    /// Route every column to the transformer that claimed it during `fit` and
+    /// stack the results.
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform(x))
+    }
+
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform_batch(x))
     }
 }
 

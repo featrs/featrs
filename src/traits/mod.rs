@@ -166,6 +166,15 @@ pub trait Transform<X> {
     ///
     /// Returns [`Error::NotFitted`] if the transformer has not been fitted yet.
     fn transform(&self, x: X) -> Result<Self::Output>;
+
+    /// Transform one batch of a stream, for
+    /// [`TransformStreaming::transform_batches`].
+    ///
+    /// The default calls [`transform`](Transform::transform). Override it when
+    /// `transform` can reuse the output of an earlier call.
+    fn transform_batch(&self, x: X) -> Result<Self::Output> {
+        self.transform(x)
+    }
 }
 
 /// Convenience trait for types that implement both [`Fit`] and [`Transform`].
