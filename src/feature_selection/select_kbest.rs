@@ -311,9 +311,11 @@ impl ScoreFunction for FClassif {
 /// Where `r` is the Pearson correlation between the feature and the target and
 /// `n` is the number of usable observations. Higher F-values indicate a
 /// stronger linear relationship. A feature that is perfectly linearly related
-/// to the target scores positive infinity; a constant feature, a constant
-/// target, and any feature with fewer than three usable observations score
-/// zero. Rows with a null or non-finite feature or target value are excluded per
+/// to the target scores positive infinity; a feature with a nonzero residual
+/// stays finite even when its squared correlation rounds to one. A constant
+/// feature, a constant target, and any feature with fewer than three usable
+/// observations score zero. Rows with a null or non-finite feature or target
+/// value are excluded per
 /// column, and `n` is the number of remaining observations. Deviations outside the
 /// finite `f64` range are rejected with [`Error::InvalidInput`]; center or
 /// scale the feature and target before scoring.
@@ -453,10 +455,34 @@ impl ScoreFunction for FRegression {
                 0.0
             } else {
                 let r_squared = (ss_cross * ss_cross) / (ss_feature * ss_target);
-                if r_squared >= 1.0 {
-                    f64::INFINITY
-                } else {
+                if r_squared < 1.0 {
                     r_squared / (1.0 - r_squared) * (n - 2.0)
+                } else {
+                    // gh-502: a small but nonzero residual can round r² to
+                    // exactly one, which used to score the imperfect feature
+                    // positive infinity and tie the exact one. Score from the
+                    // residual sum of squares instead: it never subtracts two
+                    // nearly equal quantities, so the imperfect fit stays
+                    // finite and only an exact fit scores infinity.
+                    let slope = ss_cross / ss_feature;
+                    let ss_residual: f64 = feature_devs
+                        .iter()
+                        .zip(&target_devs)
+                        .map(|(&feature_dev, &target_dev)| {
+                            let residual =
+                                target_dev / target_scale - slope * (feature_dev / feature_scale);
+                            residual * residual
+                        })
+                        .sum();
+                    // Residuals at the round-off floor of this computation
+                    // belong to an exact fit rather than a real residual.
+                    let round_off = (4.0 * n * f64::EPSILON).powi(2);
+                    if ss_residual <= round_off {
+                        f64::INFINITY
+                    } else {
+                        let ss_regression = ss_cross * ss_cross / ss_feature;
+                        ss_regression / ss_residual * (n - 2.0)
+                    }
                 }
             };
 
@@ -1307,6 +1333,19 @@ mod tests {
         let scores = f_regression_scores(feature, target);
 
         assert_eq!(scores, vec![("linear".to_string(), f64::INFINITY)]);
+    }
+
+    #[test]
+    fn test_f_regression_near_perfect_stays_finite() {
+        // gh-502: a 1e-9 residual rounds r² to exactly one, but the fit is
+        // not exact. The score must stay finite and below the exact fit.
+        let feature = Column::from(Series::new("near".into(), &[0.0f64, 1.0 + 1e-9, 2.0, 3.0]));
+        let target = Column::from(Series::new("target".into(), &[0.0f64, 1.0, 2.0, 3.0]));
+
+        let scores = f_regression_scores(feature, target);
+
+        assert!(scores[0].1.is_finite(), "near scored {}", scores[0].1);
+        assert!(scores[0].1 > 1e18, "near scored {}", scores[0].1);
     }
 
     #[test]
