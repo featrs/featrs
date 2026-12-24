@@ -276,6 +276,9 @@ def target_to_polars(y: Any, n_rows: int) -> pl.DataFrame:
             s = s.cast(pl.String)
     else:
         arr = np.asarray(y)
+        if arr.dtype.kind == "U" and not isinstance(y, np.ndarray):
+            # np.asarray(["a", np.nan]) turns the missing value into the string "nan"
+            arr = np.asarray(y, dtype=object)
         if arr.ndim == 2 and arr.shape[1] == 1:
             arr = arr[:, 0]
         if arr.ndim != 1:
