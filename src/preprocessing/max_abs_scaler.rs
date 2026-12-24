@@ -12,7 +12,9 @@ use crate::traits::inverse::{HasInverse, InverseTransform};
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, replace_f64_column_finite, require_f64_columns};
+use crate::util::{
+    replace_f64_column, replace_f64_column_finite, require_f64_columns, require_finite,
+};
 
 /// Scale features by their maximum absolute value into `[-1, 1]`.
 ///
@@ -81,12 +83,11 @@ impl MaxAbsScaler {
                  Cannot scale an all-null or all-NaN column. Impute first or drop the column."
             )));
         };
-        if !max_abs.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "MaxAbsScaler: column '{name}' max absolute value is not finite."
-            )));
-        }
-        Ok(max_abs)
+        require_finite(
+            max_abs,
+            "MaxAbsScaler",
+            &format!("column '{name}' max absolute value"),
+        )
     }
 }
 

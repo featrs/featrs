@@ -1,5 +1,7 @@
 //! Numerically stable statistics for rolling windows and expanding prefixes.
 
+use crate::util::add_exact;
+
 const EXPONENT_BITS: u64 = 0x7ff0_0000_0000_0000;
 
 // Keep the exponent of a positive normal value and clear its significand.
@@ -62,59 +64,153 @@ impl RunningStdDev {
     }
 }
 
-/// Mean of a complete window. The caller has already filtered out nulls.
-pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
-    let count = window.len() as f64;
-    let (sum, abs_sum) = window
-        .iter()
-        .flatten()
-        .fold((0.0_f64, 0.0_f64), |(s, a), &v| (s + v, a + v.abs()));
-    // A plain sum errs by at most about count * EPSILON * abs_sum; keep it when that is
-    // negligible next to the sum, and compensate only when large terms cancel or overflow.
-    if sum.is_finite() && abs_sum.is_finite() && count * f64::EPSILON * abs_sum <= 1e-12 * sum.abs()
-    {
-        return sum / count;
+/// Values at or above this magnitude (`2^900`) are summed in units of
+/// [`HUGE_UNIT`], so no partial sum can overflow.
+const HUGE: f64 = f64::from_bits(0x7830_0000_0000_0000);
+/// `2^100`.
+const HUGE_UNIT: f64 = f64::from_bits(0x4630_0000_0000_0000);
+
+/// The parts of an exact sum added up with one rounding, half to even.
+fn round_exact(parts: &[f64]) -> f64 {
+    let mut rest = parts.iter().rev().copied();
+    let Some(mut total) = rest.next() else {
+        return 0.0;
+    };
+    while let Some(part) = rest.next() {
+        let next = total + part;
+        let error = part - (next - total);
+        total = next;
+        if error != 0.0 {
+            // A tie was rounded to even without looking at the smaller parts.
+            // One with the sign of `error` breaks the tie the other way.
+            if rest.next().is_some_and(|p| (p < 0.0) == (error < 0.0)) {
+                let twice = error * 2.0;
+                let nudged = total + twice;
+                if nudged - total == twice {
+                    total = nudged;
+                }
+            }
+            break;
+        }
     }
-    if abs_sum == 0.0 {
-        return sum / count;
+    total
+}
+
+/// The exact sum of the values pushed so far, rounded only when it is read.
+///
+/// A plain sum loses a small value next to a large one that later cancels,
+/// and one correction term loses it again when the values span several
+/// magnitudes (`[1e100, 1e50, 1.0, -1e50, -1e100]`). This sum keeps every
+/// bit. Values of `2^900` and more are added in units of `2^100`, so a sum
+/// that passes `f64::MAX` can still come back, and tiny values stay exact in
+/// their own units. Infinities and `NaN` propagate as in a plain sum.
+#[derive(Default)]
+pub(super) struct ExactSum {
+    parts: Vec<f64>,
+    huge_parts: Vec<f64>,
+    non_finite: Option<f64>,
+}
+
+impl ExactSum {
+    pub(super) fn push(&mut self, value: f64) {
+        if !value.is_finite() {
+            self.non_finite = Some(self.non_finite.map_or(value, |sum| sum + value));
+        } else if value.abs() >= HUGE {
+            add_exact(&mut self.huge_parts, value / HUGE_UNIT);
+        } else {
+            add_exact(&mut self.parts, value);
+        }
     }
 
-    // A finite plain sum has finite partial sums, so compensation needs no rescaling, and
-    // rescaling would flush tiny terms next to huge ones to zero.
-    let scale = if sum.is_finite() {
-        1.0
-    } else {
-        let magnitude = window.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
-        if !magnitude.is_finite() {
-            // NaN and infinities propagate exactly as a plain sum would.
-            return sum / count;
+    /// The rounded sum and the unit it is in.
+    fn rounded(&self) -> (f64, f64) {
+        if let Some(sum) = self.non_finite {
+            return (sum, 1.0);
         }
-        power_of_two_scale(magnitude)
-    };
-    let mut sum = 0.0_f64;
-    let mut correction = 0.0_f64;
-    for &value in window.iter().flatten() {
-        let v = value / scale;
-        let next = sum + v;
-        // Neumaier compensation retains small contributions when large terms cancel.
-        correction += if sum.abs() >= v.abs() {
-            (sum - next) + v
-        } else {
-            (v - next) + sum
-        };
-        sum = next;
+        if self.huge_parts.is_empty() {
+            return (round_exact(&self.parts), 1.0);
+        }
+        let mut parts = self.huge_parts.clone();
+        for &part in self.parts.iter().rev() {
+            let scaled = part / HUGE_UNIT;
+            if scaled * HUGE_UNIT != part {
+                // Too small for this unit. Next to a huge sum, only the sign
+                // of what is left matters, to break a rounding tie.
+                add_exact(&mut parts, f64::from_bits(1).copysign(part));
+                break;
+            }
+            add_exact(&mut parts, scaled);
+        }
+        let sum = round_exact(&parts);
+        if sum.abs() >= HUGE {
+            return (sum, HUGE_UNIT);
+        }
+        // The sum is far from overflowing, and smaller values may have
+        // cancelled the huge ones, so add up in the original unit.
+        let mut parts = self.parts.clone();
+        for &part in &self.huge_parts {
+            add_exact(&mut parts, part * HUGE_UNIT);
+        }
+        (round_exact(&parts), 1.0)
     }
-    let total = sum + correction;
-    let mean = if !total.is_finite() {
-        // The parts are finite but their total overflows: divide them before combining.
-        (sum / count + correction / count) * scale
-    } else if total.abs() < 1.0 {
-        // Rescale a small residual before dividing it into the subnormal range.
-        (total * scale) / count
-    } else {
-        (total / count) * scale
-    };
-    mean.clamp(-f64::MAX, f64::MAX)
+
+    /// The sum: infinite when it is past `f64::MAX`.
+    pub(super) fn total(&self) -> f64 {
+        let (sum, unit) = self.rounded();
+        sum * unit
+    }
+
+    /// The sum divided by `count`, the number of values pushed.
+    pub(super) fn mean(&self, count: usize) -> f64 {
+        let (sum, unit) = self.rounded();
+        let mean = sum / count as f64 * unit;
+        if sum.is_finite() {
+            // The mean of finite values is at most MAX; rounding can pass it.
+            mean.clamp(-f64::MAX, f64::MAX)
+        } else {
+            mean
+        }
+    }
+}
+
+/// The plain sum of a window and whether it is accurate enough to keep. The
+/// caller has already filtered out nulls.
+///
+/// A plain sum errs by at most about `count * EPSILON * abs_sum`. That only
+/// matters when large terms cancel or overflow. A window of zeros keeps the
+/// sign of its plain sum, and one with a `NaN` keeps the `NaN`.
+fn plain_sum(window: &[Option<f64>]) -> (f64, bool) {
+    let sum: f64 = window.iter().flatten().sum();
+    let abs_sum: f64 = window.iter().flatten().map(|v| v.abs()).sum();
+    let error = window.len() as f64 * f64::EPSILON * abs_sum;
+    let keep =
+        abs_sum == 0.0 || abs_sum.is_nan() || (abs_sum.is_finite() && error <= 1e-12 * sum.abs());
+    (sum, keep)
+}
+
+fn exact_sum(window: &[Option<f64>]) -> ExactSum {
+    let mut sum = ExactSum::default();
+    for &value in window.iter().flatten() {
+        sum.push(value);
+    }
+    sum
+}
+
+/// Sum of a complete window. The caller has already filtered out nulls.
+pub(super) fn window_sum(window: &[Option<f64>]) -> f64 {
+    match plain_sum(window) {
+        (sum, true) => sum,
+        _ => exact_sum(window).total(),
+    }
+}
+
+/// Mean of a complete window. The caller has already filtered out nulls.
+pub(super) fn window_mean(window: &[Option<f64>]) -> f64 {
+    match plain_sum(window) {
+        // Adding 0.0 keeps the mean of a window of `-0.0` at `0.0`.
+        (sum, true) => (sum + 0.0) / window.len() as f64,
+        _ => exact_sum(window).mean(window.len()),
+    }
 }
 
 /// Population standard deviation of a complete window.

@@ -19,15 +19,6 @@ native_transformer! {
             interaction_only: bool,
             include_bias: bool,
         ) -> PyResult<featrs::PolynomialFeatures> {
-            // featrs names a power `a^` whatever its exponent, so `a^2` and
-            // `a^3` would collide: every fit with degree >= 3 and pure powers
-            // fails. Say so now instead of at fit time.
-            if degree >= 3 && !interaction_only {
-                return Err(invalid_param(format!(
-                    "degree={degree} requires interaction_only=True: featrs output names do \
-                     not encode exponents, so pure powers above 2 would collide"
-                )));
-            }
             featrs::PolynomialFeatures::new(degree)
                 .map(|pf| pf.interaction_only(interaction_only).include_bias(include_bias))
                 .map_err(|e| invalid_param(format!("degree must be >= 1, got {degree} ({e})")))

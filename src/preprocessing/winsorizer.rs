@@ -9,7 +9,7 @@
 
 use polars::prelude::*;
 
-use crate::preprocessing::scaler::percentile_sorted;
+use crate::preprocessing::scaler::quantile_sorted;
 #[cfg(feature = "quantiles")]
 use crate::streaming::online_stats::PerColumnOnlineStatistics;
 #[cfg(feature = "quantiles")]
@@ -234,8 +234,8 @@ impl Fit<DataFrame> for Winsorizer {
 
             vals.sort_by(|a, b| a.total_cmp(b));
 
-            let lo = percentile_sorted(&vals, lower * 100.0);
-            let hi = percentile_sorted(&vals, upper * 100.0);
+            let lo = quantile_sorted(&vals, lower);
+            let hi = quantile_sorted(&vals, upper);
 
             limits.push(WinsorParam {
                 name: name.clone(),

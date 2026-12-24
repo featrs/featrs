@@ -13,9 +13,9 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::require_f64_columns;
+use crate::util::{require_f64_columns, require_finite};
 use polars::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Strategy for computing imputation values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -160,10 +160,19 @@ pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
 ///
 /// Only operates on [`Float64`](DataType::Float64) columns; other columns
 /// pass through unchanged, and [`fit`](Fit::fit) rejects a frame with no
-/// `Float64` column with [`Error::InvalidInput`]. A `NaN` cell
-/// counts as missing: it is excluded from the fill statistic, and a column
-/// that had missing values at fit fills its `NaN` cells through [`Transform`]
-/// like `null` cells.
+/// `Float64` column with [`Error::InvalidInput`]. A `NaN` cell counts as
+/// missing: it is excluded from the fill statistic and filled like a `null`
+/// cell.
+///
+/// Every `Float64` column gets a fill value at fit, whether or not it had a
+/// missing value there, so a missing value that first appears at
+/// [`Transform`] is filled too. `Transform` therefore needs every `Float64`
+/// column of the fit frame.
+///
+/// A mean or median that is not finite, such as the mean of a column holding
+/// `inf`, cannot fill anything. `fit` rejects it if the column has a missing
+/// value. Otherwise `Transform` returns the column as it is, and fails only if
+/// a missing value has appeared in it.
 ///
 /// # Example
 ///
@@ -186,6 +195,10 @@ pub struct SimpleImputer {
     fitted: bool,
     strategy: Strategy,
     fill_values: Option<HashMap<String, f64>>,
+    /// The columns with no missing value at fit whose fill statistic is not
+    /// finite.
+    #[cfg_attr(feature = "serde", serde(default))]
+    unfillable: BTreeSet<String>,
     /// Running statistics of a batched fit ([`FitPartial`]).
     #[cfg_attr(feature = "serde", serde(skip))]
     partial: Option<PartialFit>,
@@ -200,8 +213,8 @@ struct PartialFit {
 
 /// What a batched fit keeps of one column.
 struct ColumnStats {
-    /// Whether any cell so far was null or `NaN`. `fit` skips a column
-    /// without missing cells, so only a column that has one gets a fill value.
+    /// Whether any cell so far was null or `NaN`. A fill value that is not
+    /// finite is only an error for a column that has one.
     has_missing: bool,
     values: ValueStats,
 }
@@ -324,6 +337,7 @@ impl SimpleImputer {
             fitted: false,
             strategy,
             fill_values: None,
+            unfillable: BTreeSet::new(),
             partial: None,
         }
     }
@@ -360,23 +374,44 @@ impl SimpleImputer {
         ))
     }
 
-    /// Reject a non-finite fill statistic from `Mean` or `Median` at fit time
-    /// instead of writing `inf` or `NaN` into every null (issue #287).
+    /// Store the fitted fill values, given as column name, whether the column
+    /// has a missing cell, and fill value.
     ///
-    /// Mean and even-length Median of large finite values can overflow to ±inf.
-    /// A ±inf already in the column always makes the Mean non-finite, and makes
-    /// the Median non-finite only when it is one of the middle values.
-    /// `MostFrequent` and `Constant` do not call this and remain unchanged.
-    fn finite_fill(&self, column: &str, statistic: &str, value: f64) -> Result<f64> {
-        if !value.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "SimpleImputer({}): column '{}' {} overflowed or is not finite",
-                self.strategy.label(),
-                column,
-                statistic
-            )));
+    /// A non-finite `Mean` or `Median` would write `inf` or `NaN` into every
+    /// null, so it is rejected for a column with a missing cell (issue #287)
+    /// and recorded as unfillable for any other. A ±inf in the column always
+    /// makes the Mean non-finite, and the Median only when it is one of the
+    /// middle values. `MostFrequent` and `Constant` fills are used as they are.
+    fn set_fills(&mut self, fills: Vec<(String, bool, f64)>) -> Result<()> {
+        let statistic = match self.strategy {
+            Strategy::Mean => Some("mean"),
+            Strategy::Median => Some("median"),
+            Strategy::MostFrequent | Strategy::Constant(_) => None,
+        };
+        let mut fill_values = HashMap::new();
+        let mut unfillable = BTreeSet::new();
+        for (name, has_missing, fill) in fills {
+            if let Some(statistic) = statistic {
+                let finite = require_finite(
+                    fill,
+                    &format!("SimpleImputer({})", self.strategy.label()),
+                    &format!("column '{name}' {statistic}"),
+                );
+                match finite {
+                    Err(error) if has_missing => return Err(error),
+                    Err(_) => {
+                        unfillable.insert(name);
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+            }
+            fill_values.insert(name, fill);
         }
-        Ok(value)
+        self.fill_values = Some(fill_values);
+        self.unfillable = unfillable;
+        self.fitted = true;
+        Ok(())
     }
 }
 
@@ -386,6 +421,7 @@ impl Fit<DataFrame> for SimpleImputer {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.fitted = false;
         self.fill_values = None;
+        self.unfillable.clear();
         self.partial = None;
 
         if x.height() == 0 {
@@ -399,7 +435,7 @@ impl Fit<DataFrame> for SimpleImputer {
         // reject it like `AutoImputer` instead of fitting an empty plan that
         // leaves every null in place (issue #302).
         require_f64_columns(&x, "SimpleImputer")?;
-        let mut fill_values = HashMap::new();
+        let mut fills = Vec::new();
 
         for col in x.columns() {
             let name = col.name().to_string();
@@ -421,17 +457,12 @@ impl Fit<DataFrame> for SimpleImputer {
             let all_vals: Vec<f64> = ca.iter().flatten().filter(|v| !v.is_nan()).collect();
             let has_missing = all_vals.len() < ca.len();
 
-            if !has_missing {
-                continue;
-            }
-
             let fill = match self.strategy {
                 Strategy::Mean => {
                     if all_vals.is_empty() {
                         return Err(self.all_missing_error(&name, "mean"));
                     }
-                    let mean = compensated_mean(&all_vals);
-                    self.finite_fill(&name, "mean", mean)?
+                    compensated_mean(&all_vals)
                 }
                 Strategy::Median => {
                     let mut sorted = all_vals.clone();
@@ -439,7 +470,7 @@ impl Fit<DataFrame> for SimpleImputer {
                     if sorted.is_empty() {
                         return Err(self.all_missing_error(&name, "median"));
                     }
-                    self.finite_fill(&name, "median", median_of_sorted(&sorted))?
+                    median_of_sorted(&sorted)
                 }
                 Strategy::MostFrequent => {
                     let mut counts: HashMap<u64, u64> = HashMap::new();
@@ -455,22 +486,16 @@ impl Fit<DataFrame> for SimpleImputer {
                 Strategy::Constant(v) => v,
             };
 
-            fill_values.insert(name, fill);
+            fills.push((name, has_missing, fill));
         }
 
-        self.fill_values = Some(fill_values);
-        self.fitted = true;
-        Ok(())
+        self.set_fills(fills)
     }
 }
 
 impl SimpleImputer {
-    /// The fill value of a column from its running statistics, or `None` for a
-    /// column without a missing cell, which `fit` leaves out.
-    fn partial_fill(&self, name: &str, stats: &ColumnStats) -> Result<Option<f64>> {
-        if !stats.has_missing {
-            return Ok(None);
-        }
+    /// The fill value of a column from its running statistics.
+    fn partial_fill(&self, name: &str, stats: &ColumnStats) -> Result<f64> {
         let fill = match &stats.values {
             ValueStats::None => match self.strategy {
                 Strategy::Constant(v) => v,
@@ -480,7 +505,7 @@ impl SimpleImputer {
                 if *count == 0 {
                     return Err(self.all_missing_error(name, "mean"));
                 }
-                self.finite_fill(name, "mean", sum.mean(*count as f64))?
+                sum.mean(*count as f64)
             }
             ValueStats::MostFrequent {
                 counts,
@@ -500,22 +525,21 @@ impl SimpleImputer {
                 }
                 // The 0-based ranks of the middle values of the sorted
                 // non-missing values. A middle value that is infinite makes
-                // the median non-finite, which `fit` rejects.
+                // the median non-finite, as in `fit`.
                 let (lower, upper) = ((total - 1) / 2, total / 2);
                 if lower < *neg_inf || upper >= neg_inf + finite {
-                    return self.finite_fill(name, "median", f64::INFINITY).map(Some);
+                    return Ok(f64::INFINITY);
                 }
                 // The rank of the median among the finite values, as a
                 // fraction of their count.
                 let rank = (total - 1) as f64 / 2.0 - *neg_inf as f64;
                 let q = ((rank + 0.5) / finite as f64).clamp(0.0, 1.0);
-                let median = digest
+                digest
                     .quantile(q)?
-                    .ok_or_else(|| self.all_missing_error(name, "median"))?;
-                self.finite_fill(name, "median", median)?
+                    .ok_or_else(|| self.all_missing_error(name, "median"))?
             }
         };
-        Ok(Some(fill))
+        Ok(fill)
     }
 
     fn median_needs_quantiles(who: &str) -> Error {
@@ -551,9 +575,9 @@ impl SimpleImputer {
 ///   infinite value.
 ///
 /// Missing cells (null or `NaN`) are excluded from every statistic, an
-/// all-missing column is rejected, a column with no missing cell gets no fill
-/// value, and `Mean` and `Median` fills that are not finite are rejected, all
-/// as `fit` does. The first batch with rows fixes the `Float64` columns. The
+/// all-missing column is rejected, a column with no missing cell gets a fill
+/// value too, and a `Mean` or `Median` fill that is not finite is rejected if
+/// the column has a missing cell, all as `fit` does. The first batch with rows fixes the `Float64` columns. The
 /// result can differ from `fit` in these ways:
 ///
 /// * `Median` is approximate, as above. Even-length medians whose two middle
@@ -631,12 +655,14 @@ impl FitPartial<DataFrame> for SimpleImputer {
         }
         self.fitted = false;
         self.fill_values = None;
+        self.unfillable.clear();
         Ok(())
     }
 
     fn finalize_fit(&mut self) -> Result<()> {
         self.fitted = false;
         self.fill_values = None;
+        self.unfillable.clear();
         #[cfg(not(feature = "quantiles"))]
         if self.strategy == Strategy::Median {
             return Err(Self::median_needs_quantiles("finalize_fit"));
@@ -646,20 +672,18 @@ impl FitPartial<DataFrame> for SimpleImputer {
                 "SimpleImputer.finalize_fit: no batch with rows was passed to partial_fit.".into(),
             )
         })?;
-        let mut fill_values = HashMap::new();
+        let mut fills = Vec::new();
         for (name, stats) in state.columns.names().iter().zip(&state.stats) {
-            if let Some(fill) = self.partial_fill(name, stats)? {
-                fill_values.insert(name.clone(), fill);
-            }
+            let fill = self.partial_fill(name, stats)?;
+            fills.push((name.clone(), stats.has_missing, fill));
         }
-        self.fill_values = Some(fill_values);
-        self.fitted = true;
-        Ok(())
+        self.set_fills(fills)
     }
 
     fn reset_partial_fit(&mut self) {
         self.fitted = false;
         self.fill_values = None;
+        self.unfillable.clear();
         self.partial = None;
     }
 }
@@ -682,26 +706,43 @@ impl Transform<DataFrame> for SimpleImputer {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
-
-        for (name, fill) in fill_values {
-            let s = out.column(name.as_str()).map_err(|e| {
+        let float_column = |name: &str| {
+            let s = x.column(name).map_err(|e| {
                 Error::InvalidInput(format!(
                     "SimpleImputer.transform: column '{}' not found. \
                      The imputer was fitted on columns: {:?}. {}",
                     name,
-                    fill_values.keys().collect::<Vec<_>>(),
+                    fill_values
+                        .keys()
+                        .chain(&self.unfillable)
+                        .collect::<Vec<_>>(),
                     e
                 ))
             })?;
-            let ca = s.f64().map_err(|e| {
+            s.f64().map_err(|e| {
                 Error::InvalidInput(format!(
                     "SimpleImputer.transform: column '{}' has dtype {}; expected Float64. {}",
                     name,
                     s.dtype(),
                     e
                 ))
-            })?;
+            })
+        };
+
+        for name in &self.unfillable {
+            let ca = float_column(name)?;
+            if ca.iter().any(|v| v.is_none_or(f64::is_nan)) {
+                return Err(Error::Computation(format!(
+                    "SimpleImputer({}): column '{name}' has missing values, but its fitted \
+                     fill value is not finite. Use Strategy::Constant instead.",
+                    self.strategy.label(),
+                )));
+            }
+        }
+
+        let mut out = x.clone();
+        for (name, fill) in fill_values {
+            let ca = float_column(name)?;
             // `NaN` cells are missing too (fit excluded them from the
             // statistics), so they are filled alongside null cells.
             let filled: ChunkedArray<Float64Type> = ca
@@ -726,7 +767,11 @@ impl FeatureNamesOut for SimpleImputer {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         let names = identity_names(self.fitted, "SimpleImputer", input_columns)?;
         if let Some(fill_values) = &self.fill_values {
-            let required: Vec<String> = fill_values.keys().cloned().collect();
+            let required: Vec<String> = fill_values
+                .keys()
+                .chain(&self.unfillable)
+                .cloned()
+                .collect();
             ensure_required_present(input_columns, &required, "SimpleImputer")?;
         }
         Ok(names)
@@ -783,6 +828,81 @@ mod tests {
             .flatten()
             .collect();
         assert_relative_eq!(y_vals[2], 15.0, epsilon = 1e-6);
+    }
+
+    /// Regression test for issue #202: a column with no missing values at fit
+    /// time must still get a fill value, so a null that appears in it later is
+    /// imputed instead of passing through.
+    #[test]
+    fn test_imputer_fills_null_in_column_complete_at_fit() {
+        let mut imp = SimpleImputer::mean();
+        let col = Column::from(Series::new(
+            "x".into(),
+            &[Some(1.0f64), Some(2.0), Some(3.0)],
+        ));
+        imp.fit(DataFrame::new(3, vec![col]).unwrap()).unwrap();
+
+        let later = Column::from(Series::new("x".into(), &[Some(1.0f64), None, Some(3.0)]));
+        let result = imp
+            .transform(DataFrame::new(3, vec![later]).unwrap())
+            .unwrap();
+
+        let vals: Vec<f64> = result["x"].f64().unwrap().iter().flatten().collect();
+        assert_relative_eq!(vals[1], 2.0, epsilon = 1e-6);
+    }
+
+    /// A column that was complete at fit time and holds a non-finite value
+    /// has no finite fill statistic. That must not fail `fit`: the column
+    /// needs no fill unless a missing value appears in it later.
+    #[test]
+    fn test_imputer_complete_column_with_infinite_value_defers_the_error() {
+        let a = Column::from(Series::new("a".into(), &[Some(1.0f64), None, Some(3.0)]));
+        let b = Column::from(Series::new(
+            "b".into(),
+            &[Some(1.0f64), Some(f64::INFINITY), Some(3.0)],
+        ));
+        let mut imp = SimpleImputer::mean();
+        imp.fit(DataFrame::new(3, vec![a, b]).unwrap()).unwrap();
+
+        // Without a missing value in `b`, the column is left as it is.
+        let a = Column::from(Series::new("a".into(), &[Some(1.0f64), None, Some(3.0)]));
+        let b = Column::from(Series::new(
+            "b".into(),
+            &[Some(1.0f64), Some(f64::INFINITY), Some(3.0)],
+        ));
+        let result = imp
+            .transform(DataFrame::new(3, vec![a, b]).unwrap())
+            .unwrap();
+        let a_vals: Vec<f64> = result["a"].f64().unwrap().iter().flatten().collect();
+        assert_relative_eq!(a_vals[1], 2.0, epsilon = 1e-6);
+        assert!(result["b"].f64().unwrap().get(1).unwrap().is_infinite());
+
+        // A missing value in `b` cannot be filled with a finite mean.
+        let a = Column::from(Series::new(
+            "a".into(),
+            &[Some(1.0f64), Some(2.0), Some(3.0)],
+        ));
+        let b = Column::from(Series::new("b".into(), &[Some(1.0f64), None, Some(3.0)]));
+        let err = imp
+            .transform(DataFrame::new(3, vec![a, b]).unwrap())
+            .unwrap_err();
+        assert!(err.to_string().contains("SimpleImputer(Mean)"), "got {err}");
+        assert!(err.to_string().contains("'b'"), "got {err}");
+    }
+
+    /// `transform` needs an unfillable column, so the schema must too (#465).
+    #[test]
+    fn test_imputer_unfillable_column_is_required_by_schema_and_transform() {
+        let mut imp = SimpleImputer::mean();
+        imp.fit(df!("a" => [Some(1.0), None], "b" => [1.0, f64::INFINITY]).unwrap())
+            .unwrap();
+        let only_a = df!("a" => [1.0]).unwrap();
+        let error = imp.transform(only_a).unwrap_err().to_string();
+        assert!(error.contains("'b' not found"), "{error}");
+        assert!(error.contains(r#"["a", "b"]"#), "{error}");
+        assert!(imp.feature_names_out(&["a".into()]).is_err());
+        let both = ["a".to_string(), "b".to_string()];
+        assert_eq!(imp.feature_names_out(&both).unwrap(), both);
     }
 
     #[test]

@@ -209,10 +209,8 @@ def test_select_k_best_parity(score_func, sk_func, data, k, request) -> None:
     theirs = skfs.SelectKBest(sk_func, k=k).fit(X, y)
     np.testing.assert_allclose(ours.scores_, theirs.scores_, rtol=1e-9)
     np.testing.assert_array_equal(ours.get_support(), theirs.get_support())
-    # Documented difference: featrs orders the output by score, highest first.
-    order = np.argsort(-theirs.scores_, kind="stable")[:k]
-    np.testing.assert_allclose(ours.transform(X), X[:, order], rtol=0)
-    assert list(ours.get_feature_names_out()) == [f"x{i}" for i in order]
+    np.testing.assert_allclose(ours.transform(X), theirs.transform(X), rtol=0)
+    np.testing.assert_array_equal(ours.get_feature_names_out(), theirs.get_feature_names_out())
 
 
 def test_select_k_best_all_and_large_k(classification) -> None:
@@ -269,6 +267,32 @@ def test_select_percentile_parity(percentile: float, regression) -> None:
     assert ours.get_support().sum() == n_keep
     top = set(np.argsort(-theirs.scores_)[:n_keep])
     assert set(ours.get_support(indices=True)) == top
+
+
+@pytest.mark.parametrize("kind", ["numpy", "pandas", "polars"])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: featrs.SelectKBest(k=3),
+        lambda: featrs.SelectPercentile(percentile=50),
+        lambda: featrs.MutualInformationSelector(k=3),
+    ],
+)
+def test_score_selectors_output_matches_the_support_mask(make, kind, classification) -> None:
+    # The top feature (x3) comes after weaker selected ones, so a score-ordered
+    # output would not match the mask over the input (#687).
+    X, y = classification
+    names = [f"x{i}" for i in range(X.shape[1])]
+    data = {
+        "numpy": X,
+        "pandas": pd.DataFrame(X, columns=names),
+        "polars": pl.DataFrame(X, schema=names),
+    }[kind]
+    est = make().fit(data, y)
+    support = est.get_support()
+    out = np.asarray(est.transform(data))
+    np.testing.assert_array_equal(out, X[:, support])
+    np.testing.assert_array_equal(est.get_feature_names_out(), np.array(names)[support])
 
 
 def test_select_percentile_keeps_at_least_one(classification) -> None:
@@ -367,7 +391,7 @@ def test_select_k_best_pandas_target(classification) -> None:
     df = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
     out = featrs.SelectKBest(k=2).fit_transform(df, pd.Series(y))
     assert isinstance(out, pd.DataFrame)
-    assert list(out.columns) == ["f3", "f0"]
+    assert list(out.columns) == ["f0", "f3"]  # input order
 
 
 # ---------------------------------------------------------------------------
@@ -515,12 +539,15 @@ def test_property_unsupervised_selectors_keep_input_order(X: np.ndarray, thresho
 
 @settings(max_examples=60, deadline=None)
 @given(X=_matrices, k=st.integers(1, 8), seed=st.integers(0, 2**16))
-def test_property_select_k_best_top_scores_first(X: np.ndarray, k: int, seed: int) -> None:
+def test_property_select_k_best_keeps_top_scores_in_input_order(
+    X: np.ndarray, k: int, seed: int
+) -> None:
     y = np.random.default_rng(seed).normal(0, 1, X.shape[0])
     est = featrs.SelectKBest(score_func="f_regression", k=k).fit(X, y)
     out = list(est.get_feature_names_out())
     assert len(out) == min(k, X.shape[1])
-    scores = est.scores_[[int(n[1:]) for n in out]]
-    assert np.all(np.diff(scores) <= 0)  # highest first
+    positions = [int(n[1:]) for n in out]
+    assert positions == sorted(positions)  # input order
+    scores = est.scores_[positions]
     unselected = np.delete(est.scores_, [int(n[1:]) for n in out])
     assert unselected.size == 0 or unselected.max() <= scores.min()

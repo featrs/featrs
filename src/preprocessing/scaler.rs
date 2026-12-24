@@ -19,8 +19,11 @@ use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
+#[cfg(feature = "lazy")]
+use crate::util::check_no_overflow;
 use crate::util::{
-    finite_f64_values, replace_f64_column, replace_f64_column_finite, require_f64_columns,
+    finite_f64_values, not_finite_error, replace_f64_column, replace_f64_column_finite,
+    require_f64_columns, require_finite,
 };
 
 /// Standardize features by removing the mean and scaling to unit variance.
@@ -143,13 +146,11 @@ impl StandardScaler {
         };
 
         let (col_mean, col_std) = if self.with_mean || self.with_std {
-            if !fitted_mean.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "StandardScaler: column '{}' mean overflowed or is not finite. \
-                     Input values are too large for f64 computation.",
-                    name
-                )));
-            }
+            require_finite(
+                fitted_mean,
+                "StandardScaler",
+                &format!("column '{name}' mean"),
+            )?;
             let mean = if self.with_mean { fitted_mean } else { 0.0 };
 
             let std = if self.with_std {
@@ -164,19 +165,16 @@ impl StandardScaler {
                     }
                 };
                 if !var.is_finite() || var < 0.0 {
-                    return Err(Error::InvalidInput(format!(
-                        "StandardScaler: column '{}' variance overflowed or is not finite. \
-                         Input values are too large for f64 computation.",
-                        name
-                    )));
+                    return Err(not_finite_error(
+                        "StandardScaler",
+                        &format!("column '{name}' variance"),
+                    ));
                 }
-                let s = var.sqrt();
-                if !s.is_finite() {
-                    return Err(Error::InvalidInput(format!(
-                        "StandardScaler: column '{}' standard deviation overflowed or is not finite.",
-                        name
-                    )));
-                }
+                let s = require_finite(
+                    var.sqrt(),
+                    "StandardScaler",
+                    &format!("column '{name}' standard deviation"),
+                )?;
                 if constant || s == 0.0 {
                     return Err(Error::Computation(format!(
                         "StandardScaler: column '{}' has zero variance. \
@@ -372,12 +370,36 @@ impl FitLazy for StandardScaler {
     }
 }
 
+/// `f` applied to every value of column `name` in a lazy plan, failing the
+/// collect where eager `transform` fails: on a finite value that `f` maps to
+/// `±inf` (#650).
+#[cfg(feature = "lazy")]
+fn finite_map(
+    name: &str,
+    who: &'static str,
+    f: impl Fn(f64) -> f64 + Copy + Send + Sync + 'static,
+) -> Expr {
+    let owned = name.to_owned();
+    literal_column(name).map(
+        move |c: Column| {
+            let ca = c.f64()?;
+            let mapped = ca.apply_values(f);
+            check_no_overflow(ca, &mapped, &owned, who, "transform_lazy")
+                .map_err(|e| PolarsError::ComputeError(e.to_string().into()))?;
+            Ok(mapped.into_column())
+        },
+        |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
+    )
+}
+
 #[cfg(feature = "lazy")]
 impl TransformLazy for StandardScaler {
     type Output = LazyFrame;
 
     /// Append `(col - mean) / std` for every fitted column to the plan.
-    /// Nulls stay null, and no data is collected.
+    /// Nulls stay null, and no data is collected. As with `transform`, a
+    /// finite value that scales past `f64::MAX` is an error, raised when the
+    /// plan is collected.
     ///
     /// # Errors
     ///
@@ -401,7 +423,8 @@ impl TransformLazy for StandardScaler {
             "StandardScaler",
         )?;
         for p in params {
-            let scaled = (literal_column(&p.name) - lit(p.mean)) / lit(p.std);
+            let (mean, std) = (p.mean, p.std);
+            let scaled = finite_map(&p.name, "StandardScaler", move |v| (v - mean) / std);
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
         Ok(out)
@@ -678,11 +701,10 @@ impl MinMaxScaler {
         // ±inf input values are left to the input policy in #183; only a
         // finite min and max whose difference overflows is rejected here.
         if col_min.is_finite() && col_max.is_finite() && !span.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "MinMaxScaler: column '{}' span (max - min) overflowed or is not finite. \
-                 Input values are too large for f64 computation.",
-                name
-            )));
+            return Err(not_finite_error(
+                "MinMaxScaler",
+                &format!("column '{name}' span (max - min)"),
+            ));
         }
 
         // Exact: a scale-free threshold cannot tell genuine spread at `1e-17`
@@ -888,9 +910,9 @@ impl TransformLazy for MinMaxScaler {
 
     /// Append the min-max scaling of every fitted column to the plan, using
     /// the same per-value function as the eager `transform`, so the results
-    /// match bit for bit. Nulls stay null, and no data is collected. Unlike
-    /// `transform`, a finite value that scales past `f64::MAX` comes out as
-    /// `±inf` rather than an error.
+    /// match bit for bit. Nulls stay null, and no data is collected. As with
+    /// `transform`, a finite value that scales past `f64::MAX` is an error,
+    /// raised when the plan is collected.
     ///
     /// # Errors
     ///
@@ -915,11 +937,10 @@ impl TransformLazy for MinMaxScaler {
         )?;
         for p in params {
             let (min, span) = (p.min, p.span());
-            let scaled = with_lerp!(p.to_range(), lerp => literal_column(&p.name).map(
-                move |c: Column| {
-                    Ok(c.f64()?.apply_values(|v| lerp((v - min) / span)).into_column())
-                },
-                |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
+            let scaled = with_lerp!(p.to_range(), lerp => finite_map(
+                &p.name,
+                "MinMaxScaler",
+                move |v| lerp((v - min) / span),
             ));
             out = out.with_column(scaled.alias(p.name.as_str()));
         }
@@ -1077,19 +1098,11 @@ impl RobustScaler {
 
         let iqr = q3 - q1;
 
-        if self.with_centering && !median.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "RobustScaler: column '{}' median is not finite.",
-                name
-            )));
+        if self.with_centering {
+            require_finite(median, "RobustScaler", &format!("column '{name}' median"))?;
         }
-
-        if self.with_scaling && !iqr.is_finite() {
-            return Err(Error::InvalidInput(format!(
-                "RobustScaler: column '{}' IQR overflowed or is not finite. \
-                 Input values are too large for f64 computation.",
-                name
-            )));
+        if self.with_scaling {
+            require_finite(iqr, "RobustScaler", &format!("column '{name}' IQR"))?;
         }
 
         // Exact, as for `MinMaxScaler`: only a column whose middle half is
@@ -1138,6 +1151,29 @@ pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
         let frac = idx - lo as f64;
         sorted[lo] * (1.0 - frac) + sorted[hi] * frac
     }
+}
+
+/// Linear-interpolated quantile of a sorted slice, where `q` is a fraction
+/// in `[0, 1]` (e.g. `0.25` for the first quartile). Same interpolation as
+/// [`percentile_sorted`], but takes the quantile directly so callers do not
+/// round-trip through a percentage. An index that is an integer up to
+/// rounding error (`0.29 * 100` is `28.999999999999996`) returns that data
+/// point exactly instead of interpolating a hair away from it. The tolerance
+/// is relative, so a tiny positive index still interpolates.
+pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let idx = q * (n - 1) as f64;
+    let nearest = idx.round();
+    if (idx - nearest).abs() <= 8.0 * f64::EPSILON * idx {
+        return sorted[nearest as usize];
+    }
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
 impl Fit<DataFrame> for RobustScaler {

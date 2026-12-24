@@ -68,6 +68,7 @@ class AutoTypeDetector(FeatrsTransformer):
     )
     _array_dtype = "infer"
     _accepts_strings = True
+    _casts_categoricals = True
 
     def __init__(
         self,

@@ -28,8 +28,7 @@ class PolynomialFeatures(FeatrsTransformer):
     Parameters
     ----------
     degree : int, default=2
-        Maximum total degree, ``>= 1``. Degrees above 2 require
-        ``interaction_only=True`` (see Notes).
+        Maximum total degree, ``>= 1``.
     interaction_only : bool, default=False
         If True, only products of distinct features (``a·b``, ``a·b·c``, ...)
         are generated, no powers (``a²``).
@@ -41,17 +40,14 @@ class PolynomialFeatures(FeatrsTransformer):
     The values match :class:`sklearn.preprocessing.PolynomialFeatures` with the
     same parameters; the names and order of the output columns differ:
 
-    * Names: ``bias`` (scikit-learn: ``1``), ``a`` , ``a^`` for ``a²``
-      (scikit-learn: ``a^2``), and ``a_b_inter`` for ``a·b`` (scikit-learn:
-      ``a b``).
+    * Names: ``bias`` (scikit-learn: ``1``), ``a``, ``a^2`` for ``a²``,
+      ``a_b_inter`` for ``a·b`` (scikit-learn: ``a b``), and ``a^2_b_inter``
+      for ``a²·b`` (scikit-learn: ``a^2 b``).
     * Order: ``bias`` first, then terms grouped by total degree, but within a
       degree featrs orders terms differently (degree 2 on ``[a, b]`` gives
-      ``bias, b, a, b^, a_b_inter, a^``; scikit-learn gives
+      ``bias, b, a, b^2, a_b_inter, a^2``; scikit-learn gives
       ``1, a, b, a^2, a b, b^2``). Use :meth:`get_feature_names_out` to map
       columns.
-    * Because the name of a power does not encode its exponent (``a^`` would
-      be both ``a²`` and ``a³``), ``degree >= 3`` is only accepted with
-      ``interaction_only=True``.
     * Only ``Float64`` columns are expanded. Other columns of a Polars or
       pandas frame are passed through unchanged after the generated terms;
       scikit-learn rejects non-numeric input.
@@ -127,8 +123,10 @@ class RatioFeatures(FeatrsTransformer):
     epsilon : float, default=1e-12
         Floor added to the divisor with the divisor's sign,
         ``a / (b + copysign(epsilon, b))``, so a zero divisor gives a large
-        finite value. ``0`` disables it (division by zero gives ``±inf`` or
-        ``NaN``). Must be finite and non-negative.
+        finite value when the quotient fits in ``Float64``. A finite quotient
+        that overflows (such as ``1e300 / 1e-12``) raises
+        ``ComputationError``. ``0`` disables the floor (division by zero gives
+        ``±inf`` or ``NaN``). Must be finite and non-negative.
 
     Notes
     -----

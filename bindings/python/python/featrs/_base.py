@@ -26,6 +26,7 @@ from ._io import (
     Container,
     OutputKind,
     array_names,
+    categoricals_as_strings,
     from_polars,
     target_to_polars,
     to_polars,
@@ -68,6 +69,9 @@ class FeatrsTransformer:
     _allow_nan: ClassVar[bool] = True
     #: Whether the transformer reads string columns.
     _accepts_strings: ClassVar[bool] = False
+    #: Whether the native code reads String columns only, so that Categorical
+    #: and Enum input has to be cast (#647).
+    _casts_categoricals: ClassVar[bool] = False
     #: Whether each output row depends only on the matching input row.
     #: False for time-series transformers (lags, rolling windows, ...).
     _row_independent: ClassVar[bool] = True
@@ -152,10 +156,20 @@ class FeatrsTransformer:
             )
         return core
 
+    def _to_polars(self, X: Any) -> tuple[pl.DataFrame, Container]:
+        df, container = to_polars(X, array_dtype=self._array_dtype)
+        if self._casts_categoricals:
+            # An unselected column passes through, so it keeps its dtype.
+            selected = getattr(self, "columns", None)
+            if selected is None and getattr(self, "column", None) is not None:
+                selected = [getattr(self, "column", None)]
+            df = categoricals_as_strings(df, selected)
+        return df, container
+
     def _input(self, X: Any, *, reset: bool) -> tuple[pl.DataFrame, Container]:
         """Convert ``X``; on ``reset`` (fit) record the input schema."""
         if reset:
-            df, container = to_polars(X, array_dtype=self._array_dtype)
+            df, container = self._to_polars(X)
             cls = type(self).__name__
             if df.width == 0:
                 raise InvalidInputError(
@@ -175,7 +189,7 @@ class FeatrsTransformer:
                 self.feature_names_in_ = np.asarray(df.columns, dtype=object)
             return df, container
 
-        df, container = to_polars(X, array_dtype=self._array_dtype)
+        df, container = self._to_polars(X)
         fitted_named = "feature_names_in_" in self.__dict__
         cls = type(self).__name__
         if container.named and not fitted_named:

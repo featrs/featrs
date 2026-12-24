@@ -134,17 +134,35 @@ fn imputer_mean_is_the_sequential_sum_of_fit_on_arbitrary_values() {
 }
 
 #[test]
-fn imputer_columns_without_missing_cells_are_not_filled() {
-    // `b` never has a missing cell, so it has no fill value and a frame
-    // without it can be transformed, as after `fit`.
+fn imputer_columns_without_missing_cells_are_filled_later() {
+    // `b` never has a missing cell at fit, and still gets a fill value (#202).
     let whole = imputer_frame(40);
-    let streamed = fit_batches_of(Strategy::Mean, &split(&whole, &[10, 30]));
-    let without_b = whole.drop("b").unwrap();
+    let probe = df!("a" => [None::<f64>], "b" => [None::<f64>], "c" => [None::<f64>]).unwrap();
+    for strategy in [Strategy::Mean, Strategy::MostFrequent] {
+        let streamed = fit_batches_of(strategy, &split(&whole, &[10, 30]));
+        let mut eager = SimpleImputer::new(strategy);
+        eager.fit(whole.clone()).unwrap();
+        assert_same_transform(&streamed, &eager, &probe);
+        let filled = streamed.transform(probe.clone()).unwrap();
+        assert_eq!(filled.column("b").unwrap().null_count(), 0);
+    }
+}
+
+#[test]
+fn imputer_a_complete_column_with_an_infinite_mean_defers_the_error() {
+    let whole = df!("x" => [1.0, f64::INFINITY, 2.0]).unwrap();
     let mut eager = SimpleImputer::mean();
-    eager.fit(whole).unwrap();
+    eager.fit(whole.clone()).unwrap();
+    let streamed = fit_batches_of(Strategy::Mean, &split(&whole, &[1, 2]));
+    let probe = df!("x" => [None::<f64>]).unwrap();
+    for imputer in [&eager, &streamed] {
+        let same = imputer.transform(whole.clone()).unwrap();
+        assert_eq!(f64_bits(&same, "x"), f64_bits(&whole, "x"));
+        assert!(imputer.feature_names_out(&["y".into()]).is_err());
+    }
     assert_eq!(
-        f64_bits(&streamed.transform(without_b.clone()).unwrap(), "a"),
-        f64_bits(&eager.transform(without_b).unwrap(), "a")
+        error_of(streamed.transform(probe.clone()).map(|_| ())),
+        error_of(eager.transform(probe).map(|_| ()))
     );
 }
 

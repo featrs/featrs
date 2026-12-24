@@ -102,6 +102,9 @@ pub enum HandleUnknown {
 /// Fitting, transforming, and projecting feature names also reject generated
 /// names that exceed [`max_output_name_bytes`](Self::max_output_name_bytes).
 ///
+/// A `String` column with no non-null value at `fit` has no categories, so it
+/// produces no output column.
+///
 /// # Example
 ///
 /// ```rust
@@ -661,7 +664,8 @@ impl Transform<DataFrame> for LabelEncoder {
 /// Each column receives its own `0..n_categories` mapping. A category that was
 /// not seen during `fit` is rejected with [`Error::InvalidInput`], unless
 /// [`handle_unknown`](Self::handle_unknown) is [`HandleUnknown::Ignore`], which
-/// encodes it as null. A null input stays null under either policy.
+/// encodes it as null. A null input stays null under either policy, so a
+/// column with no non-null value at `fit` is kept and encodes to all null.
 ///
 /// # Example
 ///
@@ -736,10 +740,8 @@ impl Fit<DataFrame> for OrdinalEncoder {
         for col in x.columns() {
             let name = col.name().to_string();
             let classes = column_unique_strings(col)?;
-
-            if classes.is_empty() {
-                continue;
-            }
+            // An all-null column keeps an empty mapping, so it stays in the
+            // output (all null) instead of disappearing (issue #203).
 
             let mapping: HashMap<String, u32> = classes
                 .iter()
@@ -836,7 +838,8 @@ impl Transform<DataFrame> for OrdinalEncoder {
 /// base"). Non-string columns are ignored.
 ///
 /// Categories seen during `transform` but not during `fit` are encoded as
-/// `0`; null values are preserved as null. Output columns are `UInt32`.
+/// `0`; null values are preserved as null, so a column with no non-null value
+/// at `fit` is kept and encodes to all null. Output columns are `UInt32`.
 ///
 /// Note: the output is an integer dtype. Many downstream transformers in this
 /// crate operate on `Float64` columns only (see `require_f64_columns`), so you
@@ -919,11 +922,8 @@ impl Fit<DataFrame> for CountEncoder {
                 *mapping.entry(opt.to_string()).or_insert(0) += 1;
             }
 
-            // Skip columns with no observed (non-null) category.
-            if mapping.is_empty() {
-                continue;
-            }
-
+            // An all-null column keeps an empty mapping, so it stays in the
+            // output (all null) instead of disappearing (issue #203).
             counts.push((name, mapping));
         }
 
@@ -1005,7 +1005,8 @@ impl Transform<DataFrame> for CountEncoder {
 /// by the column total. Non-string columns are ignored.
 ///
 /// Categories seen during `transform` but not during `fit` are encoded as
-/// `0.0`; null values are preserved as null. Output columns are `Float64`.
+/// `0.0`; null values are preserved as null, so a column with no non-null
+/// value at `fit` is kept and encodes to all null. Output columns are `Float64`.
 ///
 /// # Example
 ///
@@ -1090,11 +1091,8 @@ impl Fit<DataFrame> for FrequencyEncoder {
                 total += 1;
             }
 
-            // Skip columns with no observed (non-null) category.
-            if mapping.is_empty() {
-                continue;
-            }
-
+            // An all-null column keeps an empty mapping, so it stays in the
+            // output (all null) instead of disappearing (issue #203).
             // Normalize counts to relative frequencies (proportions in [0, 1]).
             // The denominator is the number of non-null observations, so the
             // frequencies of a column sum to 1.0 even when nulls are present.
@@ -2759,18 +2757,25 @@ mod tests {
     }
 
     #[test]
-    fn test_frequency_encoder_all_null_column_skipped() {
+    fn test_all_null_string_column_stays_in_ordinal_count_and_frequency_output() {
         let a = Column::from(Series::new("a".into(), &[None::<&str>, None, None]));
         let b = Column::from(Series::new("b".into(), &["x", "x", "y"]));
         let df = DataFrame::new(3, vec![a, b]).unwrap();
 
-        let mut enc = FrequencyEncoder::new();
-        enc.fit(df.clone()).unwrap();
-        let result = enc.transform(df).unwrap();
-
-        // The all-null column contributes no mapping; only "b" is encoded.
-        assert_eq!(result.width(), 1);
-        assert!(result.column("b").is_ok());
+        let mut ordinal = OrdinalEncoder::new();
+        ordinal.fit(df.clone()).unwrap();
+        let mut count = CountEncoder::new();
+        count.fit(df.clone()).unwrap();
+        let mut frequency = FrequencyEncoder::new();
+        frequency.fit(df.clone()).unwrap();
+        for out in [
+            ordinal.transform(df.clone()).unwrap(),
+            count.transform(df.clone()).unwrap(),
+            frequency.transform(df.clone()).unwrap(),
+        ] {
+            assert_eq!(out.get_column_names(), ["a", "b"]);
+            assert_eq!(out.column("a").unwrap().null_count(), 3);
+        }
     }
 
     #[test]

@@ -81,7 +81,7 @@ scores = cross_val_score(model, X, y, cv=2)
 - **Pickled fitted state** loads only with the identical featrs version.
 
 Some behaviour differs from scikit-learn. For example, scalers reject
-constant columns instead of scaling them by 1. `SimpleImputer` fills only the
+constant columns instead of scaling them by 1. `AutoImputer` fills only the
 columns that had missing values at `fit`, so nulls that first appear at
 `transform` stay null. These differences are listed in
 the [guide](https://github.com/featrs/featrs/blob/main/docs/python.md#differences-from-scikit-learn)

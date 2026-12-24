@@ -42,6 +42,7 @@ class _StringEncoder(FeatrsTransformer):
 
     _array_dtype: ClassVar[ArrayDtype] = "string"
     _accepts_strings: ClassVar[bool] = True
+    _casts_categoricals: ClassVar[bool] = True
 
 
 class _ColumnSelection(_StringEncoder):
@@ -174,8 +175,8 @@ class OrdinalEncoder(_StringEncoder):
     * Codes are ``UInt32`` instead of ``float64``.
     * Every input column must be ``String``; ``fit`` raises
       :class:`~featrs.exceptions.InvalidInputError` for a column of another
-      dtype. A column that is entirely null at fit time is dropped from the
-      output.
+      dtype. A column that is entirely null at fit time stays in the output
+      and encodes to all null.
     * ``handle_unknown="ignore"`` encodes unknown categories as null, which
       corresponds to scikit-learn's ``handle_unknown="use_encoded_value"``
       with ``unknown_value=np.nan``. Nulls are kept as null rather than

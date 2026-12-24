@@ -27,10 +27,10 @@
 //! cardinality `String` column is target-encoded: that path needs a
 //! classification target, detected by dtype (`Int*`, `UInt*` or `Boolean`)
 //! with two distinct non-null values, and cast to `Float64` for
-//! [`TargetEncoder`]. A target with more than two classes is hashed instead,
-//! because a per-category mean is only meaningful for a binary target. A
-//! `Float32`/`Float64` target is treated as continuous, so high-cardinality
-//! strings are hashed instead.
+//! [`TargetEncoder`]. A target with one class or more than two is hashed
+//! instead, because a per-category mean is only meaningful for a binary
+//! target. A `Float32`/`Float64` target is treated as continuous, so
+//! high-cardinality strings are hashed instead.
 //!
 //! # Schema contract
 //!
@@ -980,8 +980,9 @@ impl Fit<DataFrame> for AutoPipeline {
                 ))
             })?;
             // Target encoding averages the target per category, which is only
-            // meaningful for a binary classification target. Multiclass
-            // integer targets are hashed below instead.
+            // meaningful for a binary classification target. Multiclass and
+            // single-class integer targets are hashed below instead: a
+            // constant target would encode every category as that constant.
             let distinct_targets = target_column.drop_nulls().n_unique().map_err(|error| {
                 Error::Computation(format!(
                     "AutoPipeline.fit: failed to count distinct target values: {error}"
@@ -989,7 +990,7 @@ impl Fit<DataFrame> for AutoPipeline {
             })?;
             let classification = (target_column.dtype().is_integer()
                 || matches!(target_column.dtype(), DataType::Boolean))
-                && distinct_targets <= 2;
+                && distinct_targets == 2;
             let y = DataFrame::new(
                 x.height(),
                 vec![Column::from(target_column.as_materialized_series().clone())],
@@ -2226,6 +2227,28 @@ mod tests {
             out.column("city_a").unwrap().f64().unwrap().get(1),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn single_class_integer_targets_are_hashed_instead_of_target_encoded() {
+        let x = frame(vec![
+            str_column("city", &["a", "b", "c", "d"]),
+            Column::from(Series::new(
+                "y".into(),
+                &[Some(1i32), Some(1), None, Some(1)],
+            )),
+        ]);
+        let mut auto = AutoPipeline::new(
+            AutoPipelineConfig::default()
+                .target("y")
+                .cat_threshold(2)
+                .hash_buckets(4),
+        );
+        auto.fit(x.clone()).unwrap();
+        let out = auto.transform(x).unwrap();
+
+        assert_eq!(out.width(), 4);
+        assert!(out.column("hashed_0").is_ok());
     }
 
     #[test]
