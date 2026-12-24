@@ -127,8 +127,10 @@ class RatioFeatures(FeatrsTransformer):
     epsilon : float, default=1e-12
         Floor added to the divisor with the divisor's sign,
         ``a / (b + copysign(epsilon, b))``, so a zero divisor gives a large
-        finite value. ``0`` disables it (division by zero gives ``±inf`` or
-        ``NaN``). Must be finite and non-negative.
+        finite value when the quotient fits in ``Float64``. A finite quotient
+        that overflows (such as ``1e300 / 1e-12``) raises
+        ``ComputationError``. ``0`` disables the floor (division by zero gives
+        ``±inf`` or ``NaN``). Must be finite and non-negative.
 
     Notes
     -----
