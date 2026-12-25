@@ -1005,4 +1005,9 @@ mod tests {
         let err = LogTransformer::new().inverse_transform(df).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)), "error: {err}");
     }
+
+    #[test]
+    fn test_reports_invertible() {
+        assert!(LogTransformer::new().is_invertible());
+    }
 }

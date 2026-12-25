@@ -648,4 +648,9 @@ mod tests {
         scaler.fit(make_test_df()).unwrap();
         assert_eq!(scaler.max_abs().unwrap(), vec![("a", 2.0), ("b", 1.0)]);
     }
+
+    #[test]
+    fn test_reports_invertible() {
+        assert!(MaxAbsScaler::new().is_invertible());
+    }
 }

@@ -7,7 +7,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{fitted_state_by, subset_names};
 use crate::traits::{Error, FitSupervised, Result, Transform};
-use crate::util::add_exact;
+use crate::util::{add_exact, f64_values};
 use polars::prelude::*;
 
 /// Scoring function for [`SelectKBest`].
@@ -174,7 +174,7 @@ impl ScoreFunction for FClassif {
 
         for col in x.columns() {
             let name = col.name().to_string();
-            let Ok(ca) = col.f64() else {
+            let Some(ca) = f64_values(col) else {
                 continue;
             };
             let vals: Vec<Option<f64>> = ca.iter().collect();
@@ -426,7 +426,7 @@ impl ScoreFunction for FRegression {
 
         for col in x.columns() {
             let name = col.name().to_string();
-            let Ok(ca) = col.f64() else {
+            let Some(ca) = f64_values(col) else {
                 continue;
             };
             let observed: Vec<(f64, f64)> = ca

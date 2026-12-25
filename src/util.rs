@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use polars::prelude::{
     ChunkApply, ChunkFilter, ChunkedArray, Column, DataFrame, DataType, Float64Type, IntoSeries,
-    Series,
+    Series, StringChunked,
 };
 
 use crate::traits::{Error, Result};
@@ -26,6 +26,28 @@ pub fn numeric_f64_columns(df: &DataFrame) -> Vec<String> {
                 .map(|_| name.to_string())
         })
         .collect()
+}
+
+/// The values of `col` if it is `Float64`.
+///
+/// The dtype is checked first because `Column::f64` expands a constant column
+/// to full length, and builds a Polars error, before it reports a mismatch.
+pub(crate) fn f64_values(col: &Column) -> Option<&ChunkedArray<Float64Type>> {
+    if col.dtype() == &DataType::Float64 {
+        col.f64().ok()
+    } else {
+        None
+    }
+}
+
+/// The values of `col` if it is `String`. Checks the dtype first, as
+/// [`f64_values`] does.
+pub(crate) fn str_values(col: &Column) -> Option<&StringChunked> {
+    if col.dtype() == &DataType::String {
+        col.str().ok()
+    } else {
+        None
+    }
 }
 
 /// Every column of `df` as `'name' (dtype)`, comma-separated, for error text.
@@ -863,7 +885,27 @@ pub(crate) fn assert_generated_name_budget<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polars::prelude::{Column, NamedFrom};
+    use polars::prelude::{Column, NamedFrom, Scalar};
+
+    #[test]
+    fn test_dtype_lookups_skip_other_columns_without_expanding_them() {
+        let expanded = |col: &Column| match col {
+            Column::Scalar(s) => s.lazy_as_materialized_series().is_some(),
+            Column::Series(_) => panic!("expected a scalar column"),
+        };
+        let number = Column::new_scalar("n".into(), Scalar::from(1.5f64), 3);
+        assert!(str_values(&number).is_none());
+        assert!(!expanded(&number));
+        assert_eq!(f64_values(&number).unwrap().get(2), Some(1.5));
+
+        let id = Column::new_scalar("i".into(), Scalar::from(7i64), 3);
+        assert!(f64_values(&id).is_none());
+        assert!(!expanded(&id));
+
+        let text = Column::from(Series::new("s".into(), &["a", "b"]));
+        assert!(f64_values(&text).is_none());
+        assert_eq!(str_values(&text).unwrap().get(1), Some("b"));
+    }
 
     #[test]
     fn test_require_finite_passes_finite_values_and_names_the_statistic_otherwise() {

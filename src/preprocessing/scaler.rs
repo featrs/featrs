@@ -2848,4 +2848,11 @@ mod tests {
         assert!(no_center.center().is_none());
         assert!(no_center.scale().is_some());
     }
+
+    #[test]
+    fn test_scalers_report_invertible() {
+        assert!(StandardScaler::new().is_invertible());
+        assert!(MinMaxScaler::new().is_invertible());
+        assert!(RobustScaler::new().is_invertible());
+    }
 }

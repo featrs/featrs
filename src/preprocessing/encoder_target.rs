@@ -362,7 +362,7 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
         let mut columns = Vec::new();
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are encoded.
-            let Ok(ca) = col.str() else {
+            let Some(ca) = crate::util::str_values(col) else {
                 continue;
             };
             let name = col.name().to_string();

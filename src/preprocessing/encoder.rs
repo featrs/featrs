@@ -14,7 +14,9 @@ use crate::traits::output_names::{
 };
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, DEFAULT_MAX_OUTPUT_NAME_BYTES, check_output_cells};
+use crate::util::{
+    DEFAULT_MAX_OUTPUT_CELLS, DEFAULT_MAX_OUTPUT_NAME_BYTES, check_output_cells, str_values,
+};
 use polars::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -888,7 +890,7 @@ impl Fit<DataFrame> for CountEncoder {
 
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are counted.
-            let Ok(ca) = col.str() else {
+            let Some(ca) = str_values(col) else {
                 continue;
             };
             let name = col.name().to_string();
@@ -1024,7 +1026,7 @@ impl Fit<DataFrame> for FrequencyEncoder {
 
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are encoded.
-            let Ok(ca) = col.str() else {
+            let Some(ca) = str_values(col) else {
                 continue;
             };
             let name = col.name().to_string();

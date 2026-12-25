@@ -1553,4 +1553,15 @@ mod tests {
         assert!(a2[2].unwrap().is_nan());
         assert_eq!(a2[3], Some(f64::INFINITY));
     }
+
+    /// Without the bias column the same term and row are reported.
+    #[test]
+    fn test_overflow_without_bias_is_rejected() {
+        let df = ab(&[Some(1.0), Some(2e154)], &[Some(1.0), Some(1.0)]);
+        let mut poly = PolynomialFeatures::new(2).unwrap().include_bias(false);
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^2' overflows at row 1"), "{msg}");
+        assert!(msg.contains("('a' = 2e154)"), "{msg}");
+    }
 }

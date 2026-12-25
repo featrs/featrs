@@ -28,6 +28,7 @@ use crate::preprocessing::max_abs_scaler::MaxAbsScaler;
 use crate::preprocessing::power_transformer::PowerTransformer;
 use crate::preprocessing::scaler::{MinMaxScaler, RobustScaler, StandardScaler, percentile_sorted};
 use crate::traits::{Error, Fit, Result};
+use crate::util::{f64_values, str_values};
 
 /// Cardinality bucket of a column, from its count of distinct non-null values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,7 +533,7 @@ fn inspect_column(
     };
     let mut imputation = None;
 
-    if let Ok(ca) = col.f64() {
+    if let Some(ca) = f64_values(col) {
         let mut vals: Vec<f64> = Vec::with_capacity(ca.len());
         let mut nan_count = 0u64;
         let mut inf_count = 0;
@@ -561,7 +562,7 @@ fn inspect_column(
             report.statistics = Some(statistics);
             report.outliers = Some(outlier_info(&vals, &sorted));
         }
-    } else if let Ok(ca) = col.str() {
+    } else if let Some(ca) = str_values(col) {
         report.string_stats = Some(string_stats(ca));
     }
 
@@ -2183,5 +2184,11 @@ mod tests {
         let floats = col("f", &[1.0, 2.0, 3.0]);
         let r = report(&df(vec![ints, floats]));
         assert!(r.overall.duplicate_columns.is_empty());
+    }
+
+    #[test]
+    fn test_print_summary_does_not_panic() {
+        let r = report(&df(vec![col("x", &[1.0, 2.0, 3.0])]));
+        r.print_summary();
     }
 }

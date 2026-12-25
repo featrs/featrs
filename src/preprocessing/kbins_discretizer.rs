@@ -1652,13 +1652,26 @@ mod tests {
             .n_bins(3)
             .strategy(BinStrategy::Quantile)
             .encode(EncodeMode::Ordinal);
-        kb.fit(df).unwrap();
+        kb.fit(df.clone()).unwrap();
 
         let edges: Vec<f64> = kb.bin_edges.as_ref().unwrap()[0].edges.clone();
         assert_relative_eq!(edges[0], 1.0);
         assert_relative_eq!(edges[1], 8.0 / 3.0);
         assert_relative_eq!(edges[2], 13.0 / 3.0);
         assert_relative_eq!(edges[3], 6.0);
+
+        let out = kb.transform(df).unwrap();
+        assert_eq!(
+            col_vals(&out, "x"),
+            vec![
+                Some(0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(1.0),
+                Some(2.0),
+                Some(2.0)
+            ]
+        );
     }
 
     #[test]

@@ -1144,4 +1144,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)), "error: {err}");
     }
+
+    #[test]
+    fn test_reports_invertible() {
+        assert!(PowerTransformer::new().is_invertible());
+    }
 }
