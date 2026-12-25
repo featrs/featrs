@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, ClassVar
 
+import numpy as np
+import numpy.typing as npt
+
 from ._base import FeatrsTransformer
 from ._io import ArrayDtype
 
@@ -25,6 +28,13 @@ class SimpleImputer(FeatrsTransformer):
     fill_value : float or None, default=None
         The fill value for ``strategy="constant"`` (``None`` means 0.0, as in
         scikit-learn). Ignored by the other strategies. Must not be ``NaN``.
+
+    Attributes
+    ----------
+    statistics_ : ndarray of shape (n_features_in_,)
+        The fill value of each input column, in input order. ``NaN`` for a
+        column the imputer does not fill: one that is not ``Float64``, or one
+        whose mean or median is not finite (it had no missing value at fit).
 
     Notes
     -----
@@ -51,6 +61,13 @@ class SimpleImputer(FeatrsTransformer):
     def _native_params(self) -> dict[str, Any]:
         fill = None if self.fill_value is None else float(self.fill_value)
         return {"strategy": self.strategy, "fill_value": fill}
+
+    @property
+    def statistics_(self) -> npt.NDArray[np.float64]:
+        """The fill value of each input column, in input order."""
+        core: Any = self._check_fitted()
+        by_name: dict[str, float] = dict(core.statistics())
+        return np.array([by_name.get(n, np.nan) for n in self._input_names], dtype=np.float64)
 
 
 class AutoImputer(FeatrsTransformer):
@@ -159,6 +176,12 @@ class MissingIndicator(FeatrsTransformer):
     columns : sequence of str or None, default=None
         Columns to mark. ``None`` marks every column of the training frame.
 
+    Attributes
+    ----------
+    features_ : ndarray of shape (n_indicators,)
+        Input-column indices of the marked columns, in the order of their
+        indicators in the output.
+
     Notes
     -----
     Differences from scikit-learn's ``MissingIndicator(features="all")``:
@@ -182,3 +205,10 @@ class MissingIndicator(FeatrsTransformer):
     def _native_params(self) -> dict[str, Any]:
         cols = self.columns
         return {"columns": cols if cols is None or isinstance(cols, str) else list(cols)}
+
+    @property
+    def features_(self) -> npt.NDArray[np.intp]:
+        """Input-column indices of the marked columns, in indicator order."""
+        core: Any = self._check_fitted()
+        position = {n: i for i, n in enumerate(self._input_names)}
+        return np.array([position[c] for c in core.columns()], dtype=np.intp)

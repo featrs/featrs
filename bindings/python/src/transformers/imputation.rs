@@ -40,6 +40,14 @@ native_transformer! {
         fn new(strategy: &str, fill_value: Option<f64>) -> PyResult<featrs::SimpleImputer> {
             Ok(featrs::SimpleImputer::new(self::strategy(strategy, fill_value)?))
         }
+
+        /// `(column, fill value)` pairs, or `None` before fit.
+        fn statistics(&self, py: Python<'_>) -> PyResult<Option<Vec<(String, f64)>>> {
+            crate::native::with(py, &self.inner, |t| {
+                t.statistics()
+                    .map(|v| v.into_iter().map(|(n, x)| (n.to_owned(), x)).collect())
+            })
+        }
     }
 }
 
@@ -146,6 +154,11 @@ native_transformer! {
                 )),
                 Some(cols) => Ok(featrs::MissingIndicator::new(&strs(&cols))),
             }
+        }
+
+        /// The columns that get an indicator, in output order, or `None` before fit.
+        fn columns(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.columns().map(<[String]>::to_vec))
         }
     }
 }

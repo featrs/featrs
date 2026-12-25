@@ -362,6 +362,20 @@ impl SimpleImputer {
         Self::new(Strategy::Constant(value))
     }
 
+    /// The fitted fill value of each column, sorted by column name, or `None`
+    /// before `fit`. A column whose `Mean` or `Median` is not finite (and that
+    /// had no missing value at fit) has no fill value and is not listed.
+    pub fn statistics(&self) -> Option<Vec<(&str, f64)>> {
+        let mut pairs: Vec<(&str, f64)> = self
+            .fill_values
+            .as_ref()?
+            .iter()
+            .map(|(name, fill)| (name.as_str(), *fill))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        Some(pairs)
+    }
+
     /// The error for a column with no non-missing value, for the statistic
     /// `what` (`"mean"`, `"median"` or `"mode"`).
     fn all_missing_error(&self, column: &str, what: &str) -> Error {
@@ -794,6 +808,14 @@ mod tests {
 
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn simple_imputer_reports_its_fitted_fill_values() {
+        let mut imp = SimpleImputer::mean();
+        assert!(imp.statistics().is_none());
+        imp.fit(make_test_df()).unwrap();
+        assert_eq!(imp.statistics().unwrap(), vec![("x", 2.0), ("y", 15.0)]);
+    }
 
     fn make_test_df() -> DataFrame {
         let a = Column::from(Series::new("x".into(), &[Some(1.0f64), None, Some(3.0)]));
