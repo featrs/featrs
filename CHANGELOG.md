@@ -756,6 +756,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `StandardScaler.fit`, `RobustScaler.fit` and `Normalizer.transform` now
+  return `Error::InvalidInput` when a statistic or a row norm overflows on
+  finite inputs of extreme magnitude (about `1e300`).
+  Previously the overflow gave an infinite standard deviation or norm, and the
+  features were silently scaled to `0.0` (#181).
+- A failed `fit` now clears the fitted state of `StandardScaler`,
+  `MinMaxScaler`, `RobustScaler`, `SimpleImputer`, `Normalizer`,
+  `PowerTransformer`, `QuantileTransformer`, `InteractionFeatures` and
+  `FeatureHasher`. Previously a re-fit that returned an error kept the
+  parameters of the earlier fit, and `transform` silently used them on new
+  data (#195).
+- `OneHotEncoder` with `drop_first` and the default `HandleUnknown::Error` now
+  rejects an unseen value in a column that had a single category at `fit`.
+  Such a column produces no output, so the unknown check skipped it and the
+  unseen value went through (#204).
+- `AutoTypeDetector::fit` now rejects a DataFrame with 0 columns with
+  `Error::InvalidInput`, instead of fitting and failing later at `transform`
+  with a less clear error (#206).
 - `FeatureUnion::fit` now rejects a DataFrame with 0 columns with
   `Error::InvalidInput`, matching `ColumnTransformer` and
   `ConditionalPipeline`, instead of fitting and failing later at `transform`
