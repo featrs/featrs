@@ -160,21 +160,24 @@ impl Transform<DataFrame> for Difference {
                 .zip(shifted.iter())
                 .map(|(a, b)| match (a, b) {
                     (Some(va), Some(vb)) => {
+                        let finite_input = va.is_finite() && vb.is_finite();
+                        // A result beyond the f64 range from finite input is null (#556).
+                        let representable = |r: &f64| !(r.is_infinite() && finite_input);
                         if self.pct_change {
                             if vb != 0.0 {
                                 let diff = va - vb;
                                 // Finite values of opposite sign can overflow the difference;
                                 // their ratio cannot cancel, so a / b - 1 is accurate there.
-                                if diff.is_infinite() && va.is_finite() && vb.is_finite() {
-                                    Some(va / vb - 1.0)
+                                if diff.is_infinite() && finite_input {
+                                    Some(va / vb - 1.0).filter(representable)
                                 } else {
-                                    Some(diff / vb)
+                                    Some(diff / vb).filter(representable)
                                 }
                             } else {
                                 None
                             }
                         } else {
-                            Some(va - vb)
+                            Some(va - vb).filter(representable)
                         }
                     }
                     _ => None,
@@ -234,6 +237,31 @@ mod tests {
         let pct = result.column("x_pct_1").unwrap().f64().unwrap();
         assert!(pct.get(0).is_none());
         assert_relative_eq!(pct.get(1).unwrap(), 0.1, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_results_beyond_the_f64_range_are_null() {
+        // Issue #556: finite input whose result cannot be represented gives null;
+        // infinite input is carried through.
+        let at_row_1 = |mut d: Difference, vals: &[f64], name: &str| {
+            let df = DataFrame::new(
+                vals.len(),
+                vec![Column::from(Series::new("x".into(), vals))],
+            )
+            .unwrap();
+            d.fit(df.clone()).unwrap();
+            let out = d.transform(df).unwrap();
+            out.column(name).unwrap().f64().unwrap().get(1)
+        };
+        let diff = || Difference::diff(&["x"], 1);
+        let pct = || Difference::pct_change(&["x"], 1);
+        assert_eq!(at_row_1(diff(), &[-f64::MAX, f64::MAX], "x_diff_1"), None);
+        assert_eq!(at_row_1(pct(), &[1e-10, 1e300], "x_pct_1"), None);
+        assert_eq!(at_row_1(pct(), &[-0.5, f64::MAX], "x_pct_1"), None);
+        assert_eq!(
+            at_row_1(diff(), &[1.0, f64::INFINITY], "x_diff_1"),
+            Some(f64::INFINITY)
+        );
     }
 
     #[test]
