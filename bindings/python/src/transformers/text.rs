@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 
 use crate::errors::invalid_param;
 use crate::native::native_transformer;
-use crate::params::{choice, finite};
+use crate::params::{budget, choice, finite};
 use crate::transformers::encoding::{message, probe_frame};
 
 /// The vocabulary settings every vectorizer shares, validated up front so an
@@ -37,14 +37,6 @@ fn check_vocabulary(
         )));
     }
     Ok(())
-}
-
-/// Require a budget of at least one.
-fn budget(param: &str, value: usize) -> PyResult<usize> {
-    if value == 0 {
-        return Err(invalid_param(format!("{param} must be >= 1, got 0")));
-    }
-    Ok(value)
 }
 
 /// Parse `token_pattern` into a tokenizer, rejecting an invalid regex.

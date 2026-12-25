@@ -47,11 +47,7 @@ class Workload:
     missing_ok: bool = True
 
 
-def _featrs(make: Callable[[], Any]) -> Impl:
-    return Impl(fit=lambda X: make().fit(X), transform=lambda est, X: est.transform(X))
-
-
-def _sk(make: Callable[[], Any]) -> Impl:
+def _estimator(make: Callable[[], Any]) -> Impl:
     return Impl(fit=lambda X: make().fit(X), transform=lambda est, X: est.transform(X))
 
 
@@ -176,118 +172,96 @@ def workloads() -> list[Workload]:
 
     import featrs
 
-    out = [
+    return [
         Workload(
             "StandardScaler",
             "float",
-            _featrs(featrs.StandardScaler),
-            _sk(skp.StandardScaler),
+            _estimator(featrs.StandardScaler),
+            _estimator(skp.StandardScaler),
             _pl_standard(),
         ),
         Workload(
             "MinMaxScaler",
             "float",
-            _featrs(featrs.MinMaxScaler),
-            _sk(skp.MinMaxScaler),
+            _estimator(featrs.MinMaxScaler),
+            _estimator(skp.MinMaxScaler),
             _pl_minmax(),
         ),
         Workload(
             "RobustScaler",
             "float",
-            _featrs(featrs.RobustScaler),
-            _sk(skp.RobustScaler),
+            _estimator(featrs.RobustScaler),
+            _estimator(skp.RobustScaler),
             _pl_robust(),
         ),
         Workload(
             "MaxAbsScaler",
             "float",
-            _featrs(featrs.MaxAbsScaler),
-            _sk(skp.MaxAbsScaler),
+            _estimator(featrs.MaxAbsScaler),
+            _estimator(skp.MaxAbsScaler),
             _pl_maxabs(),
         ),
+        Workload(
+            "SimpleImputer(mean)",
+            "float",
+            _estimator(lambda: featrs.SimpleImputer(strategy="mean")),
+            _estimator(lambda: ski.SimpleImputer(strategy="mean")),
+            _pl_mean_impute(),
+        ),
+        Workload(
+            "Normalizer(l2)",
+            "float",
+            _estimator(lambda: featrs.Normalizer(norm="l2")),
+            _estimator(lambda: skp.Normalizer(norm="l2")),
+            _pl_l2_normalize(),
+            missing_ok=False,
+        ),
+        Workload(
+            "PowerTransformer(yeo-johnson)",
+            "float",
+            _estimator(featrs.PowerTransformer),
+            _estimator(skp.PowerTransformer),
+            None,
+            max_features=16,
+        ),
+        Workload(
+            "QuantileTransformer(uniform)",
+            "float",
+            _estimator(featrs.QuantileTransformer),
+            # featrs fits on every row; scikit-learn subsamples 10k rows by
+            # default, so give it the same full-data workload.
+            _estimator(lambda: skp.QuantileTransformer(subsample=None)),
+            None,
+        ),
+        Workload(
+            "VarianceThreshold(0)",
+            "float",
+            _estimator(featrs.VarianceThreshold),
+            _estimator(skf.VarianceThreshold),
+            _pl_variance_threshold(),
+            missing_ok=False,
+        ),
+        Workload(
+            "PolynomialFeatures(degree=2)",
+            "float",
+            _estimator(lambda: featrs.PolynomialFeatures(degree=2)),
+            _estimator(lambda: skp.PolynomialFeatures(degree=2)),
+            None,
+            max_features=16,
+            missing_ok=False,
+        ),
+        Workload(
+            "OneHotEncoder",
+            "category",
+            # Raise featrs's dense-output safety budget (100M cells by
+            # default) so the 1M-row case runs; sklearn has no such cap.
+            _estimator(lambda: featrs.OneHotEncoder(max_output_cells=10**9)),
+            _estimator(lambda: skp.OneHotEncoder(sparse_output=False)),
+            _pl_one_hot(),
+            max_features=16,
+            missing_ok=False,
+        ),
     ]
-    if hasattr(featrs, "SimpleImputer"):
-        out.append(
-            Workload(
-                "SimpleImputer(mean)",
-                "float",
-                _featrs(lambda: featrs.SimpleImputer(strategy="mean")),
-                _sk(lambda: ski.SimpleImputer(strategy="mean")),
-                _pl_mean_impute(),
-            )
-        )
-    if hasattr(featrs, "Normalizer"):
-        out.append(
-            Workload(
-                "Normalizer(l2)",
-                "float",
-                _featrs(lambda: featrs.Normalizer(norm="l2")),
-                _sk(lambda: skp.Normalizer(norm="l2")),
-                _pl_l2_normalize(),
-                missing_ok=False,
-            )
-        )
-    if hasattr(featrs, "PowerTransformer"):
-        out.append(
-            Workload(
-                "PowerTransformer(yeo-johnson)",
-                "float",
-                _featrs(featrs.PowerTransformer),
-                _sk(skp.PowerTransformer),
-                None,
-                max_features=16,
-            )
-        )
-    if hasattr(featrs, "QuantileTransformer"):
-        out.append(
-            Workload(
-                "QuantileTransformer(uniform)",
-                "float",
-                _featrs(featrs.QuantileTransformer),
-                # featrs fits on every row; scikit-learn subsamples 10k rows by
-                # default, so give it the same full-data workload.
-                _sk(lambda: skp.QuantileTransformer(subsample=None)),
-                None,
-            )
-        )
-    if hasattr(featrs, "VarianceThreshold"):
-        out.append(
-            Workload(
-                "VarianceThreshold(0)",
-                "float",
-                _featrs(featrs.VarianceThreshold),
-                _sk(skf.VarianceThreshold),
-                _pl_variance_threshold(),
-                missing_ok=False,
-            )
-        )
-    if hasattr(featrs, "PolynomialFeatures"):
-        out.append(
-            Workload(
-                "PolynomialFeatures(degree=2)",
-                "float",
-                _featrs(lambda: featrs.PolynomialFeatures(degree=2)),
-                _sk(lambda: skp.PolynomialFeatures(degree=2)),
-                None,
-                max_features=16,
-                missing_ok=False,
-            )
-        )
-    if hasattr(featrs, "OneHotEncoder"):
-        out.append(
-            Workload(
-                "OneHotEncoder",
-                "category",
-                # Raise featrs's dense-output safety budget (100M cells by
-                # default) so the 1M-row case runs; sklearn has no such cap.
-                _featrs(lambda: featrs.OneHotEncoder(max_output_cells=10**9)),
-                _sk(lambda: skp.OneHotEncoder(sparse_output=False)),
-                _pl_one_hot(),
-                max_features=16,
-                missing_ok=False,
-            )
-        )
-    return out
 
 
 def make_data(

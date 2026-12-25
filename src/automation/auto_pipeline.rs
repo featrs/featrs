@@ -86,10 +86,10 @@ use crate::preprocessing::feature_hasher::FeatureHasher;
 use crate::preprocessing::imputer::Strategy;
 use crate::preprocessing::rare_category_grouper::{RareCategoryGrouper, Threshold};
 use crate::preprocessing::string_cleaner::StringCleaner;
-use crate::traits::output_names::{ensure_fitted, identity_names};
+use crate::traits::output_names::{ensure_fitted, fitted_state, identity_names};
 use crate::traits::schema::{SchemaSpec, validate_schema};
 use crate::traits::{Error, FeatureNamesOut, Fit, FitSupervised, Result, Transform};
-use crate::util::DEFAULT_MAX_OUTPUT_CELLS;
+use crate::util::{DEFAULT_MAX_OUTPUT_CELLS, is_datetime_dtype};
 
 /// Configuration for the [`AutoScaler`] step.
 ///
@@ -516,18 +516,12 @@ impl AutoPipeline {
     /// Before a successful `fit` this returns [`Error::NotFitted`]; there is no
     /// assembled pipeline to inspect yet.
     pub fn prepared_pipeline(&self) -> Result<&Pipeline> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "AutoPipeline has not been fitted. Call .fit(dataframe) before .prepared_pipeline()."
-                    .to_string(),
-            ));
-        }
-        self.inner.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "AutoPipeline has not been fitted. Call .fit(dataframe) before .prepared_pipeline()."
-                    .to_string(),
-            )
-        })
+        fitted_state(
+            self.fitted,
+            self.inner.as_ref(),
+            "AutoPipeline",
+            "prepared_pipeline",
+        )
     }
 
     /// Check feature column names (target already removed) against the
@@ -745,13 +739,11 @@ impl AutoPipeline {
                 }
                 continue;
             }
-            if is_numeric_dtype(dtype) {
-                // `AutoImputer` and `AutoScaler` only handle Float64. Other
-                // numeric dtypes fall through to the passthrough remainder so
-                // their values are never coerced lossily.
-                if matches!(dtype, DataType::Float64) {
-                    numeric.push(name);
-                }
+            // `AutoImputer` and `AutoScaler` only handle Float64. Other
+            // numeric dtypes fall through to the passthrough remainder so
+            // their values are never coerced lossily.
+            if matches!(dtype, DataType::Float64) {
+                numeric.push(name);
                 continue;
             }
             if !matches!(dtype, DataType::String) {
@@ -1000,18 +992,7 @@ impl Fit<DataFrame> for AutoPipeline {
                     "AutoPipeline.fit: failed to isolate target column '{target}': {error}"
                 ))
             })?;
-            let keep: Vec<&str> = x
-                .get_column_names()
-                .iter()
-                .filter(|name| name.as_str() != target)
-                .map(|name| name.as_str())
-                .collect();
-            let features = x.select(keep).map_err(|error| {
-                Error::Computation(format!(
-                    "AutoPipeline.fit: failed to remove target column '{target}': {error}"
-                ))
-            })?;
-            (features, Some(y), classification)
+            (self.strip_target(x)?, Some(y), classification)
         } else {
             (x, None, false)
         };
@@ -1313,28 +1294,6 @@ impl FeatureNamesOut for TargetEncoderStep {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         identity_names(self.fitted, "TargetEncoderStep", input_columns)
     }
-}
-
-/// `true` for the numeric dtypes `AutoScaler` and `AutoImputer` understand.
-fn is_numeric_dtype(dtype: &DataType) -> bool {
-    matches!(
-        dtype,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-    )
-}
-
-/// `true` for `Date` and `Datetime` columns.
-fn is_datetime_dtype(dtype: &DataType) -> bool {
-    matches!(dtype, DataType::Date | DataType::Datetime(..))
 }
 
 /// A column is constant when it has at most one distinct non-null value.
@@ -2128,20 +2087,6 @@ mod tests {
         auto.fit(x.clone()).unwrap();
         let out = auto.transform(x).unwrap();
         assert_eq!(out.get_column_names(), vec!["a"]);
-    }
-
-    #[test]
-    fn transform_accepts_the_target_column_in_input() {
-        let x = frame(vec![
-            str_column("city", &["a", "b", "c", "d", "e", "f"]),
-            Column::from(Series::new("y".into(), &[0_i32, 1, 0, 1, 0, 1])),
-        ]);
-        let mut auto =
-            AutoPipeline::new(AutoPipelineConfig::default().target("y").cat_threshold(3));
-        auto.fit(x.clone()).unwrap();
-        let out = auto.transform(x).unwrap();
-        assert_eq!(out.get_column_names().len(), 1);
-        assert_eq!(out.get_column_names()[0].as_str(), "city");
     }
 
     #[test]

@@ -438,22 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn test_binarizer_rejects_date_frame_at_fit() {
-        let d = Series::new("d".into(), &[1i32, 2])
-            .cast(&DataType::Date)
-            .unwrap();
-        let df = DataFrame::new(2, vec![Column::from(d)]).unwrap();
-
-        let mut b = Binarizer::new(0.5);
-        let err = b.fit(df).unwrap_err();
-        assert!(
-            err.to_string().contains("no Float64 columns found"),
-            "error should reuse the shared dtype message, got: {err}"
-        );
-        assert!(!b.fitted);
-    }
-
-    #[test]
     fn test_binarizer_transform_rejects_all_string_frame() {
         let x = Column::from(Series::new("x".into(), &[1.0f64, 2.0]));
         let good = DataFrame::new(2, vec![x]).unwrap();

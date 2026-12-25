@@ -38,10 +38,6 @@ def target(rng) -> np.ndarray:
     return rng.normal(50, 20, 300)
 
 
-def _cats(df: pl.DataFrame) -> np.ndarray:
-    return df.select(pl.col(pl.String)).to_numpy()
-
-
 # ---------------------------------------------------------------------------
 # OneHotEncoder
 # ---------------------------------------------------------------------------
@@ -662,7 +658,6 @@ def test_nul_inside_values_is_fine() -> None:
 
 def test_pipeline_with_sklearn(frame, target) -> None:
     from sklearn.linear_model import Ridge
-    from sklearn.pipeline import make_pipeline
 
     pipe = make_pipeline(featrs.OneHotEncoder(handle_unknown="ignore"), Ridge())
     pipe.fit(frame.select("city", "plan"), target)

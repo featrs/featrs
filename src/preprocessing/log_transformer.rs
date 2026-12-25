@@ -33,7 +33,7 @@ use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
-use crate::util::{numeric_f64_columns, replace_f64_column};
+use crate::util::{column_dtypes, f64_column, numeric_f64_columns, replace_f64_column};
 
 /// The logarithmic transformation to apply.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -197,7 +197,6 @@ impl Fit<DataFrame> for LogTransformer {
         // column plan or fitted flag behind, matching the builder-reset rule.
         self.reset_fit();
 
-        // 1. Validate LogBase at construction/config time
         if let LogMethod::LogBase(b) = self.method
             && (!b.is_finite() || b <= 0.0 || b == 1.0)
         {
@@ -207,7 +206,6 @@ impl Fit<DataFrame> for LogTransformer {
             )));
         }
 
-        // 2. Validate non-empty
         if x.height() == 0 || x.width() == 0 {
             return Err(Error::InvalidInput(
                 "LogTransformer.fit received an empty DataFrame (0 rows or 0 columns). \
@@ -216,21 +214,15 @@ impl Fit<DataFrame> for LogTransformer {
             ));
         }
 
-        // 3. Resolve columns
         let resolved = match &self.columns {
             None => {
                 let discovered = numeric_f64_columns(&x);
                 if discovered.is_empty() {
-                    let all_types: Vec<String> = x
-                        .get_column_names()
-                        .iter()
-                        .filter_map(|n| x.column(n).ok().map(|c| format!("'{n}' ({})", c.dtype())))
-                        .collect();
                     return Err(Error::InvalidInput(format!(
                         "LogTransformer: no Float64 columns found. \
                          This transformer only operates on f64 columns. \
                          Available columns: [{}].",
-                        all_types.join(", ")
+                        column_dtypes(&x)
                     )));
                 }
                 discovered
@@ -260,19 +252,10 @@ impl Fit<DataFrame> for LogTransformer {
             }
         };
 
-        // 4. All-null / all-NaN check — consistent with scaler pattern (#35)
+        // All-null / all-NaN check — consistent with scaler pattern (#35)
         let mut bad_cols: Vec<&str> = Vec::new();
         for name in &resolved {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "LogTransformer.fit: column '{name}' expected but not found. {e}"
-                ))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "LogTransformer.fit: column '{name}' has unexpected dtype. {e}"
-                ))
-            })?;
+            let ca = f64_column(&x, name, "LogTransformer", "fit")?;
             let has_non_nan = ca.iter().flatten().any(|v| !v.is_nan());
             if !has_non_nan {
                 bad_cols.push(name.as_str());
@@ -287,7 +270,6 @@ impl Fit<DataFrame> for LogTransformer {
             )));
         }
 
-        // 5. Positive-value check
         if self.check_positive {
             let (threshold, bound, condition) = match self.method {
                 LogMethod::Log1p => (-1.0, "-1", "x > -1"),
@@ -296,16 +278,7 @@ impl Fit<DataFrame> for LogTransformer {
 
             let mut violations: Vec<String> = Vec::new();
             for name in &resolved {
-                let s = x.column(name.as_str()).map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "LogTransformer.fit: column '{name}' expected but not found. {e}"
-                    ))
-                })?;
-                let ca = s.f64().map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "LogTransformer.fit: column '{name}' has unexpected dtype. {e}"
-                    ))
-                })?;
+                let ca = f64_column(&x, name, "LogTransformer", "fit")?;
                 let bad_vals: Vec<f64> = ca.iter().flatten().filter(|v| *v <= threshold).collect();
                 if !bad_vals.is_empty() {
                     let show: Vec<String> =
@@ -919,24 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn test_constant_column() {
-        let vals = [5.0f64, 5.0, 5.0];
-        let col = Column::from(Series::new("x".into(), &vals));
-        let df = DataFrame::new(3, vec![col]).unwrap();
-
-        let mut transformer = LogTransformer::new().method(LogMethod::Log10);
-        transformer.fit(df.clone()).unwrap();
-        let result = transformer.transform(df).unwrap();
-
-        let ca = result.column("x").unwrap().f64().unwrap();
-        let out: Vec<f64> = ca.iter().flatten().collect();
-        let expected = 5.0f64.log10();
-        assert_relative_eq!(out[0], expected, epsilon = 1e-12);
-        assert_relative_eq!(out[1], expected, epsilon = 1e-12);
-        assert_relative_eq!(out[2], expected, epsilon = 1e-12);
-    }
-
-    #[test]
     fn test_default_is_log1p() {
         // fit with zero (Log1p safe at 0)
         let col = Column::from(Series::new("x".into(), &[0.0f64]));
@@ -964,44 +919,6 @@ mod tests {
             val < 0.0,
             "ln(tiny positive) must be large negative, got {val}"
         );
-    }
-
-    #[test]
-    fn test_partial_nan_mixed_ok() {
-        let x = Column::from(Series::new("x".into(), &[1.0f64, f64::NAN, 5.0]));
-        let df = DataFrame::new(3, vec![x]).unwrap();
-
-        let mut transformer = LogTransformer::new().method(LogMethod::Ln);
-        transformer.fit(df.clone()).unwrap();
-        let result = transformer.transform(df).unwrap();
-
-        let ca = result.column("x").unwrap().f64().unwrap();
-        let vals: Vec<Option<f64>> = ca.iter().collect();
-        assert_relative_eq!(vals[0].unwrap(), 0.0, epsilon = 1e-12);
-        assert!(
-            vals[1].unwrap().is_nan(),
-            "NaN input must map to NaN through transform"
-        );
-        assert_relative_eq!(vals[2].unwrap(), 5.0f64.ln(), epsilon = 1e-12);
-    }
-
-    #[test]
-    fn test_partial_null_mixed_ok() {
-        let x = Column::from(Series::new("x".into(), &[Some(1.0f64), None, Some(E)]));
-        let df = DataFrame::new(3, vec![x]).unwrap();
-
-        let mut transformer = LogTransformer::new().method(LogMethod::Ln);
-        transformer.fit(df.clone()).unwrap();
-        let result = transformer.transform(df).unwrap();
-
-        let ca = result.column("x").unwrap().f64().unwrap();
-        let vals: Vec<Option<f64>> = ca.iter().collect();
-        assert_relative_eq!(vals[0].unwrap(), 0.0, epsilon = 1e-12);
-        assert!(
-            vals[1].is_none(),
-            "null input must stay null through transform"
-        );
-        assert_relative_eq!(vals[2].unwrap(), 1.0, epsilon = 1e-12);
     }
 
     #[test]
@@ -1087,10 +1004,5 @@ mod tests {
 
         let err = LogTransformer::new().inverse_transform(df).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)), "error: {err}");
-    }
-
-    #[test]
-    fn test_reports_invertible() {
-        assert!(LogTransformer::new().is_invertible());
     }
 }

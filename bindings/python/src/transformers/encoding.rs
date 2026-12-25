@@ -11,7 +11,7 @@ use pyo3_polars::PyDataFrame;
 
 use crate::errors::{CallError, invalid_param};
 use crate::native::native_transformer;
-use crate::params::{choice, finite, strs};
+use crate::params::{budget, choice, finite, strs};
 
 const HANDLE_UNKNOWN: &[(&str, HandleUnknown)] = &[
     ("error", HandleUnknown::Error),
@@ -27,14 +27,6 @@ fn smoothing(param: &str, value: f64) -> PyResult<f64> {
     let value = finite(param, value)?;
     if value < 0.0 {
         return Err(invalid_param(format!("{param} must be >= 0, got {value}")));
-    }
-    Ok(value)
-}
-
-/// Require a cell budget of at least one cell.
-fn output_cells(value: usize) -> PyResult<usize> {
-    if value == 0 {
-        return Err(invalid_param("max_output_cells must be >= 1, got 0"));
     }
     Ok(value)
 }
@@ -72,7 +64,7 @@ native_transformer! {
                 .drop_first(drop_first)
                 .handle_unknown(self::handle_unknown(&handle_unknown)?);
             if let Some(n) = max_output_cells {
-                enc = enc.max_output_cells(output_cells(n)?);
+                enc = enc.max_output_cells(budget("max_output_cells", n)?);
             }
             Ok(enc)
         }
@@ -196,7 +188,7 @@ native_transformer! {
             let mut hasher =
                 featrs::FeatureHasher::new(&strs(&columns), n_features).field_aware(field_aware);
             if let Some(n) = max_output_cells {
-                hasher = hasher.max_output_cells(output_cells(n)?);
+                hasher = hasher.max_output_cells(budget("max_output_cells", n)?);
             }
             Ok(hasher)
         }

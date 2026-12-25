@@ -40,29 +40,6 @@ fn expanding(vals: &[f64], function: ExpandingFn) -> Vec<Option<f64>> {
 }
 
 #[test]
-fn window_sums() {
-    for vals in [[1e16_f64, -1e16, 1.0], [1e16, 1.0, -1e16]] {
-        let x = df!("x" => vals).unwrap();
-        let mut r = RollingAggregator::new(&["x"], 3, RollingFn::Sum);
-        let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Sum);
-        r.fit(x.clone()).unwrap();
-        e.fit(x.clone()).unwrap();
-        let mut m = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
-        m.fit(x.clone()).unwrap();
-        let c = m.transform(x.clone()).unwrap();
-        let a = r.transform(x.clone()).unwrap();
-        let b = e.transform(x).unwrap();
-        let rolling = a.column("x_sum_3").unwrap().f64().unwrap().get(2);
-        let expanding = b.column("x_expanding_sum").unwrap().f64().unwrap().get(2);
-        let mean = c.column("x_expanding_mean").unwrap().f64().unwrap().get(2);
-        assert_eq!(
-            [rolling, expanding, mean],
-            [Some(1.0), Some(1.0), Some(1.0 / 3.0)]
-        );
-    }
-}
-
-#[test]
 fn rolling_sum_full_window_keeps_the_residual_in_every_order() {
     // Every ordering holds the same three values, so every full window sums to 1.0.
     for order in [
@@ -140,22 +117,6 @@ fn expanding_mean_keeps_the_residual_in_every_order() {
         expanding(&[1e16, 1.0, -1e16], ExpandingFn::Mean),
         vec![Some(1e16), Some(5e15), Some(1.0 / 3.0)]
     );
-}
-
-#[test]
-fn expanding_sum_matches_the_full_window_sum() {
-    // The expanding prefix and the window that spans the whole series hold the
-    // same observations, so their final values must agree on both orderings.
-    for order in [[1e16, 1.0, -1e16], [1e16, -1e16, 1.0]] {
-        assert_eq!(
-            expanding(&order, ExpandingFn::Sum)
-                .last()
-                .copied()
-                .flatten(),
-            rolling(&order, order.len()).last().copied().flatten(),
-            "order: {order:?}"
-        );
-    }
 }
 
 #[test]

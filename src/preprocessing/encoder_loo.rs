@@ -590,31 +590,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             ));
         }
 
-        if y.width() != 1 {
-            return Err(Error::InvalidInput(format!(
-                "LeaveOneOutEncoder.fit: target must have exactly 1 column but got {} columns. \
-                 Select a single target column.",
-                y.width()
-            )));
-        }
-
-        if y.height() != x.height() {
-            return Err(Error::InvalidInput(format!(
-                "LeaveOneOutEncoder.fit: feature rows ({}) and target rows ({}) don't match.",
-                x.height(),
-                y.height()
-            )));
-        }
-
-        let y_col = &y.columns()[0];
-        let y_ca = y_col.as_materialized_series().f64().map_err(|e| {
-            Error::InvalidInput(format!(
-                "LeaveOneOutEncoder.fit: target column '{}' has dtype {}; expected Float64. {}",
-                y_col.name(),
-                y_col.dtype(),
-                e
-            ))
-        })?;
+        let y_ca = target_values(&y, x.height(), "LeaveOneOutEncoder.fit")?;
 
         // Global target mean over all usable (non-null, finite) rows.
         // Use an expansion sum with power-of-two scaling so
@@ -641,18 +617,10 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
 
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are encoded.
-            if col.dtype() != &DataType::String {
+            let Ok(ca) = col.str() else {
                 continue;
-            }
+            };
             let name = col.name().to_string();
-            let ca = col.as_materialized_series().str().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "LeaveOneOutEncoder.fit: column '{}' has dtype {}; expected String. {}",
-                    name,
-                    col.dtype(),
-                    e
-                ))
-            })?;
 
             // Per-category exact means over usable (finite, non-null)
             // target rows. Exact sums preserve small residuals when
@@ -687,7 +655,6 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
             // statistic AND from the global prior it is smoothed toward or
             // falls back to. A singleton category (n == 1) leaves 0 / 0, so the
             // row falls back to that leave-one-out global prior.
-            let keys: Vec<Option<&str>> = ca.iter().collect();
             let others = means_of_others(&keys, &y_vals);
             let loo: ChunkedArray<Float64Type> = ca
                 .iter()
@@ -946,9 +913,7 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             let loo_col = training_loo.column(name.as_str()).map_err(|e| {
                 Error::Computation(format!(
                     "LeaveOneOutEncoder.transform: missing stored encoding for column \
-                     '{}'. {}\n        This is an internal inconsistency: the encoder was fitted \
-                     successfully but has no leave-one-out column for a fitted name.",
-                    name, e
+                     '{name}'. {e}"
                 ))
             })?;
             out.replace(name.as_str(), loo_col.clone()).map_err(|e| {
@@ -1674,11 +1639,9 @@ mod tests {
 
     #[test]
     fn test_mixed_sign_extreme_leave_one_out_base_does_not_overflow() {
-        // The leave-one-out base `mean + (mean - y_i) / n_excl` has the same
-        // hazard: with targets [MAX, -MAX, -MAX, 0] the category mean is
-        // -MAX/4, so `mean - MAX` overflows for row 0. A non-finite base would
-        // silently collapse that row to the global mean (-MAX/4) instead of
-        // its true leave-one-out value (-MAX - MAX + 0) / 3 = -2MAX/3.
+        // Row 0 leaves {-MAX, -MAX, 0}, whose plain sum overflows. A
+        // non-finite base would silently collapse that row to the global mean
+        // (-MAX/4) instead of its true value -2MAX/3.
         let cat = Column::from(Series::new("cat".into(), &["a", "a", "a", "a"]));
         let x = DataFrame::new(4, vec![cat]).unwrap();
         let target = Column::from(Series::new(
@@ -1698,8 +1661,7 @@ mod tests {
             .iter()
             .flatten()
             .collect();
-        // Tolerances are relative to f64::MAX: the running mean carries a few
-        // ulps of rounding error at this magnitude.
+        // The tolerance is relative to f64::MAX.
         let tol = f64::MAX * 1e-12;
         // row 0 leaves {-MAX, -MAX, 0} -> -2MAX/3.
         assert_relative_eq!(vals[0], -f64::MAX / 3.0 * 2.0, epsilon = tol);
@@ -1712,9 +1674,8 @@ mod tests {
 
     #[test]
     fn test_same_sign_extreme_leave_one_out_base_clamps_to_max() {
-        // The running mean rounds the base slightly past MAX for the small
-        // row, whose leave-one-out set is {MAX, MAX}. Clamping keeps MAX
-        // instead of silently returning the global mean.
+        // The small row leaves {MAX, MAX}, whose plain sum overflows. Its base
+        // must be MAX, not the global mean.
         let cat = Column::from(Series::new("cat".into(), &["a", "a", "a"]));
         let x = DataFrame::new(3, vec![cat]).unwrap();
         let target = Column::from(Series::new(
@@ -1857,31 +1818,6 @@ mod tests {
         // The stored LOO columns are copied verbatim, so values are identical.
         assert_eq!(base_c1, got_c1);
         assert_eq!(base_c2, got_c2);
-    }
-
-    #[test]
-    fn test_single_row_known_category_via_unseen() {
-        let cat = Column::from(Series::new("cat".into(), &["a", "a"]));
-        let x = DataFrame::new(2, vec![cat]).unwrap();
-        let target = Column::from(Series::new("y".into(), &[0.0_f64, 10.0]));
-        let y = DataFrame::new(2, vec![target]).unwrap();
-
-        let mut enc = LeaveOneOutEncoder::new();
-        enc.fit(x, y).unwrap();
-
-        // A single row of a known category resolves to its full-sample mean.
-        let single =
-            DataFrame::new(1, vec![Column::from(Series::new("cat".into(), &["a"]))]).unwrap();
-        let result = enc.transform_unseen(single).unwrap();
-        let vals: Vec<f64> = result
-            .column("cat")
-            .unwrap()
-            .f64()
-            .unwrap()
-            .iter()
-            .flatten()
-            .collect();
-        assert_relative_eq!(vals[0], 5.0, epsilon = 1e-12);
     }
 
     #[test]

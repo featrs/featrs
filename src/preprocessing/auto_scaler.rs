@@ -15,6 +15,8 @@
 //! [`MaxAbsScaler`]: crate::preprocessing::max_abs_scaler::MaxAbsScaler
 //! [`PowerTransformer`]: crate::preprocessing::power_transformer::PowerTransformer
 
+use crate::traits::output_names::fitted_state;
+use crate::util::{f64_column, joined_names, require_f64_columns};
 use polars::prelude::*;
 
 use super::max_abs_scaler::MaxAbsScaler;
@@ -23,9 +25,7 @@ use super::scaler::{MinMaxScaler, RobustScaler, StandardScaler, percentile_sorte
 use crate::pipeline::DataFrameTransformer;
 use crate::pipeline::column_transformer::{ColumnTransformer, Remainder};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::require_f64_columns;
 
 /// Smallest IQR treated as a usable spread, and smallest standard deviation
 /// treated as non-degenerate. Below it the outlier severity has no meaningful
@@ -193,15 +193,7 @@ impl Fit<DataFrame> for AutoScaler {
         let mut chosen_per_column: Vec<(String, ScalingStrategy)> = Vec::new();
 
         for name in &col_names {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!("AutoScaler.fit: column '{name}' not found. {e}"))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "AutoScaler.fit: column '{name}' has dtype {}; expected Float64. {e}",
-                    s.dtype()
-                ))
-            })?;
+            let ca = f64_column(&x, name, "AutoScaler", "fit")?;
             // One pass over the column: collect its finite values and note
             // whether it also carried a `±Inf`. `MinMaxScaler` derives its
             // min/max from non-NaN values only, so a single `±Inf` anywhere in
@@ -262,24 +254,8 @@ impl Fit<DataFrame> for AutoScaler {
         }
         let composite = fit_plan(&applied, &x)?;
 
-        let mut seen: Vec<ScalingStrategy> = Vec::new();
-        for (_, s) in &applied {
-            if !seen.contains(s) {
-                seen.push(*s);
-            }
-        }
-        let chosen_name = seen
-            .iter()
-            .map(|s| strategy_name(*s))
-            .collect::<Vec<_>>()
-            .join("+");
-
+        self.chosen_name = joined_names(applied.iter().map(|(_, s)| strategy_name(*s)));
         self.column_types = Some(applied);
-        self.chosen_name = if chosen_name.is_empty() {
-            None
-        } else {
-            Some(chosen_name)
-        };
         self.chosen = Some(Box::new(composite));
         self.fitted = true;
         Ok(())
@@ -290,16 +266,7 @@ impl Transform<DataFrame> for AutoScaler {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "AutoScaler has not been fitted. Call .fit(dataframe) before .transform().".into(),
-            ));
-        }
-        let chosen = self.chosen.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "AutoScaler has not been fitted. Call .fit(dataframe) before .transform().".into(),
-            )
-        })?;
+        let chosen = fitted_state(self.fitted, self.chosen.as_ref(), "AutoScaler", "transform")?;
         chosen.transform(x)
     }
 }
@@ -449,14 +416,12 @@ fn fit_plan(plan: &[(String, ScalingStrategy)], x: &DataFrame) -> Result<ColumnT
 impl FeatureNamesOut for AutoScaler {
     /// Delegate to the fitted composite, which preserves the fitted column names.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "AutoScaler")?;
-        let chosen = self.chosen.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "AutoScaler has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let chosen = fitted_state(
+            self.fitted,
+            self.chosen.as_ref(),
+            "AutoScaler",
+            "feature_names_out",
+        )?;
         chosen.feature_names_out(input_columns)
     }
 }

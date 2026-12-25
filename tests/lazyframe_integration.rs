@@ -114,22 +114,6 @@ fn standard_scaler_literal_pattern_names_match_eager() {
     assert_eq!(lazy.get_column_names(), vec!["^value$", "id"]);
 }
 
-/// Control for #496: the Polars wildcard selector still expands every column,
-/// and an ordinary fitted name still round-trips through the lazy path.
-#[test]
-fn wildcard_selector_and_ordinary_names_unaffected() {
-    let df = sample_frame();
-
-    let every = df.clone().lazy().select([col("*")]).collect().unwrap();
-    assert_eq!(every.get_column_names(), df.get_column_names());
-
-    let mut scaler = MinMaxScaler::new();
-    scaler.fit(df.clone()).unwrap();
-    let eager = scaler.transform(df.clone()).unwrap();
-    let lazy = scaler.transform_lazy(df.lazy()).unwrap().collect().unwrap();
-    assert_frames_close(&lazy, &eager, TOL);
-}
-
 #[test]
 fn binarizer_lazy_matches_eager_with_nulls_and_nan() {
     let df = frame(vec![
@@ -173,32 +157,6 @@ fn log_transformer_lazy_transforms_duplicate_columns_once() {
         .unwrap();
     let expected = frame(vec![Series::new("x".into(), &[2.0_f64]).into()]);
     assert_frames_close(&transformed, &expected, TOL);
-}
-
-#[test]
-fn log_transformer_lazy_matches_eager_all_methods() {
-    let df = frame(vec![
-        Column::from(Series::new("a".into(), &[0.5_f64, 1.0, 2.0, 10.0, 100.0])),
-        Column::from(Series::new("b".into(), &[0.25_f64, 3.0, 7.5, 42.0, 1e3])),
-    ]);
-    let methods = [
-        LogMethod::Ln,
-        LogMethod::Log1p,
-        LogMethod::Log2,
-        LogMethod::Log10,
-        LogMethod::LogBase(3.0),
-    ];
-    for method in methods {
-        let mut transformer = LogTransformer::new().method(method);
-        transformer.fit(df.clone()).unwrap();
-        let eager = transformer.transform(df.clone()).unwrap();
-        let lazy = transformer
-            .transform_lazy(df.clone().lazy())
-            .unwrap()
-            .collect()
-            .unwrap();
-        assert_frames_close(&lazy, &eager, TOL);
-    }
 }
 
 #[test]

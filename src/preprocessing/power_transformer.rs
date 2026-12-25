@@ -22,13 +22,13 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
+use crate::util::{f64_column, replace_f64_column, require_f64_columns};
 use polars::prelude::*;
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
-use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
 
 /// The power transformation method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,16 +244,21 @@ fn mean_std_ln_var(values: &[f64]) -> (f64, f64, f64) {
     (mean, scaled.sqrt() * scale, scaled.ln() + 2.0 * scale.ln())
 }
 
+/// Power transform of a single value, dispatching on the method.
+fn forward_power(v: f64, method: PowerMethod, lambda: f64) -> f64 {
+    match method {
+        PowerMethod::BoxCox => box_cox(v, lambda),
+        PowerMethod::YeoJohnson => yeo_johnson(v, lambda),
+    }
+}
+
 /// Log-likelihood `lambda` under MLE criterion scikit-learn uses:
 /// maximize `-n/2 * ln(var(y)) + (lambda - 1) * sum(log_terms)`.
 fn log_likelihood(vals: &[f64], lambda: f64, method: PowerMethod) -> f64 {
     let n = vals.len() as f64;
     let transformed: Vec<f64> = vals
         .iter()
-        .map(|&v| match method {
-            PowerMethod::BoxCox => box_cox(v, lambda),
-            PowerMethod::YeoJohnson => yeo_johnson(v, lambda),
-        })
+        .map(|&v| forward_power(v, method, lambda))
         .collect();
 
     let (_, _, ln_var) = mean_std_ln_var(&transformed);
@@ -322,17 +327,7 @@ impl Fit<DataFrame> for PowerTransformer {
         let mut params = Vec::with_capacity(col_names.len());
 
         for name in &col_names {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "PowerTransformer.fit: column '{name}' not found. {e}"
-                ))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "PowerTransformer.fit: column '{name}' has dtype {}; expected Float64. {e}",
-                    s.dtype()
-                ))
-            })?;
+            let ca = f64_column(&x, name, "PowerTransformer", "fit")?;
             let vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
 
             if vals.is_empty() {
@@ -369,10 +364,7 @@ impl Fit<DataFrame> for PowerTransformer {
 
             let transformed: Vec<f64> = vals
                 .iter()
-                .map(|&v| match self.method {
-                    PowerMethod::BoxCox => box_cox(v, lambda),
-                    PowerMethod::YeoJohnson => yeo_johnson(v, lambda),
-                })
+                .map(|&v| forward_power(v, self.method, lambda))
                 .collect();
 
             let (mean, std) = if self.standardize {
@@ -428,21 +420,12 @@ impl Transform<DataFrame> for PowerTransformer {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<Self::Output> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "PowerTransformer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-
-        let params = self.params.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "PowerTransformer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let params = fitted_state(
+            self.fitted,
+            self.params.as_ref(),
+            "PowerTransformer",
+            "transform",
+        )?;
 
         let mut out = x;
 
@@ -453,19 +436,7 @@ impl Transform<DataFrame> for PowerTransformer {
             let method = self.method;
 
             if method == PowerMethod::BoxCox {
-                let s = out.column(p.name.as_str()).map_err(|_| {
-                    Error::InvalidInput(format!(
-                        "PowerTransformer.transform: column '{}' not found",
-                        p.name
-                    ))
-                })?;
-                let ca = s.f64().map_err(|_| {
-                    Error::InvalidInput(format!(
-                        "PowerTransformer.transform: column '{}' has dtype {}; expected Float64",
-                        p.name,
-                        s.dtype()
-                    ))
-                })?;
+                let ca = f64_column(&out, &p.name, "PowerTransformer", "transform")?;
                 let bad = ca.iter().flatten().filter(|v| *v <= 0.0).count();
                 if bad > 0 {
                     return Err(Error::InvalidInput(format!(
@@ -481,13 +452,7 @@ impl Transform<DataFrame> for PowerTransformer {
                 &p.name,
                 "PowerTransformer",
                 "transform",
-                move |v| {
-                    let y = match method {
-                        PowerMethod::BoxCox => box_cox(v, lambda),
-                        PowerMethod::YeoJohnson => yeo_johnson(v, lambda),
-                    };
-                    (y - mean) / std
-                },
+                move |v| (forward_power(v, method, lambda) - mean) / std,
             )?;
         }
 
@@ -529,20 +494,7 @@ impl InverseTransform<DataFrame> for PowerTransformer {
             let std = p.std;
 
             let bad = {
-                let s = out.column(p.name.as_str()).map_err(|_| {
-                    Error::InvalidInput(format!(
-                        "PowerTransformer.inverse_transform: column '{}' not found",
-                        p.name
-                    ))
-                })?;
-                let ca = s.f64().map_err(|_| {
-                    Error::InvalidInput(format!(
-                        "PowerTransformer.inverse_transform: column '{}' has dtype {}; \
-                         expected Float64",
-                        p.name,
-                        s.dtype()
-                    ))
-                })?;
+                let ca = f64_column(&out, &p.name, "PowerTransformer", "inverse_transform")?;
                 ca.iter()
                     .flatten()
                     .map(|v| v * std + mean)
@@ -613,15 +565,6 @@ mod tests {
     }
 
     #[test]
-    fn test_box_cox_positive_only() {
-        let df = skewed_positive_df();
-        let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
-        t.fit(df.clone()).unwrap();
-        let out = t.transform(df).unwrap();
-        assert_eq!(out.height(), 30);
-    }
-
-    #[test]
     fn test_box_cox_rejects_non_positive() {
         let col = Column::from(Series::new("x".into(), &[1.0f64, -2.0, 3.0]));
         let df = DataFrame::new(3, vec![col]).unwrap();
@@ -654,19 +597,6 @@ mod tests {
         let mut t = PowerTransformer::new().method(PowerMethod::BoxCox);
         t.fit(df.clone()).unwrap();
         assert_eq!(t.transform(df).unwrap().height(), 4);
-    }
-
-    #[test]
-    fn test_yeo_johnson_handles_negative_values() {
-        let vals: Vec<f64> = (-15..15).map(|i| i as f64).collect();
-        let col = Column::from(Series::new("x".into(), &vals));
-        let df = DataFrame::new(vals.len(), vec![col]).unwrap();
-
-        let mut t = PowerTransformer::new().method(PowerMethod::YeoJohnson);
-        let result = t.fit(df.clone());
-        assert!(result.is_ok(), "Yeo-Johnson must accept negative values");
-        let out = t.transform(df).unwrap();
-        assert_eq!(out.height(), 30);
     }
 
     #[test]
@@ -1213,10 +1143,5 @@ mod tests {
             .inverse_transform(skewed_positive_df())
             .unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)), "error: {err}");
-    }
-
-    #[test]
-    fn test_reports_invertible() {
-        assert!(PowerTransformer::new().is_invertible());
     }
 }

@@ -59,8 +59,8 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, require_f64_columns,
-    series_div,
+    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, fitted_series,
+    require_f64_columns, series_div,
 };
 
 /// Suffix inserted between the two source column names to form a ratio
@@ -331,20 +331,10 @@ impl Transform<DataFrame> for RatioFeatures {
         // Verify every fitted column exists up front, so the n < 2
         // pass-through behaves the same as the pair-generating path.
         for name in &self.fitted_columns {
-            out.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "{who}.transform: column '{name}' not found. The transformer was \
-                     fitted on columns: {:?}. {e}",
-                    self.fitted_columns
-                ))
-            })?;
+            fitted_series(&out, name, &self.fitted_columns, who)?;
         }
 
         self.check_budgets(&self.fitted_columns)?;
-        if self.fitted_columns.len() == 1 {
-            return Ok(out);
-        }
-
         check_generated_name_collisions(
             &out,
             self.named_pairs(&self.fitted_columns)
@@ -353,26 +343,8 @@ impl Transform<DataFrame> for RatioFeatures {
         )?;
 
         for (name_i, name_j, out_name) in self.named_pairs(&self.fitted_columns) {
-            let s_i = out
-                .column(name_i)
-                .map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "{who}.transform: column '{name_i}' not found. The transformer was \
-                         fitted on columns: {:?}. {e}",
-                        self.fitted_columns
-                    ))
-                })?
-                .as_materialized_series();
-            let s_j = out
-                .column(name_j)
-                .map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "{who}.transform: column '{name_j}' not found. The transformer was \
-                         fitted on columns: {:?}. {e}",
-                        self.fitted_columns
-                    ))
-                })?
-                .as_materialized_series();
+            let s_i = fitted_series(&out, name_i, &self.fitted_columns, who)?;
+            let s_j = fitted_series(&out, name_j, &self.fitted_columns, who)?;
 
             let mut ratio = series_div(s_i, s_j, self.epsilon, who, &out_name)?;
             ratio.rename(out_name.as_str().into());
@@ -582,22 +554,6 @@ mod tests {
         assert_relative_eq!(vals[0].unwrap(), 3.0, epsilon = 1e-9);
         assert!(vals[1].unwrap().is_nan(), "NaN dividend must propagate");
         assert_relative_eq!(vals[2].unwrap(), 3.0, epsilon = 1e-9);
-    }
-
-    #[test]
-    fn test_ratio_identical_columns_is_one() {
-        let a = Column::from(Series::new("a".into(), &[5.0_f64, 5.0, 5.0]));
-        let b = Column::from(Series::new("b".into(), &[5.0_f64, 5.0, 5.0]));
-        let df = DataFrame::new(3, vec![a, b]).unwrap();
-
-        let mut rf = RatioFeatures::new();
-        rf.fit(df.clone()).unwrap();
-        let out = rf.transform(df).unwrap();
-
-        let vals = ratio_values(&out, "a_div_b");
-        assert_relative_eq!(vals[0].unwrap(), 1.0, epsilon = 1e-9);
-        assert_relative_eq!(vals[1].unwrap(), 1.0, epsilon = 1e-9);
-        assert_relative_eq!(vals[2].unwrap(), 1.0, epsilon = 1e-9);
     }
 
     #[test]

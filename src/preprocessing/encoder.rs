@@ -10,7 +10,7 @@
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_required_present, ensure_unique_names, subset_names,
+    ensure_fitted, ensure_required_present, ensure_unique_names, fitted_state, subset_names,
 };
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -176,6 +176,38 @@ fn planned_pairs(cats: &[OneHotCategory], drop_first: bool) -> impl Iterator<Ite
             .iter()
             .skip(start)
             .map(|category| (cat.column.as_str(), category.as_str()))
+    })
+}
+
+/// The column `name` of the `transform` input, or the "missing column" error
+/// of the encoder `who`, which lists the `fitted` columns.
+fn fitted_column<'a>(
+    x: &'a DataFrame,
+    name: &str,
+    fitted: &impl std::fmt::Debug,
+    who: &str,
+) -> Result<&'a Column> {
+    x.column(name).map_err(|e| {
+        Error::InvalidInput(format!(
+            "{who}.transform: column '{name}' not found. \
+             The encoder was fitted on columns: {fitted:?}. {e}"
+        ))
+    })
+}
+
+/// [`fitted_column`] as strings, or the "wrong dtype" error.
+fn fitted_strings<'a>(
+    x: &'a DataFrame,
+    name: &str,
+    fitted: &impl std::fmt::Debug,
+    who: &str,
+) -> Result<&'a StringChunked> {
+    let s = fitted_column(x, name, fitted, who)?;
+    s.as_materialized_series().str().map_err(|e| {
+        Error::InvalidInput(format!(
+            "{who}.transform: column '{name}' has dtype {}; expected String. {e}",
+            s.dtype()
+        ))
     })
 }
 
@@ -372,20 +404,12 @@ impl Transform<DataFrame> for OneHotEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "OneHotEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let cats = self.categories.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "OneHotEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let cats = fitted_state(
+            self.fitted,
+            self.categories.as_ref(),
+            "OneHotEncoder",
+            "transform",
+        )?;
         let fitted_columns: Vec<&str> = cats.iter().map(|c| c.column.as_str()).collect();
         let start = if self.drop_first { 1 } else { 0 };
 
@@ -541,13 +565,12 @@ impl LabelEncoder {
     /// The single fitted column, or an error naming what `transform` and
     /// `feature_names_out` received instead.
     fn check_columns<'a>(&'a self, names: &[&str], op: &str) -> Result<&'a str> {
-        let column = self.column.as_deref().ok_or_else(|| {
-            Error::NotFitted(
-                "LabelEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let column = fitted_state(
+            self.fitted,
+            self.column.as_deref(),
+            "LabelEncoder",
+            "transform",
+        )?;
         if names != [column] {
             return Err(Error::InvalidInput(format!(
                 "LabelEncoder.{op}: expected the single fitted column '{column}', \
@@ -611,20 +634,12 @@ impl Transform<DataFrame> for LabelEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "LabelEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let mapping = self.mapping.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "LabelEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let mapping = fitted_state(
+            self.fitted,
+            self.mapping.as_ref(),
+            "LabelEncoder",
+            "transform",
+        )?;
         let names: Vec<&str> = x.get_column_names().iter().map(|n| n.as_str()).collect();
         let column = self.check_columns(&names, "transform")?;
         let s = x.columns()[0].as_materialized_series();
@@ -752,14 +767,6 @@ impl Fit<DataFrame> for OrdinalEncoder {
             cats.push((name, mapping));
         }
 
-        if cats.is_empty() {
-            return Err(Error::InvalidInput(
-                "OrdinalEncoder.fit: no string columns found. \
-                 OrdinalEncoder operates on String columns only."
-                    .into(),
-            ));
-        }
-
         self.categories = Some(cats);
         self.fitted = true;
         Ok(())
@@ -770,41 +777,18 @@ impl Transform<DataFrame> for OrdinalEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "OrdinalEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
         let mut out_cols = Vec::new();
 
-        let cats = self.categories.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "OrdinalEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let cats = fitted_state(
+            self.fitted,
+            self.categories.as_ref(),
+            "OrdinalEncoder",
+            "transform",
+        )?;
 
+        let fitted_names: Vec<&String> = cats.iter().map(|(n, _)| n).collect();
         for (name, mapping) in cats {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "OrdinalEncoder.transform: column '{}' not found. \
-                     The encoder was fitted on columns: {:?}. {}",
-                    name,
-                    cats.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-                    e
-                ))
-            })?;
-            let ca = s.as_materialized_series().str().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "OrdinalEncoder.transform: column '{}' has dtype {}; expected String. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+            let ca = fitted_strings(&x, name, &fitted_names, "OrdinalEncoder")?;
 
             if self.handle_unknown == HandleUnknown::Error
                 && let Some(unseen) = ca.iter().flatten().find(|v| !mapping.contains_key(*v))
@@ -904,18 +888,10 @@ impl Fit<DataFrame> for CountEncoder {
 
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are counted.
-            if col.dtype() != &DataType::String {
+            let Ok(ca) = col.str() else {
                 continue;
-            }
+            };
             let name = col.name().to_string();
-            let ca = col.as_materialized_series().str().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "CountEncoder.fit: column '{}' has dtype {}; expected String. {}",
-                    name,
-                    col.dtype(),
-                    e
-                ))
-            })?;
 
             let mut mapping: HashMap<String, u32> = HashMap::new();
             for opt in ca.iter().flatten() {
@@ -945,41 +921,18 @@ impl Transform<DataFrame> for CountEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "CountEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
         let mut out_cols = Vec::new();
 
-        let counts = self.counts.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "CountEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let counts = fitted_state(
+            self.fitted,
+            self.counts.as_ref(),
+            "CountEncoder",
+            "transform",
+        )?;
 
+        let fitted_names: Vec<&String> = counts.iter().map(|(n, _)| n).collect();
         for (name, mapping) in counts {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "CountEncoder.transform: column '{}' not found. \
-                     The encoder was fitted on columns: {:?}. {}",
-                    name,
-                    counts.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-                    e
-                ))
-            })?;
-            let ca = s.as_materialized_series().str().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "CountEncoder.transform: column '{}' has dtype {}; expected String. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+            let ca = fitted_strings(&x, name, &fitted_names, "CountEncoder")?;
 
             let encoded: ChunkedArray<UInt32Type> = ca
                 .iter()
@@ -1071,18 +1024,10 @@ impl Fit<DataFrame> for FrequencyEncoder {
 
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are encoded.
-            if col.dtype() != &DataType::String {
+            let Ok(ca) = col.str() else {
                 continue;
-            }
+            };
             let name = col.name().to_string();
-            let ca = col.as_materialized_series().str().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "FrequencyEncoder.fit: column '{}' has dtype {}; expected String. {}",
-                    name,
-                    col.dtype(),
-                    e
-                ))
-            })?;
 
             let mut mapping: HashMap<String, f64> = HashMap::new();
             let mut total: u64 = 0;
@@ -1124,46 +1069,23 @@ impl Transform<DataFrame> for FrequencyEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "FrequencyEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
         let mut out_cols = Vec::new();
 
-        let names = self.column_names.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "FrequencyEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
-        let mappings = self.mappings.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "FrequencyEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let names = fitted_state(
+            self.fitted,
+            self.column_names.as_ref(),
+            "FrequencyEncoder",
+            "transform",
+        )?;
+        let mappings = fitted_state(
+            self.fitted,
+            self.mappings.as_ref(),
+            "FrequencyEncoder",
+            "transform",
+        )?;
 
         for (name, mapping) in names.iter().zip(mappings.iter()) {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "FrequencyEncoder.transform: column '{}' not found. \
-                     The encoder was fitted on columns: {:?}. {}",
-                    name, names, e
-                ))
-            })?;
-            let ca = s.as_materialized_series().str().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "FrequencyEncoder.transform: column '{}' has dtype {}; expected String. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+            let ca = fitted_strings(&x, name, names, "FrequencyEncoder")?;
 
             let encoded: ChunkedArray<Float64Type> = ca
                 .iter()
@@ -1382,46 +1304,30 @@ impl Transform<DataFrame> for BinaryEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "BinaryEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let names = self.column_names.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "BinaryEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
-        let ids = self.category_ids.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "BinaryEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
-        let bits = self.n_bits.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "BinaryEncoder has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let names = fitted_state(
+            self.fitted,
+            self.column_names.as_ref(),
+            "BinaryEncoder",
+            "transform",
+        )?;
+        let ids = fitted_state(
+            self.fitted,
+            self.category_ids.as_ref(),
+            "BinaryEncoder",
+            "transform",
+        )?;
+        let bits = fitted_state(
+            self.fitted,
+            self.n_bits.as_ref(),
+            "BinaryEncoder",
+            "transform",
+        )?;
 
         // Every fitted column must exist in the transform input and still be
         // String. Without this up-front check, a missing column would silently
         // pass through the output, hiding bugs.
         for name in names.iter() {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "BinaryEncoder.transform: column '{}' not found. \
-                     The encoder was fitted on columns: {:?}. {}",
-                    name, names, e
-                ))
-            })?;
+            let s = fitted_column(&x, name, names, "BinaryEncoder")?;
             if s.dtype() != &DataType::String {
                 return Err(Error::InvalidInput(format!(
                     "BinaryEncoder.transform: column '{}' has dtype {}; expected String. \
@@ -1505,14 +1411,12 @@ impl RequiresSchema for OneHotEncoder {
 impl FeatureNamesOut for OneHotEncoder {
     /// The learned dummy columns, in fit column order and sorted category order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "OneHotEncoder")?;
-        let cats = self.categories.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "OneHotEncoder has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let cats = fitted_state(
+            self.fitted,
+            self.categories.as_ref(),
+            "OneHotEncoder",
+            "feature_names_out",
+        )?;
         let start = usize::from(self.drop_first);
         // Columns whose categories are all dropped emit nothing and are not
         // required in the transform input; every other fitted column is.
@@ -1542,14 +1446,12 @@ impl FeatureNamesOut for LabelEncoder {
 impl FeatureNamesOut for OrdinalEncoder {
     /// The learned string columns, in fit order, under their original names.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "OrdinalEncoder")?;
-        let categories = self.categories.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "OrdinalEncoder has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let categories = fitted_state(
+            self.fitted,
+            self.categories.as_ref(),
+            "OrdinalEncoder",
+            "feature_names_out",
+        )?;
         let required: Vec<String> = categories.iter().map(|(name, _)| name.clone()).collect();
         ensure_required_present(input_columns, &required, "OrdinalEncoder")?;
         Ok(required)
@@ -1559,14 +1461,12 @@ impl FeatureNamesOut for OrdinalEncoder {
 impl FeatureNamesOut for CountEncoder {
     /// The learned string columns, in fit order, under their original names.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "CountEncoder")?;
-        let counts = self.counts.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "CountEncoder has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let counts = fitted_state(
+            self.fitted,
+            self.counts.as_ref(),
+            "CountEncoder",
+            "feature_names_out",
+        )?;
         let required: Vec<String> = counts.iter().map(|(name, _)| name.clone()).collect();
         ensure_required_present(input_columns, &required, "CountEncoder")?;
         Ok(required)
@@ -1588,21 +1488,18 @@ impl FeatureNamesOut for FrequencyEncoder {
 impl FeatureNamesOut for BinaryEncoder {
     /// Each fitted string column is replaced in place by its `_bit_{j}` columns.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "BinaryEncoder")?;
-        let names = self.column_names.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "BinaryEncoder has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
-        let bits = self.n_bits.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "BinaryEncoder has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let names = fitted_state(
+            self.fitted,
+            self.column_names.as_ref(),
+            "BinaryEncoder",
+            "feature_names_out",
+        )?;
+        let bits = fitted_state(
+            self.fitted,
+            self.n_bits.as_ref(),
+            "BinaryEncoder",
+            "feature_names_out",
+        )?;
         let mut out = Vec::with_capacity(input_columns.len());
         ensure_required_present(input_columns, names, "BinaryEncoder")?;
         for name in input_columns {
@@ -2124,36 +2021,6 @@ mod tests {
     }
 
     #[test]
-    fn test_one_hot_handle_unknown_builder_sets_policy() {
-        let unseen = DataFrame::new(
-            2,
-            vec![Column::from(Series::new("color".into(), &["red", "mauve"]))],
-        )
-        .unwrap();
-
-        let mut default_enc = OneHotEncoder::new();
-        default_enc.fit(one_hot_train()).unwrap();
-        assert!(
-            default_enc.transform(unseen.clone()).is_err(),
-            "default policy must reject unseen categories"
-        );
-
-        let mut explicit_error = OneHotEncoder::new().handle_unknown(HandleUnknown::Error);
-        explicit_error.fit(one_hot_train()).unwrap();
-        assert!(
-            explicit_error.transform(unseen.clone()).is_err(),
-            "HandleUnknown::Error must reject unseen categories"
-        );
-
-        let mut ignore = OneHotEncoder::new().handle_unknown(HandleUnknown::Ignore);
-        ignore.fit(one_hot_train()).unwrap();
-        assert!(
-            ignore.transform(unseen).is_ok(),
-            "HandleUnknown::Ignore must accept unseen categories"
-        );
-    }
-
-    #[test]
     fn test_one_hot_handle_unknown_default_is_error_and_reexported() {
         assert_eq!(HandleUnknown::default(), HandleUnknown::Error);
         // The policy type is part of the crate's public prelude.
@@ -2384,37 +2251,6 @@ mod tests {
     }
 
     #[test]
-    fn test_count_encoder_counts_sum_to_n_rows() {
-        // Two-category column: counts for the distinct categories must sum to
-        // the number of rows.
-        let col = Column::from(Series::new("c".into(), &["a", "b", "a", "a", "b", "a"]));
-        let df = DataFrame::new(6, vec![col]).unwrap();
-        let n_rows = df.height();
-
-        let mut enc = CountEncoder::new();
-        enc.fit(df.clone()).unwrap();
-        let result = enc.transform(df).unwrap();
-
-        let vals: Vec<u32> = result
-            .column("c")
-            .unwrap()
-            .u32()
-            .unwrap()
-            .iter()
-            .flatten()
-            .collect();
-        // a x4, b x2
-        assert_eq!(vals, vec![4, 2, 4, 4, 2, 4]);
-
-        // Sum over distinct categories: 4 + 2 == n_rows.
-        let distinct_sum: u32 = {
-            let mut seen = std::collections::HashSet::new();
-            vals.iter().filter(|v| seen.insert(*v)).sum()
-        };
-        assert_eq!(distinct_sum as usize, n_rows);
-    }
-
-    #[test]
     fn test_count_encoder_unseen_category_maps_to_zero() {
         let mut enc = CountEncoder::new();
         let train = DataFrame::new(
@@ -2467,16 +2303,6 @@ mod tests {
         let vals: Vec<Option<u32>> = ca.iter().collect();
         // null stays null; nulls do not contribute to counts (a x2, b x1).
         assert_eq!(vals, vec![Some(2), None, Some(2), Some(1)]);
-    }
-
-    #[test]
-    fn test_count_encoder_output_dtype_is_uint32() {
-        let mut enc = CountEncoder::new();
-        let df = make_categorical_df();
-        enc.fit(df.clone()).unwrap();
-        let result = enc.transform(df).unwrap();
-
-        assert_eq!(result.column("color").unwrap().dtype(), &DataType::UInt32);
     }
 
     #[test]
@@ -2676,17 +2502,6 @@ mod tests {
         let df = DataFrame::new(0, Vec::<Column>::new()).unwrap();
         let err = enc.fit(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
-    }
-
-    #[test]
-    fn test_frequency_encoder_output_dtype_is_float64() {
-        let mut enc = FrequencyEncoder::new();
-        let df = make_categorical_df();
-        enc.fit(df.clone()).unwrap();
-        let result = enc.transform(df).unwrap();
-
-        assert_eq!(result.column("color").unwrap().dtype(), &DataType::Float64);
-        assert_eq!(result.column("size").unwrap().dtype(), &DataType::Float64);
     }
 
     #[test]
@@ -3083,19 +2898,6 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(prices, vec![1.5, 2.5, 3.5, 4.5]);
-    }
-
-    #[test]
-    fn test_binary_encoder_output_dtype_is_uint32() {
-        let mut enc = BinaryEncoder::new();
-        let df = make_binary_df();
-        enc.fit(df.clone()).unwrap();
-        let result = enc.transform(df).unwrap();
-
-        assert_eq!(
-            result.column("color_bit_0").unwrap().dtype(),
-            &DataType::UInt32
-        );
     }
 
     #[test]

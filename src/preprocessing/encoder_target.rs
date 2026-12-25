@@ -340,31 +340,7 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
             ));
         }
 
-        if y.width() != 1 {
-            return Err(Error::InvalidInput(format!(
-                "TargetEncoder.fit: target must have exactly 1 column but got {} columns. \
-                 Select a single target column.",
-                y.width()
-            )));
-        }
-
-        if y.height() != x.height() {
-            return Err(Error::InvalidInput(format!(
-                "TargetEncoder.fit: feature rows ({}) and target rows ({}) don't match.",
-                x.height(),
-                y.height()
-            )));
-        }
-
-        let y_col = &y.columns()[0];
-        let y_ca = y_col.as_materialized_series().f64().map_err(|e| {
-            Error::InvalidInput(format!(
-                "TargetEncoder.fit: target column '{}' has dtype {}; expected Float64. {}",
-                y_col.name(),
-                y_col.dtype(),
-                e
-            ))
-        })?;
+        let y_ca = target_values(&y, x.height(), "TargetEncoder.fit")?;
 
         // Leave headroom for at most one term per row. Power-of-two scaling
         // preserves the significand when the result stays normal.
@@ -386,18 +362,10 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
         let mut columns = Vec::new();
         for col in x.columns() {
             // Non-string columns are ignored; only String columns are encoded.
-            if col.dtype() != &DataType::String {
+            let Ok(ca) = col.str() else {
                 continue;
-            }
+            };
             let name = col.name().to_string();
-            let ca = col.as_materialized_series().str().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "TargetEncoder.fit: column '{}' has dtype {}; expected String. {}",
-                    name,
-                    col.dtype(),
-                    e
-                ))
-            })?;
 
             let mut stats: HashMap<String, TargetStats> = HashMap::new();
             for (opt_cat, opt_y) in ca.iter().zip(y_vals.iter()) {
@@ -536,16 +504,9 @@ impl Transform<DataFrame> for TargetEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "TargetEncoder has not been fitted. \
-                 Call .fit(x, y) before .transform()."
-                    .into(),
-            ));
-        }
         let (names, encodings, global_mean) =
             match (&self.column_names, &self.encodings, self.global_mean) {
-                (Some(n), Some(e), Some(g)) => (n, e, g),
+                (Some(n), Some(e), Some(g)) if self.fitted => (n, e, g),
                 _ => {
                     return Err(Error::NotFitted(
                         "TargetEncoder has not been fitted. \

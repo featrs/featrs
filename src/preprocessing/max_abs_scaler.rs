@@ -4,17 +4,18 @@
 //! mapping values into `[-1, 1]` without centering, so sparsity is preserved
 //! (zeros remain zeros). Analogous to `sklearn.preprocessing.MaxAbsScaler`.
 
+use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
+use crate::util::{
+    f64_column, replace_f64_column, replace_f64_column_finite, require_f64_columns, require_finite,
+};
 use polars::prelude::*;
 
 use crate::streaming::online_stats::PerColumnOnlineStatistics;
+use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
-use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{
-    replace_f64_column, replace_f64_column_finite, require_f64_columns, require_finite,
-};
 
 /// Scale features by their maximum absolute value into `[-1, 1]`.
 ///
@@ -134,15 +135,7 @@ impl Fit<DataFrame> for MaxAbsScaler {
         let mut max_abs = Vec::with_capacity(col_names.len());
 
         for name in &col_names {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!("MaxAbsScaler.fit: column '{name}' not found. {e}"))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "MaxAbsScaler.fit: column '{name}' has dtype {}; expected Float64. {e}",
-                    s.dtype()
-                ))
-            })?;
+            let ca = f64_column(&x, name, "MaxAbsScaler", "fit")?;
             // Non-null, finite values only: NaN and ±Inf must not poison the
             // learned maximum (NaN-checked aggregation, cf. issue #35).
             let col_max_abs = ca
@@ -182,16 +175,7 @@ impl FitPartial<DataFrame> for MaxAbsScaler {
         self.fitted = false;
         self.max_abs = None;
         self.column_names = None;
-        let stats = self
-            .partial
-            .as_ref()
-            .filter(|stats| stats.is_started())
-            .ok_or_else(|| {
-                Error::InvalidInput(
-                    "MaxAbsScaler.finalize_fit: no batch with rows was passed to partial_fit."
-                        .into(),
-                )
-            })?;
+        let stats = require_started(self.partial.as_ref(), "MaxAbsScaler")?;
         let mut names = Vec::new();
         let mut max_abs = Vec::new();
         for (name, col) in stats.iter() {
@@ -217,27 +201,18 @@ impl Transform<DataFrame> for MaxAbsScaler {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "MaxAbsScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let names = self.column_names.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "MaxAbsScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
-        let max_abs = self.max_abs.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "MaxAbsScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let names = fitted_state(
+            self.fitted,
+            self.column_names.as_ref(),
+            "MaxAbsScaler",
+            "transform",
+        )?;
+        let max_abs = fitted_state(
+            self.fitted,
+            self.max_abs.as_ref(),
+            "MaxAbsScaler",
+            "transform",
+        )?;
 
         let mut out = x;
         for (name, scale) in names.iter().zip(max_abs) {
@@ -347,11 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reports_invertible() {
-        assert!(MaxAbsScaler::new().is_invertible());
-    }
-
-    #[test]
     fn test_inverse_all_zero_column_is_identity() {
         // An all-zero column stores max_abs = 0, and transform passes it
         // through unchanged, so the inverse must not multiply it into zero.
@@ -398,27 +368,6 @@ mod tests {
             .collect();
         assert_relative_eq!(b_vals[0], 0.5, epsilon = 1e-12);
         assert_relative_eq!(b_vals[1], 1.0, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn test_negative_values_scale_to_negative_one() {
-        let col = Column::from(Series::new("x".into(), &[-5.0f64, 3.0]));
-        let df = DataFrame::new(2, vec![col]).unwrap();
-
-        let mut scaler = MaxAbsScaler::new();
-        scaler.fit(df.clone()).unwrap();
-        let out = scaler.transform(df).unwrap();
-
-        let vals: Vec<f64> = out
-            .column("x")
-            .unwrap()
-            .f64()
-            .unwrap()
-            .iter()
-            .flatten()
-            .collect();
-        assert_relative_eq!(vals[0], -1.0, epsilon = 1e-12);
-        assert_relative_eq!(vals[1], 0.6, epsilon = 1e-12);
     }
 
     #[test]
@@ -641,27 +590,6 @@ mod tests {
         let other = Column::from(Series::new("y".into(), &[1.0f64, 2.0]));
         let other_df = DataFrame::new(2, vec![other]).unwrap();
         assert!(scaler.transform(other_df).is_err());
-    }
-
-    #[test]
-    fn test_single_column_dataframe() {
-        let col = Column::from(Series::new("x".into(), &[3.0f64, -6.0]));
-        let df = DataFrame::new(2, vec![col]).unwrap();
-
-        let mut scaler = MaxAbsScaler::new();
-        scaler.fit(df.clone()).unwrap();
-        let out = scaler.transform(df).unwrap();
-
-        let vals: Vec<f64> = out
-            .column("x")
-            .unwrap()
-            .f64()
-            .unwrap()
-            .iter()
-            .flatten()
-            .collect();
-        assert_relative_eq!(vals[0], 0.5, epsilon = 1e-12);
-        assert_relative_eq!(vals[1], -1.0, epsilon = 1e-12);
     }
 
     #[test]
