@@ -32,7 +32,8 @@ pub enum MITask {
 /// `MutualInformationSelector` is supervised: it implements [`FitSupervised`]
 /// and requires a target `y` at `fit` time. Only `Float64` feature columns are
 /// scored; columns of other dtypes are silently skipped from the selection. The
-/// target must be a single `Float64` column.
+/// target must be a single `Float64` column; with [`MITask::Classification`] it
+/// may also hold `String` or `Categorical` class names.
 ///
 /// # Estimator
 ///
@@ -258,6 +259,10 @@ impl FitSupervised<DataFrame, DataFrame> for MutualInformationSelector {
         }
 
         let y_col = &y.columns()[0];
+        let y_col = &match self.task {
+            MITask::Classification => super::class_indices(y_col, "MutualInformationSelector.fit")?,
+            MITask::Regression => y_col.clone(),
+        };
         let y_ca = y_col.as_materialized_series().f64().map_err(|_| {
             Error::InvalidInput(format!(
                 "MutualInformationSelector.fit: target column '{}' has dtype {}; \
@@ -682,6 +687,29 @@ mod tests {
         )
         .unwrap();
         (features, target_of(&pick(&classes(n))))
+    }
+
+    #[test]
+    fn test_classification_scores_class_names_as_their_indices() {
+        // gh-692: string labels give the scores of the integer labels; a
+        // regression target must still be numeric.
+        let (features, numeric) = classification_features(40);
+        let names: Vec<&str> = classes(40)
+            .iter()
+            .map(|&c| if c == 0.0 { "no" } else { "yes" })
+            .collect();
+        let labels = DataFrame::new(40, vec![Column::new("target".into(), names)]).unwrap();
+        let fit = |y: DataFrame| {
+            let mut mi = MutualInformationSelector::new().k(1);
+            mi.fit(features.clone(), y).unwrap();
+            mi.scores().unwrap().to_vec()
+        };
+        assert_eq!(fit(labels.clone()), fit(numeric));
+        let mut mi = MutualInformationSelector::new().task(MITask::Regression);
+        assert!(matches!(
+            mi.fit(features, labels),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     /// [`classification_features_in_order`] in the natural row order.

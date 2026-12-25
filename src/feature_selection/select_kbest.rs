@@ -104,8 +104,9 @@ pub(crate) mod score_fn_serde {
 /// feature scores zero. Deviations outside the finite `f64` range are rejected
 /// with [`Error::InvalidInput`]; center or scale the feature before scoring.
 ///
-/// Requires the target column to be [`Float64`](DataType::Float64). Each
-/// distinct label value is its own class, compared exactly (`-0.0` and `0.0`
+/// Requires the target column to be [`Float64`](DataType::Float64), or
+/// `String` or `Categorical` class names, which are scored as class indices.
+/// Each distinct label value is its own class, compared exactly (`-0.0` and `0.0`
 /// are one class), so labels that differ only by rounding are separate
 /// classes. A `NaN` or infinite label is rejected with
 /// [`Error::InvalidInput`].
@@ -130,10 +131,11 @@ impl ScoreFunction for FClassif {
     }
 
     fn score(&self, x: &DataFrame, y: &Column) -> Result<Vec<(String, f64)>> {
+        let y = &super::class_indices(y, "FClassif")?;
         let y_ca = y.as_materialized_series().f64().map_err(|_| {
             Error::InvalidInput(format!(
-                "FClassif: target column '{}' has dtype {}; expected Float64. \
-                     The target must be numeric (0, 1, 2, ...) for ANOVA F-test.",
+                "FClassif: target column '{}' has dtype {}; expected Float64 or class \
+                     names (String or Categorical) for the ANOVA F-test.",
                 y.name(),
                 y.dtype()
             ))
@@ -561,7 +563,8 @@ impl ScoreFunction for FRegression {
 /// `SelectKBest` is supervised: it implements [`FitSupervised`] and requires a
 /// target `y` at `fit` time. Only `Float64` feature columns are scored; columns
 /// of other dtypes are silently skipped. The target `y` must be a single
-/// `Float64` column with at least two distinct classes.
+/// column with at least two distinct classes: `Float64`, or for [`FClassif`]
+/// also `String` or `Categorical` class names.
 ///
 /// # Example
 ///
@@ -784,6 +787,67 @@ mod tests {
             selector.transform(features).unwrap().get_column_names(),
             &["signal"]
         );
+    }
+
+    #[test]
+    fn test_f_classif_scores_class_names_as_their_indices() {
+        // gh-692: string and categorical labels score as the integer labels do,
+        // whichever index each class gets; nulls are still excluded.
+        let features = DataFrame::new(
+            6,
+            vec![
+                Column::from(Series::new("a".into(), &[1.0f64, 2.0, 2.5, 7.0, 8.0, 3.0])),
+                Column::from(Series::new("b".into(), &[4.0f64, 1.0, 3.0, 2.0, 6.0, 5.0])),
+            ],
+        )
+        .unwrap();
+        let numeric = Column::from(Series::new(
+            "t".into(),
+            &[
+                Some(0.0f64),
+                Some(0.0),
+                Some(1.0),
+                Some(2.0),
+                Some(2.0),
+                None,
+            ],
+        ));
+        let expected = FClassif.score(&features, &numeric).unwrap();
+        for labels in [
+            [
+                Some("cat"),
+                Some("cat"),
+                Some("dog"),
+                Some("eel"),
+                Some("eel"),
+                None,
+            ],
+            [
+                Some("eel"),
+                Some("eel"),
+                Some("dog"),
+                Some("cat"),
+                Some("cat"),
+                None,
+            ],
+        ] {
+            let names = Column::from(Series::new("t".into(), &labels));
+            let categorical = names
+                .cast(&DataType::from_categories(Categories::global()))
+                .unwrap();
+            for target in [names, categorical] {
+                let scores = FClassif.score(&features, &target).unwrap();
+                for ((name, got), (_, want)) in scores.iter().zip(&expected) {
+                    assert_relative_eq!(*got, *want, max_relative = 1e-12);
+                    assert!(name == "a" || name == "b");
+                }
+            }
+        }
+        let names = Column::from(Series::new("t".into(), &["x", "y", "x", "y", "x", "y"]));
+        assert!(matches!(
+            FRegression.score(&features, &names),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]
