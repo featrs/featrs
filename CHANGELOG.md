@@ -99,6 +99,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SelectKBest` ranks a `NaN` score after every number, `-inf` included,
   as `SelectPercentile` does. It used to rank `NaN` first and select that
   column over every finite score (#226).
+- `AutoPipeline` encodes a target-encoded column that is never present on a
+  row with a target as the target prior, as an unseen category is. It used to
+  pass that column through as `String`, so the output was not all numeric
+  (#644).
 - `Winsorizer` clips at the exact data point when a quantile falls on one.
   Going through a percentage turned `quantiles(0.29, 0.57)` on `0..=100` into
   `28.999999999999996` and `56.99999999999999` (#654).
