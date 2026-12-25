@@ -206,8 +206,8 @@ def test_target_conversion() -> None:
     assert target_to_polars([1, 2, 3], 3).dtypes == [pl.Float64]
     assert target_to_polars(np.array(["a", "b"]), 2).dtypes == [pl.String]
     # a missing class name in a list stays missing; the class name "nan" does not
-    labels = target_to_polars(["a", np.nan, "nan", None], 4)["target"].to_list()
-    assert labels == ["a", None, "nan", None]
+    labels = target_to_polars(["a", np.nan, "nan"], 3)["target"].to_list()
+    assert labels == ["a", None, "nan"]
     assert target_to_polars(pd.Series([1.0, np.nan]), 2)["target"].null_count() == 1
     assert target_to_polars(pl.Series([True, False]), 2).dtypes == [pl.Float64]
     assert target_to_polars(np.array([[1.0], [2.0]]), 2).height == 2

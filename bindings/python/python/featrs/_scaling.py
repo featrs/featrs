@@ -49,8 +49,7 @@ class StandardScaler(InverseTransformMixin, FeatrsTransformer):
         ``with_std=True``).
     var_ : ndarray of shape (n_features_in_,) or None
         Population variance of each feature, or ``None`` when
-        ``with_std=False`` (scikit-learn also reports it with
-        ``with_mean=True``).
+        ``with_std=False``.
     scale_ : ndarray of shape (n_features_in_,) or None
         Standard deviation of each feature, or ``None`` when
         ``with_std=False``.

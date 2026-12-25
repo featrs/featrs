@@ -535,11 +535,13 @@ impl FeatureNamesOut for AutoTypeDetector {
                     .into(),
             )
         })?;
+        let input: std::collections::HashSet<&str> =
+            input_columns.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         for (name, ctype) in types {
             match ctype {
                 ColumnType::Numeric => {
-                    if !input_columns.contains(name) {
+                    if !input.contains(name.as_str()) {
                         return Err(Error::InvalidInput(format!(
                             "AutoTypeDetector.feature_names_out: input column '{name}' not found."
                         )));
@@ -547,7 +549,7 @@ impl FeatureNamesOut for AutoTypeDetector {
                     out.push(name.clone());
                 }
                 ColumnType::Categorical | ColumnType::HighCardinality => {
-                    if !input_columns.contains(name) {
+                    if !input.contains(name.as_str()) {
                         return Err(Error::InvalidInput(format!(
                             "AutoTypeDetector.feature_names_out: input column '{name}' not found."
                         )));
