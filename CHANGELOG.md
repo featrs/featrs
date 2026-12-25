@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MutualInformationSelector` with `MITask::Classification` accept `String` and
   `Categorical` class names as the target, scored as class indices. Regression
   targets must still be `Float64` (#692).
+- Fitted statistics of the scalers: `StandardScaler::mean` and `std`,
+  `MinMaxScaler::data_min_max` and `fitted_feature_range`,
+  `RobustScaler::center` and `scale`, and `MaxAbsScaler::max_abs`. The
+  Python scalers expose them as scikit-learn's fitted attributes (`mean_`,
+  `var_`, `scale_`, `data_min_`, `data_max_`, `data_range_`, `min_`,
+  `center_`, `max_abs_`), in input order (part of #688).
 - Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
   fitted state of every leaf transformer. The `Auto*` transformers, pipeline
   and automation types, and an in-progress `FitPartial` batch fit are not
