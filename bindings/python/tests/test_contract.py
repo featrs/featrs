@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import pickle
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -153,6 +154,36 @@ def test_set_output(case: Case) -> None:
     assert isinstance(est.set_output(transform="default").transform(case.X), pl.DataFrame)
     with pytest.raises(ValueError, match="transform must be one of"):
         est.set_output(transform="arrow")
+
+
+def test_global_transform_output_applies_without_set_output() -> None:
+    import sklearn
+
+    X = pl.DataFrame({"a": [1.0, 2.0, 3.0]})
+    est = featrs.StandardScaler().fit(X)
+    with sklearn.config_context(transform_output="pandas"):
+        assert isinstance(est.transform(X), pd.DataFrame)
+        assert isinstance(est.set_output(transform="polars").transform(X), pl.DataFrame)
+    with sklearn.config_context(transform_output="default"):
+        assert isinstance(featrs.StandardScaler().fit(X).transform(X), pl.DataFrame)
+
+
+def test_partly_imported_sklearn_keeps_the_input_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    X = pl.DataFrame({"a": [1.0, 2.0, 3.0]})
+    est = featrs.StandardScaler().fit(X)
+    monkeypatch.setitem(sys.modules, "sklearn", types.ModuleType("sklearn"))
+    assert isinstance(est.transform(X), pl.DataFrame)
+
+
+def test_integer_code_encoders_do_not_claim_to_preserve_float64() -> None:
+    for cls in [featrs.OrdinalEncoder, featrs.CountEncoder, featrs.BinaryEncoder]:
+        assert cls().__sklearn_tags__().transformer_tags.preserves_dtype == []
+    tags = featrs.StandardScaler().__sklearn_tags__()
+    assert tags.transformer_tags.preserves_dtype == ["float64"]
 
 
 def test_numpy_input(case: Case) -> None:

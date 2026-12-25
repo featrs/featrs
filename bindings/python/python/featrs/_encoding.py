@@ -184,6 +184,7 @@ class OrdinalEncoder(_StringEncoder):
     """
 
     _native_name = "OrdinalEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self, *, handle_unknown: HandleUnknown = "error") -> None:
         self.handle_unknown = handle_unknown
@@ -202,6 +203,7 @@ class CountEncoder(_StringEncoder):
     """
 
     _native_name = "CountEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self) -> None:
         pass
@@ -244,6 +246,7 @@ class BinaryEncoder(_StringEncoder):
     """
 
     _native_name = "BinaryEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self) -> None:
         pass
@@ -339,7 +342,8 @@ class LeaveOneOutEncoder(SupervisedMixin, _StringEncoder):
         """Encode new data with the full-sample per-category target means.
 
         Categories not seen during ``fit`` encode as the global target mean;
-        nulls stay null. Returns the same container type as ``X``.
+        nulls stay null. Returns the same container type as ``X``, unless
+        another was chosen as for :meth:`transform`.
         """
         core = self._check_fitted()
         df, container = self._input(X, reset=False)

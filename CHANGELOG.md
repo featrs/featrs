@@ -130,6 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ExponentiallyWeightedMovingAverage` return `null` instead of `±inf` for a
   result beyond the `f64` range from finite input, such as the rolling sum of
   `[f64::MAX, f64::MAX]`. Later representable results are kept (#556).
+- Python: without `set_output`, `transform` follows scikit-learn's global
+  `transform_output` config when scikit-learn is imported. `OrdinalEncoder`,
+  `CountEncoder` and `BinaryEncoder` no longer claim to preserve `float64` in
+  `__sklearn_tags__` (#689).
 - `Winsorizer` clips at the exact data point when a quantile falls on one.
   Going through a percentage turned `quantiles(0.29, 0.57)` on `0..=100` into
   `28.999999999999996` and `56.99999999999999` (#654).
