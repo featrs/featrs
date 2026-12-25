@@ -435,13 +435,20 @@ fn auto_type_detector() {
     );
     assert_layout(
         &out,
-        &["few_u", "few_v", "num", "hashed_0", "hashed_1", "digits"],
+        &[
+            "few_u",
+            "few_v",
+            "num",
+            "many_hashed_0",
+            "many_hashed_1",
+            "digits",
+        ],
         4,
     );
     assert_floats(&out, "few_u", &[1.0, 0.0, 0.0, 1.0].map(Some));
     assert_floats(&out, "few_v", &[0.0, 1.0, 0.0, 0.0].map(Some));
     assert_unchanged(&out, &df, &["num", "digits"]);
-    assert_one_signed_bucket_per_value(&out, 2, &[true, true, true, false]);
+    assert_one_signed_bucket_per_value(&out, "many_", 2, &[true, true, true, false]);
 }
 
 #[test]
@@ -666,11 +673,16 @@ fn expanding_aggregator() {
 /// Every non-null value lands in exactly one bucket with weight `1` or `-1`,
 /// and a null leaves its row empty.
 #[track_caller]
-fn assert_one_signed_bucket_per_value(out: &DataFrame, buckets: usize, present: &[bool]) {
+fn assert_one_signed_bucket_per_value(
+    out: &DataFrame,
+    prefix: &str,
+    buckets: usize,
+    present: &[bool],
+) {
     for (row, &present) in present.iter().enumerate() {
         let hits: Vec<f64> = (0..buckets)
             .map(|i| {
-                let column = out.column(&format!("hashed_{i}")).unwrap();
+                let column = out.column(&format!("{prefix}hashed_{i}")).unwrap();
                 column.f64().unwrap().get(row).unwrap()
             })
             .filter(|v| *v != 0.0)
@@ -687,7 +699,7 @@ fn feature_hasher() {
     let names: Vec<String> = (0..8).map(|i| format!("hashed_{i}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     assert_layout(&out, &names, 6);
-    assert_one_signed_bucket_per_value(&out, 8, &[true, true, true, false, true, true]);
+    assert_one_signed_bucket_per_value(&out, "", 8, &[true, true, true, false, true, true]);
     // Rows 0, 2 and 5 all hold "a".
     assert_eq!(out.get(0), out.get(2));
     assert_eq!(out.get(0), out.get(5));
@@ -695,7 +707,7 @@ fn feature_hasher() {
     // No vocabulary: an unseen value hashes too, and "a" keeps its bucket.
     let fresh = frame(vec![strings("cat", &[Some("new"), Some("a"), None])]);
     let hashed = hasher.transform(fresh).unwrap();
-    assert_one_signed_bucket_per_value(&hashed, 8, &[true, true, false]);
+    assert_one_signed_bucket_per_value(&hashed, "", 8, &[true, true, false]);
     assert_eq!(hashed.get(1), out.get(0));
 }
 

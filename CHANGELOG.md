@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a product with powers as `a^2_b_inter`. Products of distinct columns keep
   their `a_b_inter` names. `degree >= 3` without `interaction_only` now works,
   in Rust and Python, instead of failing on colliding names (#691).
+- `AutoTypeDetector` names a hashed column's outputs after it:
+  `<column>_hashed_0` (was `hashed_0`), as one-hot outputs are
+  `<column>_<value>`. Two high-cardinality columns used to emit the same
+  `hashed_*` names, so `transform` always failed on them (#260).
 - `SelectKBest`, `SelectPercentile` and `MutualInformationSelector` emit
   the selected columns in input order instead of highest score first, so
   `transform` matches `get_support()` and `get_feature_names_out()` as in
@@ -108,6 +112,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transform_batches` transforms every batch when a `CachedPipeline` is
   involved, directly or inside another pipeline type. Batches with the same
   schema and row count used to return the first batch's output (#646).
+- `AutoTypeDetector.fit` rejects a plan whose generated names collide with
+  another output, such as a one-hot `cat_a` next to an input column `cat_a`.
+  It used to fit and then fail every `transform` with polars'
+  duplicate-column error (#260).
 - `Winsorizer` clips at the exact data point when a quantile falls on one.
   Going through a percentage turned `quantiles(0.29, 0.57)` on `0..=100` into
   `28.999999999999996` and `56.99999999999999` (#654).
