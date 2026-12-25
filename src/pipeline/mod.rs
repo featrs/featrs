@@ -292,7 +292,14 @@ impl Pipeline {
                 let out = transformer.transform(x_curr).map_err(|e| {
                     wrap_step_error_for(fit_label, e, i, name, "intermediate transform")
                 })?;
-                ensure_step_output(in_rows, &out, i, name, "intermediate transform")?;
+                ensure_step_output_for(
+                    fit_label,
+                    in_rows,
+                    &out,
+                    i,
+                    name,
+                    "intermediate transform",
+                )?;
                 on_step_output(&out);
                 x_curr = out;
             }
@@ -304,7 +311,7 @@ impl Pipeline {
             let out = transformer
                 .transform(x_curr)
                 .map_err(|e| wrap_step_error_for(transform_label, e, last, name, "transform"))?;
-            ensure_step_output(in_rows, &out, last, name, "transform")?;
+            ensure_step_output_for(transform_label, in_rows, &out, last, name, "transform")?;
             on_step_output(&out);
             x_curr = out;
         }
