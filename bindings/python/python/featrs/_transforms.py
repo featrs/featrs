@@ -13,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ._base import FeatrsTransformer, InverseTransformMixin
+from ._scaling import _by_input
 
 __all__ = [
     "AutoScaler",
@@ -112,6 +113,12 @@ class PowerTransformer(InverseTransformMixin, FeatrsTransformer):
     standardize : bool, default=True
         Standardize the transformed output (population standard deviation).
 
+    Attributes
+    ----------
+    lambdas_ : ndarray of shape (n_features_in_,)
+        The fitted ``lambda`` of each input column, in input order. ``NaN``
+        for a column that is not ``Float64``.
+
     Notes
     -----
     scikit-learn maximizes the same log-likelihood with Brent's method and an
@@ -128,6 +135,12 @@ class PowerTransformer(InverseTransformMixin, FeatrsTransformer):
     def __init__(self, *, method: str = "yeo-johnson", standardize: bool = True) -> None:
         self.method = method
         self.standardize = standardize
+
+    @property
+    def lambdas_(self) -> npt.NDArray[np.float64]:
+        """The fitted ``lambda`` of each input column, in input order."""
+        core: Any = self._check_fitted()
+        return _by_input(self, core.lambdas())
 
 
 class QuantileTransformer(InverseTransformMixin, FeatrsTransformer):
@@ -146,6 +159,12 @@ class QuantileTransformer(InverseTransformMixin, FeatrsTransformer):
         Number of quantiles of the reference grid (at least 1).
     output_distribution : {"uniform", "normal"}, default="uniform"
         Target distribution of the transformed data.
+
+    Attributes
+    ----------
+    quantiles_ : ndarray of shape (min(n_quantiles, n_samples), n_features_in_)
+        The fitted quantiles of each input column, one column per input
+        column in input order. ``NaN`` for a column that is not ``Float64``.
 
     Notes
     -----
@@ -168,6 +187,18 @@ class QuantileTransformer(InverseTransformMixin, FeatrsTransformer):
     def __init__(self, *, n_quantiles: int = 1000, output_distribution: str = "uniform") -> None:
         self.n_quantiles = n_quantiles
         self.output_distribution = output_distribution
+
+    @property
+    def quantiles_(self) -> npt.NDArray[np.float64]:
+        """The fitted quantiles, one column per input column."""
+        core: Any = self._check_fitted()
+        by_name: dict[str, list[float]] = dict(core.quantiles())
+        n_quantiles = len(next(iter(by_name.values())))
+        out = np.full((n_quantiles, len(self._input_names)), np.nan)
+        for i, name in enumerate(self._input_names):
+            if name in by_name:
+                out[:, i] = by_name[name]
+        return out
 
 
 class Normalizer(FeatrsTransformer):

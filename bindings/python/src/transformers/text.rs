@@ -128,6 +128,11 @@ native_transformer! {
             }
             Ok(v)
         }
+
+        /// The learned terms in output order, or `None` before fit.
+        fn vocabulary(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.vocabulary().map(<[String]>::to_vec))
+        }
     }
 }
 
@@ -184,6 +189,11 @@ native_transformer! {
                 v = v.max_ngram_work(budget("max_ngram_work", n)?);
             }
             Ok(v)
+        }
+
+        /// The learned terms in output order, or `None` before fit.
+        fn vocabulary(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.vocabulary().map(<[String]>::to_vec))
         }
     }
 }
@@ -270,6 +280,16 @@ native_transformer! {
                 v = v.max_ngram_work(budget("max_ngram_work", n)?);
             }
             Ok(v)
+        }
+
+        /// The learned terms in output order, or `None` before fit.
+        fn vocabulary(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.vocabulary().map(<[String]>::to_vec))
+        }
+
+        /// The inverse document frequency of each term, or `None` before fit.
+        fn idf(&self, py: Python<'_>) -> PyResult<Option<Vec<f64>>> {
+            crate::native::with(py, &self.inner, |t| t.idf().map(<[f64]>::to_vec))
         }
     }
 }

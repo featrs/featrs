@@ -119,6 +119,35 @@ def test_power_parity_with_sklearn(method, standardize, positive, mixed) -> None
     )
 
 
+@pytest.mark.parametrize("method", ["yeo-johnson", "box-cox"])
+def test_power_lambdas_match_sklearn(method, positive) -> None:
+    ours = featrs.PowerTransformer(method=method).fit(positive)
+    theirs = skp.PowerTransformer(method=method).fit(positive)
+    np.testing.assert_allclose(ours.lambdas_, theirs.lambdas_, atol=1e-5)
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(ours)).lambdas_, ours.lambdas_)
+
+
+def test_lambdas_and_quantiles_are_nan_for_columns_not_transformed() -> None:
+    df = pl.DataFrame({"k": [1, 2, 3], "a": [1.0, 2.0, 4.0]})
+    lambdas = featrs.PowerTransformer().fit(df).lambdas_
+    np.testing.assert_array_equal(np.isnan(lambdas), [True, False])
+    quantiles = featrs.QuantileTransformer().fit(df).quantiles_
+    np.testing.assert_array_equal(
+        quantiles, np.array([[np.nan, 1.0], [np.nan, 2.0], [np.nan, 4.0]])
+    )
+
+
+@pytest.mark.parametrize(
+    ("cls", "attribute"),
+    [(featrs.PowerTransformer, "lambdas_"), (featrs.QuantileTransformer, "quantiles_")],
+)
+def test_transform_fitted_attributes_need_fit(cls, attribute) -> None:
+    est = cls()
+    assert not hasattr(est, attribute)
+    with pytest.raises(NotFittedError):
+        getattr(est, attribute)
+
+
 def test_power_box_cox_rejects_non_positive() -> None:
     est = featrs.PowerTransformer(method="box-cox")
     with pytest.raises(InvalidInputError, match="strictly positive"):
@@ -203,6 +232,8 @@ def test_quantile_grid_is_linear_percentiles(mixed) -> None:
     n = 11
     est = featrs.QuantileTransformer(n_quantiles=n).fit(mixed)
     grid = np.percentile(mixed, np.linspace(0, 100, n), axis=0)
+    np.testing.assert_allclose(est.quantiles_, grid, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(est)).quantiles_, est.quantiles_)
     np.testing.assert_allclose(
         est.transform(grid), np.tile(np.linspace(0, 1, n)[:, None], 3), atol=1e-12
     )

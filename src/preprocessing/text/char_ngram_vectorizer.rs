@@ -278,6 +278,11 @@ impl CharacterNGramVectorizer {
         self
     }
 
+    /// The learned terms in output-column order, or `None` before `fit`.
+    pub fn vocabulary(&self) -> Option<&[String]> {
+        self.fitted.then_some(self.terms.as_slice())
+    }
+
     /// Discard the learned vocabulary.
     ///
     /// Every configuration change invalidates the vocabulary it was learned
@@ -773,6 +778,16 @@ impl FeatureNamesOut for CharacterNGramVectorizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn char_ngram_vectorizer_reports_its_fitted_vocabulary() {
+        let mut v = CharacterNGramVectorizer::new()
+            .column("text")
+            .ngram_range(1, 1);
+        assert!(v.vocabulary().is_none());
+        v.fit(make_df(&["b a", "b"])).unwrap();
+        assert_eq!(v.vocabulary().unwrap(), ["b", " ", "a"]);
+    }
 
     fn make_df(docs: &[&str]) -> DataFrame {
         let col = Column::from(Series::new("text".into(), docs));
