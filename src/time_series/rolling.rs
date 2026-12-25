@@ -10,7 +10,7 @@ use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::DEFAULT_MAX_ROLLING_WORK;
 use polars::prelude::*;
 
-use super::{OutputNamePlanner, column_names, ensure_new_column};
+use super::{OutputNamePlanner, column_names, ensure_new_column, null_unrepresentable};
 
 /// Rolling window function to apply.
 #[derive(Clone, Copy)]
@@ -368,7 +368,7 @@ impl Transform<DataFrame> for RollingAggregator {
             return Err(Error::NotFitted("RollingAggregator".into()));
         }
         let mut budget = self.reserve_work(&x)?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for col in &self.columns {
             let s = Self::source(&out, col)?.as_materialized_series();
@@ -382,6 +382,8 @@ impl Transform<DataFrame> for RollingAggregator {
             let rolled_name = format!("{}_{}_{}", col, fn_name, self.window_size);
             ensure_new_column(&out, &rolled_name, "RollingAggregator")?;
             let rolled = self.rolling_series(s, &mut budget)?;
+            let rolled =
+                null_unrepresentable(s, rolled, Some(self.window_size), "RollingAggregator")?;
             out.with_column(rolled.with_name(rolled_name.as_str().into()).into())
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
@@ -737,9 +739,7 @@ mod tests {
         };
         // The residual survives a full window; the plain sum rounds it away.
         assert_eq!(sum(&[Some(1e16), Some(1.0), Some(-1e16)], 3), Some(1.0));
-        // An exact total above f64::MAX is a genuine infinity, not a clamped value.
         let max = f64::MAX;
-        assert_eq!(sum(&[Some(max), Some(max)], 2), Some(f64::INFINITY));
         // The rescaling path recovers the finite total of a cancelling window.
         assert_eq!(sum(&[Some(max), Some(max), Some(-max)], 3), Some(max));
         // Non-finite inputs still propagate as a plain sum would.
@@ -753,6 +753,31 @@ mod tests {
                 .is_nan()
         );
         assert!(sum(&[Some(f64::NAN), Some(1.0)], 2).unwrap().is_nan());
+    }
+
+    #[test]
+    fn test_rolling_sum_beyond_the_f64_range_is_null() {
+        // Issue #556: an exact total above f64::MAX is null, not inf, while
+        // infinity in the window is carried through.
+        let sums = |values: &[f64]| {
+            let frame = df!("x" => values).unwrap();
+            let mut aggregator = RollingAggregator::new(&["x"], 2, RollingFn::Sum);
+            aggregator.fit(frame.clone()).unwrap();
+            let output = aggregator.transform(frame).unwrap();
+            output
+                .column("x_sum_2")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+        let max = f64::MAX;
+        assert_eq!(sums(&[1.0, max, max]), vec![None, Some(max), None]);
+        assert_eq!(
+            sums(&[f64::INFINITY, 1.0, max, max]),
+            vec![None, Some(f64::INFINITY), Some(max), None]
+        );
     }
 
     #[test]

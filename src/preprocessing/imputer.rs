@@ -465,7 +465,7 @@ impl Fit<DataFrame> for SimpleImputer {
                     compensated_mean(&all_vals)
                 }
                 Strategy::Median => {
-                    let mut sorted = all_vals.clone();
+                    let mut sorted = all_vals;
                     sorted.sort_by(|a, b| a.total_cmp(b));
                     if sorted.is_empty() {
                         return Err(self.all_missing_error(&name, "median"));
@@ -1127,7 +1127,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut imp = SimpleImputer::mean();
-        let fit_result = imp.fit(df.clone());
+        let fit_result = imp.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-null or all-NaN column with Mean must error"

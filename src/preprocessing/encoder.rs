@@ -2771,7 +2771,7 @@ mod tests {
         for out in [
             ordinal.transform(df.clone()).unwrap(),
             count.transform(df.clone()).unwrap(),
-            frequency.transform(df.clone()).unwrap(),
+            frequency.transform(df).unwrap(),
         ] {
             assert_eq!(out.get_column_names(), ["a", "b"]);
             assert_eq!(out.column("a").unwrap().null_count(), 3);

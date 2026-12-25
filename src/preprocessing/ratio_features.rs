@@ -325,7 +325,7 @@ impl Transform<DataFrame> for RatioFeatures {
             ));
         }
 
-        let mut out = x.clone();
+        let mut out = x;
         let who = "RatioFeatures";
 
         // Verify every fitted column exists up front, so the n < 2
@@ -1004,7 +1004,7 @@ mod tests {
         let df = DataFrame::new(3, vec![a]).unwrap();
 
         let mut rf = RatioFeatures::new().columns(&["a"]);
-        rf.fit(df.clone()).unwrap();
+        rf.fit(df).unwrap();
 
         let other = Column::from(Series::new("b".into(), &[4.0_f64, 5.0, 6.0]));
         let other_df = DataFrame::new(3, vec![other]).unwrap();

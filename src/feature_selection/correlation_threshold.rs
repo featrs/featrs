@@ -486,7 +486,7 @@ mod tests {
         // At 1.0, corr 1.0 >= 1.0 still removed (perfect correlation).
         let mut exact = CorrelationThreshold::new().threshold(1.0);
         exact.fit(df.clone()).unwrap();
-        assert_eq!(exact.transform(df.clone()).unwrap().width(), 1);
+        assert_eq!(exact.transform(df).unwrap().width(), 1);
     }
 
     #[test]

@@ -674,7 +674,7 @@ impl AutoPipeline {
         // Duplicate removal is probed on the post-constant frame so the plan
         // names the columns that actually reach the encoder.
         let mut deduplicated = false;
-        let mut planned_names = survivors_after_constant.clone();
+        let mut planned_names = survivors_after_constant;
         if config.remove_duplicates {
             let mut remover = DuplicateColumnRemover::new();
             remover.fit(after_constant.clone())?;
@@ -723,7 +723,7 @@ impl AutoPipeline {
             .cat_threshold(config.cat_threshold)
             .hash_buckets(1)
             .max_output_cells(usize::MAX);
-        detector.fit(detection_frame)?;
+        detector.detect(&detection_frame)?;
         let detected: HashMap<String, ColumnType> = detector
             .column_types()
             .unwrap_or(&[])
@@ -1275,8 +1275,28 @@ impl Transform<DataFrame> for TargetEncoderStep {
         ensure_fitted(self.fitted, "TargetEncoderStep")?;
         let subset = select_columns(&x, &self.columns, "TargetEncoderStep.transform")?;
         let encoded = self.encoder.transform(subset)?;
+        let mut columns: Vec<Column> = encoded.columns().to_vec();
+        // The encoder skips a column with no row where both it and the target
+        // are present, and passes it through as String (#644). It holds no
+        // target information, so every category gets the prior, as an unseen
+        // category does.
+        let fitted = self.encoder.fitted_columns();
+        if let Some(prior) = self.encoder.global_mean() {
+            let skipped = columns
+                .iter_mut()
+                .filter(|column| !fitted.iter().any(|name| name == column.name()));
+            for column in skipped {
+                let values: Float64Chunked = column
+                    .str()
+                    .map_err(|e| Error::Computation(e.to_string()))?
+                    .iter()
+                    .map(|value| value.map(|_| prior))
+                    .collect();
+                *column = values.with_name(column.name().clone()).into_column();
+            }
+        }
         let mut out = x;
-        for column in encoded.columns() {
+        for column in &columns {
             let name = column.name().to_string();
             out.replace(name.as_str(), column.clone())
                 .map_err(|error| {
@@ -1784,7 +1804,7 @@ mod tests {
             f64_column("b", &[4.0, 5.0, 6.0]),
         ]);
         let mut auto = AutoPipeline::new(AutoPipelineConfig::default());
-        auto.fit(x.clone()).unwrap();
+        auto.fit(x).unwrap();
 
         let missing = frame(vec![f64_column("a", &[1.0, 2.0, 3.0])]);
         assert!(matches!(
@@ -1856,7 +1876,7 @@ mod tests {
             f64_column("b", &[4.0, 5.0, 6.0, 7.0]),
         ]);
         let mut auto = AutoPipeline::new(AutoPipelineConfig::default().target("y"));
-        auto.fit(x.clone()).unwrap();
+        auto.fit(x).unwrap();
 
         // The target may sit anywhere, or be absent: only feature order counts.
         let moved_target = frame(vec![
@@ -2129,7 +2149,7 @@ mod tests {
         let first = frame(vec![f64_column("a", &[1.0, 2.0, 3.0])]);
         let mut auto =
             AutoPipeline::new(AutoPipelineConfig::default().scaler(AutoScalerConfig::default()));
-        auto.fit(first.clone()).unwrap();
+        auto.fit(first).unwrap();
         assert_eq!(
             auto.prepared_pipeline().unwrap().steps()[0].0,
             "column_transformers"
@@ -2227,6 +2247,35 @@ mod tests {
             out.column("city_a").unwrap().f64().unwrap().get(1),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn target_encoded_column_without_a_target_row_gets_the_prior() {
+        // `bad` is never present on a row with a target (#644).
+        let x = frame(vec![
+            str_column("good", &["a", "b", "c", "d"]),
+            Column::from(Series::new(
+                "bad".into(),
+                &[None, None, Some("p"), Some("q")],
+            )),
+            Column::from(Series::new("y".into(), &[Some(0i32), Some(1), None, None])),
+        ]);
+        let mut auto =
+            AutoPipeline::new(AutoPipelineConfig::default().target("y").cat_threshold(2));
+        auto.fit(x.clone()).unwrap();
+
+        let out = auto.transform(x).unwrap();
+
+        for name in ["good", "bad"] {
+            assert_eq!(
+                out.column(name).unwrap().dtype(),
+                &DataType::Float64,
+                "{name}"
+            );
+        }
+        let bad: Vec<Option<f64>> = out.column("bad").unwrap().f64().unwrap().iter().collect();
+        // 0.5 is the mean of the two usable targets; null stays null.
+        assert_eq!(bad, [None, None, Some(0.5), Some(0.5)]);
     }
 
     #[test]

@@ -253,7 +253,8 @@ class SelectKBest(SupervisedMixin, _ScoresMixin, _SelectorMixin, FeatrsTransform
       dropped from the output.
     * ``k`` larger than the number of features keeps all of them instead of
       raising.
-    * ``y`` must be numeric (class labels as numbers for ``f_classif``).
+    * ``y`` must be numeric for ``f_regression``; ``f_classif`` also accepts
+      class names (strings or categories).
     * Rows with a missing feature or target value are excluded per feature
       instead of raising. A feature that separates the classes perfectly
       scores ``inf``, as in scikit-learn; a constant feature scores ``0``
@@ -359,7 +360,9 @@ class MutualInformationSelector(SupervisedMixin, _ScoresMixin, _SelectorMixin, F
     * Among equal scores at the cut-off, the feature whose name sorts first
       is kept.
     * Rows with a missing or non-finite feature or target are excluded per
-      feature instead of raising. ``y`` must be numeric.
+      feature instead of raising. ``y`` must be numeric for
+      ``task="regression"``; ``task="classification"`` also accepts class
+      names (strings or categories).
     * The estimator is brute force: ``O(rows^2 * features)``.
     """
 

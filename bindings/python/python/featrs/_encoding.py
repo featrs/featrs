@@ -12,6 +12,7 @@ numbers is encoded by the text of each number.
 from __future__ import annotations
 
 import numbers
+import warnings
 from collections.abc import Sequence
 from typing import Any, ClassVar, Literal
 
@@ -184,6 +185,7 @@ class OrdinalEncoder(_StringEncoder):
     """
 
     _native_name = "OrdinalEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self, *, handle_unknown: HandleUnknown = "error") -> None:
         self.handle_unknown = handle_unknown
@@ -202,6 +204,7 @@ class CountEncoder(_StringEncoder):
     """
 
     _native_name = "CountEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self) -> None:
         pass
@@ -244,6 +247,7 @@ class BinaryEncoder(_StringEncoder):
     """
 
     _native_name = "BinaryEncoder"
+    _preserves_dtype: ClassVar[list[str]] = []
 
     def __init__(self) -> None:
         pass
@@ -279,8 +283,8 @@ class TargetEncoder(SupervisedMixin, _StringEncoder):
       training rows with the full-data statistics, exactly as ``transform``
       does, so ``fit_transform(X, y)`` equals ``fit(X, y).transform(X)`` and
       exposes the target in the training features. Fit on a training split
-      and apply ``transform`` to held-out data, or use
-      :class:`LeaveOneOutEncoder` for leakage-free training encodings.
+      and apply ``transform`` to held-out data, or use the ``fit_transform``
+      of :class:`LeaveOneOutEncoder` for leakage-free training encodings.
     * ``smooth`` is a number only (no ``"auto"``), default ``1.0``. With a
       numeric ``smooth`` the formula above is the one scikit-learn's ``fit``
       (and hence its ``transform``) uses for a continuous target.
@@ -299,9 +303,9 @@ class TargetEncoder(SupervisedMixin, _StringEncoder):
 class LeaveOneOutEncoder(SupervisedMixin, _StringEncoder):
     """Replace each category by the target mean of the *other* rows with it.
 
-    Fitting stores the training frame. ``transform`` of that exact frame
-    (columns may be reordered) returns, for every row and ``String`` column,
-    the mean target of the other training rows of the same category::
+    ``fit_transform(X, y)`` encodes the training rows: for every row and
+    ``String`` column, the mean target of the other training rows of the same
+    category::
 
         (category_sum - y_i + alpha * prior_i) / (category_n - 1 + alpha)
 
@@ -310,11 +314,10 @@ class LeaveOneOutEncoder(SupervisedMixin, _StringEncoder):
     seen once encodes as its prior. Encoded columns keep their names and
     positions and become ``Float64``; nulls stay null.
 
-    ``transform`` of **any other frame** (a row subset, new rows) raises
-    :class:`~featrs.exceptions.InvalidInputError`, because the leave-one-out
-    encoding is only defined for training rows. Encode new data with
-    :meth:`transform_unseen`, which uses the full-sample smoothed category
-    means and encodes unseen categories as the global target mean.
+    ``transform(X)`` encodes any frame with the full-sample smoothed category
+    means, ``(category_sum + alpha * global_mean) / (category_n + alpha)``,
+    and encodes unseen categories as the global target mean, so the encoder
+    can sit in a scikit-learn ``Pipeline`` that predicts on new data.
 
     Parameters
     ----------
@@ -324,10 +327,10 @@ class LeaveOneOutEncoder(SupervisedMixin, _StringEncoder):
 
     Notes
     -----
-    scikit-learn has no leave-one-out encoder. Because ``transform`` only
-    accepts the training frame, this encoder cannot sit in front of a model
-    inside a scikit-learn ``Pipeline`` that is used to predict on new data;
-    call :meth:`transform_unseen` explicitly for that.
+    scikit-learn has no leave-one-out encoder. As with its
+    :class:`~sklearn.preprocessing.TargetEncoder`, ``fit_transform(X, y)``
+    differs from ``fit(X, y).transform(X)`` on purpose: only ``fit_transform``
+    leaves each row's own target out of its encoding.
     """
 
     _native_name = "LeaveOneOutEncoder"
@@ -335,18 +338,30 @@ class LeaveOneOutEncoder(SupervisedMixin, _StringEncoder):
     def __init__(self, *, alpha: float = 0.0) -> None:
         self.alpha = alpha
 
-    def transform_unseen(self, X: Any) -> Any:
-        """Encode new data with the full-sample per-category target means.
+    def transform(self, X: Any) -> Any:
+        """Encode ``X`` with the full-sample per-category target means.
 
         Categories not seen during ``fit`` encode as the global target mean;
-        nulls stay null. Returns the same container type as ``X``.
+        nulls stay null. Returns the same container type as ``X``, unless a
+        different one was requested with :meth:`set_output` or, when it was not
+        called, with scikit-learn's global ``transform_output``.
         """
         core = self._check_fitted()
         df, container = self._input(X, reset=False)
         # The native method is specific to this class, so it is not part of
         # the NativeTransformer protocol.
         native: Any = core
-        return self._output(native.transform_unseen(df), container)
+        return self._output(native.transform_unseen(df), container, df)
+
+    def transform_unseen(self, X: Any) -> Any:
+        """Deprecated alias of :meth:`transform`."""
+        warnings.warn(
+            "LeaveOneOutEncoder.transform_unseen is deprecated and will be removed; "
+            "use transform, which now encodes any frame.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return self.transform(X)
 
 
 class FeatureHasher(_ColumnSelection):

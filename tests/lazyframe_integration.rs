@@ -267,7 +267,7 @@ fn fit_lazy_equals_fit() {
         .collect()
         .unwrap();
     let b = minmax_lazy
-        .transform_lazy(df.clone().lazy())
+        .transform_lazy(df.lazy())
         .unwrap()
         .collect()
         .unwrap();
@@ -465,11 +465,7 @@ fn log_and_binarizer_literal_pattern_names_match_eager() {
         let mut bin = Binarizer::new(2.0);
         bin.fit(df.clone()).unwrap();
         let eager = bin.transform(df.clone()).unwrap();
-        let lazy = bin
-            .transform_lazy(df.clone().lazy())
-            .unwrap()
-            .collect()
-            .unwrap();
+        let lazy = bin.transform_lazy(df.lazy()).unwrap().collect().unwrap();
         assert!(lazy.equals_missing(&eager), "binarizer: {lazy} vs {eager}");
     }
 }

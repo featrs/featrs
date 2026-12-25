@@ -349,7 +349,7 @@ fn quantile_transformer_ranks_are_within_the_rank_tolerance() {
         let want = column(&eager.transform(whole.clone()).unwrap(), "x");
         let mut t = QuantileTransformer::new();
         t.fit_batches(batches(&values, n_batches, order)).unwrap();
-        let got = column(&t.transform(whole.clone()).unwrap(), "x");
+        let got = column(&t.transform(whole).unwrap(), "x");
         let errors: Vec<f64> = got
             .iter()
             .zip(&want)
@@ -380,7 +380,7 @@ fn quantile_transformer_normal_output_and_inverse_follow_the_grid() {
     let mut t = QuantileTransformer::new().output_distribution(OutputDistribution::Normal);
     t.fit_batches(batches(&values, 100, Order::Shuffled))
         .unwrap();
-    let out = t.transform(whole.clone()).unwrap();
+    let out = t.transform(whole).unwrap();
     let z = column(&out, "x");
     assert!(z.iter().all(|v| v.unwrap().is_finite()));
     let back = column(&t.inverse_transform(out).unwrap(), "x");
@@ -470,7 +470,7 @@ fn kbins_uniform_keeps_fits_edge_cases() {
     let mut eager = KBinsDiscretizer::new().encode(EncodeMode::OneHotDropFirst);
     let want = eager.fit(constant.clone()).unwrap_err();
     let mut streamed = KBinsDiscretizer::new().encode(EncodeMode::OneHotDropFirst);
-    streamed.partial_fit(constant.clone()).unwrap();
+    streamed.partial_fit(constant).unwrap();
     let got = streamed.finalize_fit().unwrap_err();
     assert!(matches!(got, Error::InvalidInput(_)), "got: {got}");
     assert!(got.to_string().contains("collapses to a single bin"));
@@ -570,7 +570,7 @@ fn kbins_settings_between_batches() {
     want.fit(whole.clone()).unwrap();
     assert!(same(
         &t.transform(whole.clone()).unwrap(),
-        &want.transform(whole.clone()).unwrap()
+        &want.transform(whole).unwrap()
     ));
 
     // A strategy that needs other statistics drops the batches.
@@ -633,7 +633,7 @@ fn outlier_clipper_zscore_keeps_fits_edge_cases() {
     let mut eager = OutlierClipper::new().method(method);
     eager.fit(frame.clone()).unwrap();
     let mut streamed = OutlierClipper::new().method(method);
-    streamed.fit_batches([frame.clone()]).unwrap();
+    streamed.fit_batches([frame]).unwrap();
     let want = eager.transform(probe.clone()).unwrap();
     let got = streamed.transform(probe.clone()).unwrap();
     for name in ["constant", "offset", "zero"] {
@@ -848,10 +848,7 @@ where
             empty.clone(),
         ])
         .unwrap();
-    assert!(same(
-        &with_empty.transform(probe.clone()).unwrap(),
-        &reference
-    ));
+    assert!(same(&with_empty.transform(probe).unwrap(), &reference));
     // Also an empty batch with no columns at all.
     let mut with_blank = make();
     with_blank.partial_fit(DataFrame::empty()).unwrap();
@@ -875,10 +872,7 @@ where
     let err = t.finalize_fit().unwrap_err();
     assert!(matches!(err, Error::InvalidInput(_)), "got: {err}");
     assert!(err.to_string().contains("no batch with rows"), "got: {err}");
-    assert!(matches!(
-        t.transform(probe.clone()),
-        Err(Error::NotFitted(_))
-    ));
+    assert!(matches!(t.transform(probe), Err(Error::NotFitted(_))));
 }
 
 fn contract_schema_mismatch<T>(make: &impl Fn() -> T)
@@ -919,7 +913,7 @@ where
         assert!(same(&t.transform(probe.clone()).unwrap(), &reference));
     }
     t.finalize_fit().unwrap();
-    assert!(same(&t.transform(probe.clone()).unwrap(), &reference));
+    assert!(same(&t.transform(probe).unwrap(), &reference));
 }
 
 fn contract_first_batch_fixes_columns<T>(make: &impl Fn() -> T)
@@ -940,7 +934,7 @@ where
         t.partial_fit(part.clone()).unwrap();
     }
     t.finalize_fit().unwrap();
-    assert!(same(&t.transform(probe.clone()).unwrap(), &reference));
+    assert!(same(&t.transform(probe).unwrap(), &reference));
 }
 
 fn contract_resume<T>(make: &impl Fn() -> T)
@@ -971,7 +965,7 @@ where
     ));
     t.partial_fit(parts[2].clone()).unwrap();
     t.finalize_fit().unwrap();
-    assert!(same(&t.transform(probe.clone()).unwrap(), &reference));
+    assert!(same(&t.transform(probe).unwrap(), &reference));
 }
 
 fn contract_restart<T>(make: &impl Fn() -> T)
@@ -1006,7 +1000,7 @@ where
     t.fit(parts[2].clone()).unwrap();
     t.partial_fit(parts[2].clone()).unwrap();
     t.finalize_fit().unwrap();
-    assert!(same(&t.transform(probe.clone()).unwrap(), &only_last));
+    assert!(same(&t.transform(probe).unwrap(), &only_last));
 }
 
 fn contract_single_batch<T>(make: &impl Fn() -> T, exact_single_batch: bool)
@@ -1020,7 +1014,7 @@ where
     // One batch is `fit`: exactly where no quantile is estimated.
     let mut eager = make();
     eager.fit(parts[2].clone()).unwrap();
-    let want = eager.transform(probe.clone()).unwrap();
+    let want = eager.transform(probe).unwrap();
     if exact_single_batch {
         assert!(same(&only_last, &want));
     }
@@ -1217,7 +1211,7 @@ fn settings_are_validated_before_any_batch_is_read() {
     // Quantiles changed between `partial_fit` and `finalize_fit` are checked
     // again, and a valid change applies without losing the batches.
     let mut t = Winsorizer::new();
-    t.partial_fit(batch.clone()).unwrap();
+    t.partial_fit(batch).unwrap();
     let mut t = t.quantiles(0.9, 0.1);
     let err = t.finalize_fit().unwrap_err();
     assert!(err.to_string().contains("invalid quantiles"), "got: {err}");
@@ -1328,7 +1322,7 @@ fn quantile_transformer_grid_size_counts_every_row() {
     let mut eager = QuantileTransformer::new();
     eager.fit(padded.clone()).unwrap();
     let eager_padded = column(&eager.transform(probe.clone()).unwrap(), "x");
-    let got = ranks(vec![padded.clone()]);
+    let got = ranks(vec![padded]);
     let two_points = ranks(vec![bare]);
     assert_eq!(two_points[1], Some(0.25));
     assert_ne!(got[1], two_points[1], "{got:?}");

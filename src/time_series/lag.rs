@@ -133,7 +133,7 @@ impl Transform<DataFrame> for Lagger {
         if !self.fitted {
             return Err(Error::NotFitted("Lagger has not been fitted.".into()));
         }
-        let mut out = x.clone();
+        let mut out = x;
 
         for col in &self.columns {
             let s = out.column(col.as_str()).map_err(|e| {

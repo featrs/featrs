@@ -494,7 +494,8 @@ impl Transform<DataFrame> for ExponentiallyWeightedMovingAverage {
             let computed = self.compute_column(&vals);
             let new_ca: ChunkedArray<Float64Type> = computed.into_iter().collect();
             let name = self.output_name(col);
-            out.with_column(new_ca.into_series().with_name(name.as_str().into()).into())
+            let new_series = super::null_unrepresentable(&s, new_ca.into_series(), None, "EWMA")?;
+            out.with_column(new_series.with_name(name.as_str().into()).into())
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
@@ -836,11 +837,6 @@ mod tests {
             ewm_stat(&[-1.5e308, 1.5e308], 0.5, EWMAStatistic::Std)[1],
             1.5e308,
         );
-        // A variance beyond f64::MAX is infinite, as it must be.
-        assert_eq!(
-            ewm_stat(&[1e200, -1e200], 0.5, EWMAStatistic::Var)[1],
-            Some(f64::INFINITY)
-        );
         // Ordinary input, step by step: var1 = 0.5 * (0 + 0.5 * (4 - 0)^2) = 4,
         // mean1 = 2; var2 = 0.5 * (4 + 0.5 * (6 - 2)^2) = 6.
         let var = ewm_stat(&[0.0, 4.0, 6.0], 0.5, EWMAStatistic::Var);
@@ -852,6 +848,22 @@ mod tests {
         let std = ewm_stat(&[-1.7e308, 1.7e308, 1.7e308, 0.0], 0.5, EWMAStatistic::Std);
         close(std[2], 0.75_f64.sqrt() * 1.7e308);
         close(std[3], 0.4375_f64.sqrt() * 1.7e308);
+    }
+
+    #[test]
+    fn test_variance_beyond_the_f64_range_is_null() {
+        // Issue #556: var = 0.5 * 0.5 * (2e200)^2 = 1e400 cannot be represented.
+        assert_eq!(
+            ewm_stat(&[1e200, -1e200], 0.5, EWMAStatistic::Var),
+            vec![None, None]
+        );
+        assert_eq!(
+            ewm_stat(&[-1e300, 1e300, -1e300], 0.5, EWMAStatistic::Var)[1..],
+            [None, None]
+        );
+        // Infinite input is carried through.
+        let var = ewm_stat(&[1.0, f64::INFINITY], 0.5, EWMAStatistic::Var);
+        assert!(!var[1].unwrap().is_finite());
     }
 
     #[test]
@@ -1137,7 +1149,7 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput(_)));
 
         let mut e2 = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(1.5));
-        let err2 = e2.fit(df.clone()).unwrap_err();
+        let err2 = e2.fit(df).unwrap_err();
         assert!(matches!(err2, Error::InvalidInput(_)));
     }
 

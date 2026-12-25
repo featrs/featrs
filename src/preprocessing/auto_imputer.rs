@@ -710,7 +710,7 @@ mod tests {
         // is skipped even though no NaN is involved.
         let df = frame(vec![f64_col("c", &[Some(1.0), None, Some(3.0), None])], 4);
         let mut imp = AutoImputer::new();
-        imp.fit(df.clone()).unwrap();
+        imp.fit(df).unwrap();
         assert_eq!(imp.chosen_name(), Some("Skipped"));
     }
 
@@ -840,7 +840,7 @@ mod tests {
     fn test_skew_threshold_knob() {
         let df = frame(vec![skewed_col("x")], 6);
         let mut imp = AutoImputer::new().skew_threshold(10.0);
-        imp.fit(df.clone()).unwrap();
+        imp.fit(df).unwrap();
         assert_eq!(imp.chosen_name(), Some("Mean"));
     }
 
@@ -1108,7 +1108,7 @@ mod tests {
             5,
         );
         let mut imp = AutoImputer::new();
-        imp.fit(df.clone()).unwrap();
+        imp.fit(df).unwrap();
         assert_eq!(imp.chosen_name(), Some("Median"));
     }
 

@@ -117,6 +117,29 @@ impl StandardScaler {
         self
     }
 
+    /// The fitted mean of each scaled column, in fit order.
+    ///
+    /// `None` before `fit` and when centering is off ([`with_mean`](Self::with_mean)).
+    pub fn mean(&self) -> Option<Vec<(&str, f64)>> {
+        if !self.with_mean {
+            return None;
+        }
+        let params = self.params.as_ref()?;
+        Some(params.iter().map(|p| (p.name.as_str(), p.mean)).collect())
+    }
+
+    /// The fitted population standard deviation of each scaled column, in
+    /// fit order.
+    ///
+    /// `None` before `fit` and when scaling is off ([`with_std`](Self::with_std)).
+    pub fn std(&self) -> Option<Vec<(&str, f64)>> {
+        if !self.with_std {
+            return None;
+        }
+        let params = self.params.as_ref()?;
+        Some(params.iter().map(|p| (p.name.as_str(), p.std)).collect())
+    }
+
     /// Validate a column's finite-value mean and population variance and
     /// turn them into its fitted parameters. `fit` reads them with Polars
     /// kernels and `finalize_fit` from running statistics, so both apply the
@@ -272,7 +295,7 @@ impl Transform<DataFrame> for StandardScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let mean = p.mean;
@@ -447,7 +470,7 @@ impl InverseTransform<DataFrame> for StandardScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let mean = p.mean;
@@ -661,6 +684,27 @@ impl MinMaxScaler {
         self
     }
 
+    /// The fitted minimum and maximum of each scaled column, in fit order,
+    /// or `None` before `fit`.
+    pub fn data_min_max(&self) -> Option<Vec<(&str, f64, f64)>> {
+        let params = self.params.as_ref()?;
+        Some(
+            params
+                .iter()
+                .map(|p| (p.name.as_str(), p.min, p.max))
+                .collect(),
+        )
+    }
+
+    /// The feature range the fitted parameters map to, or `None` before `fit`.
+    ///
+    /// A range set with [`feature_range`](Self::feature_range) after `fit`
+    /// only takes effect at the next `fit`, so this can differ from it.
+    pub fn fitted_feature_range(&self) -> Option<(f64, f64)> {
+        let first = self.params.as_ref()?.first()?;
+        Some((first.r_min, first.r_max))
+    }
+
     /// Reject a feature range that `fit` and `finalize_fit` cannot use.
     fn check_feature_range(&self) -> Result<()> {
         let (r_min, r_max) = self.feature_range;
@@ -787,7 +831,7 @@ impl Transform<DataFrame> for MinMaxScaler {
                     .into(),
             ));
         }
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
@@ -966,7 +1010,7 @@ impl InverseTransform<DataFrame> for MinMaxScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let (r_min, width) = (p.r_min, p.width());
@@ -1077,6 +1121,30 @@ impl RobustScaler {
         self.with_scaling = value;
         self.clear_fitted();
         self
+    }
+
+    /// The fitted median of each scaled column, in fit order.
+    ///
+    /// `None` before `fit` and when centering is off
+    /// ([`with_centering`](Self::with_centering)).
+    pub fn center(&self) -> Option<Vec<(&str, f64)>> {
+        if !self.with_centering {
+            return None;
+        }
+        let params = self.params.as_ref()?;
+        Some(params.iter().map(|p| (p.name.as_str(), p.center)).collect())
+    }
+
+    /// The fitted interquartile range of each scaled column, in fit order.
+    ///
+    /// `None` before `fit` and when scaling is off
+    /// ([`with_scaling`](Self::with_scaling)).
+    pub fn scale(&self) -> Option<Vec<(&str, f64)>> {
+        if !self.with_scaling {
+            return None;
+        }
+        let params = self.params.as_ref()?;
+        Some(params.iter().map(|p| (p.name.as_str(), p.scale)).collect())
     }
 
     /// Validate a column's median and quartiles (`None` when it has no
@@ -1336,7 +1404,7 @@ impl Transform<DataFrame> for RobustScaler {
                     .into(),
             ));
         }
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in self.params.as_ref().ok_or_else(|| {
             Error::NotFitted(
@@ -1372,7 +1440,7 @@ impl InverseTransform<DataFrame> for RobustScaler {
                     .into(),
             )
         })?;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let center = p.center;
@@ -1543,7 +1611,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = MinMaxScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-null column must error, not silently fit NaN params"
@@ -1557,7 +1625,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[f64::NAN, f64::NAN, f64::NAN]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = MinMaxScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-NaN column must error, not silently fit NaN params"
@@ -1650,7 +1718,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = StandardScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-null column must error, not silently fit NaN params"
@@ -1663,7 +1731,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[f64::NAN, f64::NAN, f64::NAN]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = StandardScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-NaN column must error, not silently fit NaN params"
@@ -1739,7 +1807,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[None::<f64>, None, None]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = RobustScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-null column must error, not silently fit NaN params"
@@ -1752,7 +1820,7 @@ mod tests {
         let x = Column::from(Series::new("x".into(), &[f64::NAN, f64::NAN, f64::NAN]));
         let df = DataFrame::new(3, vec![x]).unwrap();
         let mut scaler = RobustScaler::new();
-        let fit_result = scaler.fit(df.clone());
+        let fit_result = scaler.fit(df);
         assert!(
             fit_result.is_err(),
             "fitting an all-NaN column must error, not silently fit NaN params"
@@ -1937,7 +2005,7 @@ mod tests {
         scaler.fit(df.clone()).unwrap();
         let scaler = scaler.feature_range((-1.0, 1.0));
 
-        let scaled = scaler.transform(df.clone()).unwrap();
+        let scaled = scaler.transform(df).unwrap();
         let vals: Vec<f64> = scaled["x"].f64().unwrap().iter().flatten().collect();
         for (got, want) in vals.iter().zip([0.0, 0.5, 1.0]) {
             assert_relative_eq!(*got, want, epsilon = 1e-9);
@@ -2608,7 +2676,7 @@ mod tests {
 
         let mut max_abs = crate::preprocessing::max_abs_scaler::MaxAbsScaler::new();
         max_abs.fit(one_col(&[1e-15])).unwrap();
-        assert_overflow_error(max_abs.transform(big.clone()), "MaxAbsScaler");
+        assert_overflow_error(max_abs.transform(big), "MaxAbsScaler");
 
         // The negative direction overflows to -inf and is refused the same way.
         assert_overflow_error(standard.transform(one_col(&[-1e305])), "StandardScaler");
@@ -2769,7 +2837,7 @@ mod tests {
             }
             let mut batched = StandardScaler::new();
             batched.partial_fit(df.clone()).unwrap();
-            batched.partial_fit(df.clone()).unwrap();
+            batched.partial_fit(df).unwrap();
             assert!(
                 matches!(batched.finalize_fit(), Err(Error::Computation(_))),
                 "{value}"
@@ -2813,5 +2881,63 @@ mod tests {
             crate::traits::FitTransform::fit_transform(&mut RobustScaler::new(), df),
             "RobustScaler",
         );
+    }
+
+    fn fitted_attributes_frame() -> DataFrame {
+        let x = Column::from(Series::new("x".into(), &[1.0f64, 2.0, 3.0, 6.0]));
+        let y = Column::from(Series::new("y".into(), &[-4.0f64, 0.0, 2.0, 2.0]));
+        DataFrame::new(4, vec![x, y]).unwrap()
+    }
+
+    #[test]
+    fn standard_scaler_reports_its_fitted_mean_and_std() {
+        let mut scaler = StandardScaler::new();
+        assert!(scaler.mean().is_none() && scaler.std().is_none());
+        scaler.fit(fitted_attributes_frame()).unwrap();
+        assert_eq!(scaler.mean().unwrap(), vec![("x", 3.0), ("y", 0.0)]);
+        let std = scaler.std().unwrap();
+        assert_eq!(std[0].0, "x");
+        assert_relative_eq!(std[0].1, 3.5_f64.sqrt(), epsilon = 1e-12);
+        assert_relative_eq!(std[1].1, 6.0_f64.sqrt(), epsilon = 1e-12);
+
+        let mut no_center = StandardScaler::new().with_mean(false);
+        no_center.fit(fitted_attributes_frame()).unwrap();
+        assert!(no_center.mean().is_none());
+        assert!(no_center.std().is_some());
+        let mut no_scale = StandardScaler::new().with_std(false);
+        no_scale.fit(fitted_attributes_frame()).unwrap();
+        assert!(no_scale.std().is_none());
+    }
+
+    #[test]
+    fn min_max_scaler_reports_its_fitted_extrema_and_range() {
+        let mut scaler = MinMaxScaler::new().feature_range((-1.0, 1.0));
+        assert!(scaler.data_min_max().is_none() && scaler.fitted_feature_range().is_none());
+        scaler.fit(fitted_attributes_frame()).unwrap();
+        assert_eq!(
+            scaler.data_min_max().unwrap(),
+            vec![("x", 1.0, 6.0), ("y", -4.0, 2.0)]
+        );
+        // A range set after fit applies from the next fit only.
+        let scaler = scaler.feature_range((0.0, 5.0));
+        assert_eq!(scaler.fitted_feature_range(), Some((-1.0, 1.0)));
+    }
+
+    #[test]
+    fn robust_scaler_reports_its_fitted_center_and_scale() {
+        let mut scaler = RobustScaler::new();
+        assert!(scaler.center().is_none() && scaler.scale().is_none());
+        scaler.fit(fitted_attributes_frame()).unwrap();
+        // Linear quartiles of [1, 2, 3, 6]: 1.75, 2.5, 3.75.
+        let center = scaler.center().unwrap();
+        let scale = scaler.scale().unwrap();
+        assert_eq!((center[0].0, scale[0].0), ("x", "x"));
+        assert_relative_eq!(center[0].1, 2.5, epsilon = 1e-12);
+        assert_relative_eq!(scale[0].1, 2.0, epsilon = 1e-12);
+
+        let mut no_center = RobustScaler::new().with_centering(false);
+        no_center.fit(fitted_attributes_frame()).unwrap();
+        assert!(no_center.center().is_none());
+        assert!(no_center.scale().is_some());
     }
 }

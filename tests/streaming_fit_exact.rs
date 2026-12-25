@@ -365,7 +365,7 @@ fn imputer_fit_state_follows_the_batches() {
     imp.partial_fit(df!("x" => [None::<f64>, None]).unwrap())
         .unwrap();
     assert_eq!(error_of(imp.finalize_fit()).0, "Computation");
-    assert_eq!(error_of(imp.transform(whole.clone())).0, "NotFitted");
+    assert_eq!(error_of(imp.transform(whole)).0, "NotFitted");
     imp.partial_fit(df!("x" => [4.0]).unwrap()).unwrap();
     imp.finalize_fit().unwrap();
     let out = imp.transform(df!("x" => [None::<f64>]).unwrap()).unwrap();
@@ -938,7 +938,7 @@ fn loo_transform_after_a_streamed_fit_points_to_transform_unseen() {
     let mut enc = loo_encoder(0.0);
     enc.fit_batches(split_supervised(&x, &y, &[10, 20]))
         .unwrap();
-    let (kind, message) = error_of(enc.transform(x.clone()));
+    let (kind, message) = error_of(enc.transform(x));
     assert_eq!(kind, "InvalidInput");
     assert!(message.contains("transform_unseen"), "{message}");
     // Output names are those of the input columns, and a required column

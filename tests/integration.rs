@@ -200,7 +200,7 @@ fn failed_refit_clears_transformer_state() {
     let mut interaction = featrs::preprocessing::interaction_features::InteractionFeatures::new();
     interaction.fit(numeric.clone()).unwrap();
     assert!(interaction.fit(empty.clone()).is_err());
-    assert!(interaction.transform(numeric.clone()).is_err());
+    assert!(interaction.transform(numeric).is_err());
 
     let strings = DataFrame::new(
         3,

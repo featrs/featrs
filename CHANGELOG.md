@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `FClassif` (so `SelectKBest` and `SelectPercentile` with `f_classif`) and
+  `MutualInformationSelector` with `MITask::Classification` accept `String` and
+  `Categorical` class names as the target, scored as class indices. Regression
+  targets must still be `Float64` (#692).
+- Fitted statistics of the scalers: `StandardScaler::mean` and `std`,
+  `MinMaxScaler::data_min_max` and `fitted_feature_range`,
+  `RobustScaler::center` and `scale`, and `MaxAbsScaler::max_abs`. The
+  Python scalers expose them as scikit-learn's fitted attributes (`mean_`,
+  `var_`, `scale_`, `data_min_`, `data_max_`, `data_range_`, `min_`,
+  `center_`, `max_abs_`), in input order (part of #688).
 - Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
   fitted state of every leaf transformer. The `Auto*` transformers, pipeline
   and automation types, and an in-progress `FitPartial` batch fit are not
@@ -21,13 +31,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pandas and NumPy input is converted, and the GIL is released. Fitted
   transformers can be pickled. See `docs/python.md`. The Rust crate's API is
   unchanged.
+- `Transform::transform_batch`, a provided method that transforms one batch of
+  a stream. It calls `transform` unless a transformer overrides it (#646).
 
 ### Changed (breaking)
 
+- Python `LeaveOneOutEncoder.transform` encodes any frame with the
+  full-sample smoothed category means (what `transform_unseen` did), so the
+  encoder works in a scikit-learn `Pipeline` that predicts on new data.
+  `fit_transform` still leaves each row's own target out. `transform_unseen`
+  is a deprecated alias (#686).
 - `PolynomialFeatures` names a power with its exponent: `a^2` (was `a^`), and
   a product with powers as `a^2_b_inter`. Products of distinct columns keep
   their `a_b_inter` names. `degree >= 3` without `interaction_only` now works,
   in Rust and Python, instead of failing on colliding names (#691).
+- `AutoTypeDetector` names a hashed column's outputs after it:
+  `<column>_hashed_0` (was `hashed_0`), as one-hot outputs are
+  `<column>_<value>`. Two high-cardinality columns used to emit the same
+  `hashed_*` names, so `transform` always failed on them (#260).
 - `SelectKBest`, `SelectPercentile` and `MutualInformationSelector` emit
   the selected columns in input order instead of highest score first, so
   `transform` matches `get_support()` and `get_feature_names_out()` as in
@@ -96,6 +117,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SelectKBest` ranks a `NaN` score after every number, `-inf` included,
+  as `SelectPercentile` does. It used to rank `NaN` first and select that
+  column over every finite score (#226).
+- `AutoPipeline` encodes a target-encoded column that is never present on a
+  row with a target as the target prior, as an unseen category is. It used to
+  pass that column through as `String`, so the output was not all numeric
+  (#644).
+- `transform_batches` transforms every batch when a `CachedPipeline` is
+  involved, directly or inside another pipeline type. Batches with the same
+  schema and row count used to return the first batch's output (#646).
+- `AutoTypeDetector.fit` rejects a plan whose generated names collide with
+  another output, such as a one-hot `cat_a` next to an input column `cat_a`.
+  It used to fit and then fail every `transform` with polars'
+  duplicate-column error (#260).
+- `Difference`, `RollingAggregator`, `ExpandingAggregator` and
+  `ExponentiallyWeightedMovingAverage` return `null` instead of `±inf` for a
+  result beyond the `f64` range from finite input, such as the rolling sum of
+  `[f64::MAX, f64::MAX]`. Later representable results are kept (#556).
+- Python: without `set_output`, `transform` follows scikit-learn's global
+  `transform_output` config when scikit-learn is imported. `OrdinalEncoder`,
+  `CountEncoder` and `BinaryEncoder` no longer claim to preserve `float64` in
+  `__sklearn_tags__` (#689).
 - `Winsorizer` clips at the exact data point when a quantile falls on one.
   Going through a percentage turned `quantiles(0.29, 0.57)` on `0..=100` into
   `28.999999999999996` and `56.99999999999999` (#654).
@@ -713,6 +756,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `StandardScaler.fit`, `RobustScaler.fit` and `Normalizer.transform` now
+  return `Error::InvalidInput` when a statistic or a row norm overflows on
+  finite inputs of extreme magnitude (about `1e300`).
+  Previously the overflow gave an infinite standard deviation or norm, and the
+  features were silently scaled to `0.0` (#181).
+- A failed `fit` now clears the fitted state of `StandardScaler`,
+  `MinMaxScaler`, `RobustScaler`, `SimpleImputer`, `Normalizer`,
+  `PowerTransformer`, `QuantileTransformer`, `InteractionFeatures` and
+  `FeatureHasher`. Previously a re-fit that returned an error kept the
+  parameters of the earlier fit, and `transform` silently used them on new
+  data (#195).
+- `OneHotEncoder` with `drop_first` and the default `HandleUnknown::Error` now
+  rejects an unseen value in a column that had a single category at `fit`.
+  Such a column produces no output, so the unknown check skipped it and the
+  unseen value went through (#204).
+- `AutoTypeDetector::fit` now rejects a DataFrame with 0 columns with
+  `Error::InvalidInput`, instead of fitting and failing later at `transform`
+  with a less clear error (#206).
 - `FeatureUnion::fit` now rejects a DataFrame with 0 columns with
   `Error::InvalidInput`, matching `ColumnTransformer` and
   `ConditionalPipeline`, instead of fitting and failing later at `transform`

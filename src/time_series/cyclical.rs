@@ -156,7 +156,7 @@ impl Transform<DataFrame> for CyclicalEncoder {
         if !self.fitted {
             return Err(Error::NotFitted("CyclicalEncoder".into()));
         }
-        let mut out = x.clone();
+        let mut out = x;
         let two_pi = 2.0 * std::f64::consts::PI;
 
         for (col, period) in &self.columns {

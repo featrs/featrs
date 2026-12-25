@@ -144,6 +144,8 @@ where
     where
         I: IntoIterator<Item = DataFrame>,
     {
-        batches.into_iter().map(move |batch| self.transform(batch))
+        batches
+            .into_iter()
+            .map(move |batch| self.transform_batch(batch))
     }
 }

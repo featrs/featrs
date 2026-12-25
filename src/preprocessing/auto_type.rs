@@ -162,7 +162,8 @@ fn looks_numeric(ca: &StringChunked, threshold: f64) -> bool {
 ///   value at all is never numeric (it falls back to the categorical path below,
 ///   where `OneHotEncoder` rejects a column with no observed value)
 /// - other `String` with < `cat_threshold` unique values → `Categorical` (one-hot)
-/// - other `String` with ≥ `cat_threshold` unique values → `HighCardinality` (hash)
+/// - other `String` with ≥ `cat_threshold` unique values → `HighCardinality`
+///   (hashed into `<column>_hashed_0` .. `<column>_hashed_{n-1}`)
 /// - any other dtype → `Numeric` passthrough, as before
 ///
 /// Output columns follow the fitted `DataFrame` column order: numeric columns
@@ -299,10 +300,17 @@ impl Default for AutoTypeDetector {
     }
 }
 
-impl Fit<DataFrame> for AutoTypeDetector {
-    type Output = ();
+/// The output name of a hashed column: its source column, then the hasher's
+/// `hashed_<i>`, so two hashed columns never share a name (#260).
+fn hashed_name(column: &str, hashed: &str) -> String {
+    format!("{column}_{hashed}")
+}
 
-    fn fit(&mut self, x: DataFrame) -> Result<()> {
+impl AutoTypeDetector {
+    /// Classify every column and fit its encoder, without checking that the
+    /// encoders' output names are distinct. `AutoPipeline` needs only the
+    /// classification and builds its own encoders.
+    pub(crate) fn detect(&mut self, x: &DataFrame) -> Result<()> {
         // Reset first so a failed fit cannot leave a stale plan usable by a
         // later transform.
         self.reset_fit();
@@ -369,11 +377,10 @@ impl Fit<DataFrame> for AutoTypeDetector {
             match detected {
                 ColumnType::Categorical => {
                     let subset = x
-                        .clone()
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
                     let mut enc = OneHotEncoder::new().max_output_cells(self.max_output_cells);
-                    enc.fit(subset.clone()).map_err(|e| {
+                    enc.fit(subset).map_err(|e| {
                         Error::Computation(format!(
                             "AutoType.fit: one-hot failed on '{}': {}",
                             name, e
@@ -383,12 +390,11 @@ impl Fit<DataFrame> for AutoTypeDetector {
                 }
                 ColumnType::HighCardinality => {
                     let subset = x
-                        .clone()
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
                     let mut fh = FeatureHasher::new(&[name.as_str()], self.hash_buckets)
                         .max_output_cells(self.max_output_cells);
-                    fh.fit(subset.clone()).map_err(|e| {
+                    fh.fit(subset).map_err(|e| {
                         Error::Computation(format!(
                             "AutoType.fit: hashing failed on '{}': {}",
                             name, e
@@ -405,6 +411,31 @@ impl Fit<DataFrame> for AutoTypeDetector {
         self.column_types = Some(types);
         self.encoders = Some(encoders);
         self.fitted = true;
+        Ok(())
+    }
+}
+
+impl Fit<DataFrame> for AutoTypeDetector {
+    type Output = ();
+
+    fn fit(&mut self, x: DataFrame) -> Result<()> {
+        self.detect(&x)?;
+
+        // A generated name can still equal another output (a one-hot `cat_a`
+        // next to an input column `cat_a`), and every transform would then fail
+        // building its frame. Reject that plan now.
+        let input: Vec<String> = x.get_column_names().iter().map(|n| n.to_string()).collect();
+        let planned = self.feature_names_out(&input)?;
+        let mut seen = std::collections::HashSet::with_capacity(planned.len());
+        if let Some(name) = planned.iter().find(|name| !seen.insert(name.as_str())) {
+            self.reset_fit();
+            return Err(Error::InvalidInput(format!(
+                "AutoTypeDetector.fit: output column '{name}' would be produced more than once. \
+                 Categorical columns are one-hot encoded as <column>_<value> and \
+                 high-cardinality columns hashed as <column>_hashed_<i>, so rename the input \
+                 column that collides with a generated name."
+            )));
+        }
         Ok(())
     }
 }
@@ -449,7 +480,7 @@ impl Transform<DataFrame> for AutoTypeDetector {
                                 name
                             ))
                         })?;
-                    let subset = x.clone().select([name.as_str()]).map_err(|_| {
+                    let subset = x.select([name.as_str()]).map_err(|_| {
                         Error::InvalidInput(format!(
                             "AutoTypeDetector.transform: input column '{name}' not found."
                         ))
@@ -464,7 +495,13 @@ impl Transform<DataFrame> for AutoTypeDetector {
                             Error::Computation(msg) => Error::Computation(context(msg)),
                         }
                     })?;
-                    out_cols.extend(out.columns().iter().cloned());
+                    for col in out.columns() {
+                        let mut col = col.clone();
+                        if matches!(ctype, ColumnType::HighCardinality) {
+                            col.rename(hashed_name(name, col.name()).into());
+                        }
+                        out_cols.push(col);
+                    }
                 }
             }
         }
@@ -498,11 +535,13 @@ impl FeatureNamesOut for AutoTypeDetector {
                     .into(),
             )
         })?;
+        let input: std::collections::HashSet<&str> =
+            input_columns.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         for (name, ctype) in types {
             match ctype {
                 ColumnType::Numeric => {
-                    if !input_columns.contains(name) {
+                    if !input.contains(name.as_str()) {
                         return Err(Error::InvalidInput(format!(
                             "AutoTypeDetector.feature_names_out: input column '{name}' not found."
                         )));
@@ -510,7 +549,7 @@ impl FeatureNamesOut for AutoTypeDetector {
                     out.push(name.clone());
                 }
                 ColumnType::Categorical | ColumnType::HighCardinality => {
-                    if !input_columns.contains(name) {
+                    if !input.contains(name.as_str()) {
                         return Err(Error::InvalidInput(format!(
                             "AutoTypeDetector.feature_names_out: input column '{name}' not found."
                         )));
@@ -525,7 +564,12 @@ impl FeatureNamesOut for AutoTypeDetector {
                                 name
                             ))
                         })?;
-                    out.extend(encoder.feature_names_out(std::slice::from_ref(name))?);
+                    let names = encoder.feature_names_out(std::slice::from_ref(name))?;
+                    if matches!(ctype, ColumnType::HighCardinality) {
+                        out.extend(names.iter().map(|n| hashed_name(name, n)));
+                    } else {
+                        out.extend(names);
+                    }
                 }
             }
         }
@@ -1012,8 +1056,67 @@ mod tests {
 
         assert_eq!(
             names,
-            vec!["n1", "hashed_0", "hashed_1", "hashed_2", "hashed_3", "n2"],
+            vec![
+                "n1",
+                "h_hashed_0",
+                "h_hashed_1",
+                "h_hashed_2",
+                "h_hashed_3",
+                "n2"
+            ],
             "high cardinality hashed columns must replace original column position"
         );
+    }
+
+    #[test]
+    fn test_two_hashed_columns_are_named_after_their_source() {
+        // Both columns used to emit hashed_0..hashed_3, so transform failed (#260).
+        let df = DataFrame::new(
+            3,
+            vec![
+                Column::from(Series::new("first".into(), &["a1", "a2", "a3"])),
+                Column::from(Series::new("second".into(), &["b1", "b2", "b3"])),
+            ],
+        )
+        .unwrap();
+        let mut atd = AutoTypeDetector::new().cat_threshold(2).hash_buckets(2);
+        atd.fit(df.clone()).unwrap();
+
+        let out = atd.transform(df).unwrap();
+
+        let expected = [
+            "first_hashed_0",
+            "first_hashed_1",
+            "second_hashed_0",
+            "second_hashed_1",
+        ];
+        assert_eq!(out.get_column_names(), &expected);
+        let input: Vec<String> = vec!["first".into(), "second".into()];
+        assert_eq!(atd.feature_names_out(&input).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_fit_rejects_a_one_hot_name_that_equals_an_input_column() {
+        let df = DataFrame::new(
+            3,
+            vec![
+                Column::from(Series::new("cat".into(), &["a", "b", "a"])),
+                Column::from(Series::new("cat_a".into(), &[1.0f64, 2.0, 3.0])),
+            ],
+        )
+        .unwrap();
+        let mut atd = AutoTypeDetector::new().cat_threshold(5);
+
+        let err = atd.fit(df.clone()).unwrap_err();
+
+        assert!(
+            matches!(&err, Error::InvalidInput(m) if m.contains("'cat_a'")),
+            "{err:?}"
+        );
+        assert!(atd.column_types().is_none());
+        assert!(matches!(
+            atd.transform(df).unwrap_err(),
+            Error::NotFitted(_)
+        ));
     }
 }

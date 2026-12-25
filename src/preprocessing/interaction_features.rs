@@ -318,7 +318,7 @@ impl Transform<DataFrame> for InteractionFeatures {
             ));
         }
 
-        let mut out = x.clone();
+        let mut out = x;
         let who = "InteractionFeatures";
 
         // Check every fitted column up front: a selection that generates no

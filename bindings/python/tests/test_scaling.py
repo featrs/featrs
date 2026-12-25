@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pickle
+
 import numpy as np
 import polars as pl
 import pytest
@@ -9,9 +11,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.extra.numpy import arrays
 from sklearn import preprocessing as skp
+from sklearn.base import clone
 
 import featrs
-from featrs.exceptions import ComputationError, InvalidInputError
+from featrs.exceptions import ComputationError, InvalidInputError, NotFittedError
 
 PAIRS = [
     (featrs.StandardScaler(), skp.StandardScaler()),
@@ -35,6 +38,85 @@ def test_parity_with_sklearn(ours, theirs, rng) -> None:
         ours.fit(X).transform(X_test), theirs.fit(X).transform(X_test), rtol=1e-10, atol=1e-12
     )
     np.testing.assert_allclose(ours.inverse_transform(ours.transform(X_test)), X_test, rtol=1e-9)
+
+
+FITTED_ATTRIBUTES = {
+    "StandardScaler": ["mean_", "var_", "scale_"],
+    "MinMaxScaler": ["data_min_", "data_max_", "data_range_", "scale_", "min_"],
+    "RobustScaler": ["center_", "scale_"],
+    "MaxAbsScaler": ["max_abs_", "scale_"],
+}
+
+
+# The parameter that turns an attribute off.
+SWITCHES = {
+    ("StandardScaler", "mean_"): "with_mean",
+    ("StandardScaler", "var_"): "with_std",
+    ("StandardScaler", "scale_"): "with_std",
+    ("RobustScaler", "center_"): "with_centering",
+    ("RobustScaler", "scale_"): "with_scaling",
+}
+
+
+@pytest.mark.parametrize(("ours", "theirs"), PAIRS, ids=lambda p: repr(p))
+def test_fitted_attributes_match_sklearn(ours, theirs, rng) -> None:
+    X = np.column_stack([rng.normal(5, 2, 200), rng.uniform(-10, 10, 200)])
+    if isinstance(ours, featrs.MaxAbsScaler):
+        X = np.column_stack([X, np.zeros(200)])  # the others reject a constant column
+    ours.fit(X)
+    theirs.fit(X)
+    for name in FITTED_ATTRIBUTES[type(ours).__name__]:
+        got = getattr(ours, name)
+        if not ours.get_params().get(SWITCHES.get((type(ours).__name__, name)), True):
+            # Turned off; scikit-learn may still report it.
+            assert got is None, name
+            continue
+        np.testing.assert_allclose(got, getattr(theirs, name), rtol=1e-10, err_msg=name)
+
+
+@pytest.mark.parametrize(
+    ("scaler", "off"),
+    [
+        (featrs.StandardScaler(with_mean=False), ["mean_"]),
+        (featrs.StandardScaler(with_std=False), ["scale_", "var_"]),
+        (featrs.RobustScaler(with_centering=False), ["center_"]),
+        (featrs.RobustScaler(with_scaling=False), ["scale_"]),
+    ],
+    ids=repr,
+)
+def test_fitted_attributes_turned_off_are_none(scaler, off) -> None:
+    scaler.fit(np.array([[1.0], [2.0], [4.0]]))
+    for name in off:
+        assert getattr(scaler, name) is None
+
+
+@pytest.mark.parametrize("scaler", [p[0] for p in PAIRS], ids=repr)
+def test_fitted_attributes_need_fit(scaler) -> None:
+    unfitted = clone(scaler)
+    for name in FITTED_ATTRIBUTES[type(scaler).__name__]:
+        with pytest.raises(NotFittedError):
+            getattr(unfitted, name)
+        assert not hasattr(unfitted, name)
+
+
+def test_fitted_attributes_follow_input_order_and_skip_other_columns() -> None:
+    df = pl.DataFrame({"k": [1, 2, 3], "x": [1.0, 2.0, 6.0], "s": ["a", "b", "c"]})
+    scaler = featrs.StandardScaler().fit(df)
+    np.testing.assert_allclose(scaler.mean_, [np.nan, 3.0, np.nan])
+
+
+def test_min_max_attributes_use_the_fitted_range() -> None:
+    scaler = featrs.MinMaxScaler(feature_range=(-1.0, 1.0)).fit(np.array([[0.0], [4.0]]))
+    scaler.set_params(feature_range=(0.0, 10.0))  # applies from the next fit
+    np.testing.assert_allclose(scaler.scale_, [0.5])
+    np.testing.assert_allclose(scaler.min_, [-1.0])
+
+
+def test_fitted_attributes_survive_pickling() -> None:
+    scaler = featrs.RobustScaler().fit(np.array([[1.0, 5.0], [2.0, 7.0], [4.0, 9.0]]))
+    restored = pickle.loads(pickle.dumps(scaler))
+    np.testing.assert_array_equal(restored.center_, scaler.center_)
+    np.testing.assert_array_equal(restored.scale_, scaler.scale_)
 
 
 @pytest.mark.parametrize(("ours", "theirs"), PAIRS, ids=lambda p: repr(p))

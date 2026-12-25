@@ -780,7 +780,7 @@ mod tests {
         s.fit(df.clone()).unwrap();
         let mut s = s.strategy(ScalingStrategy::MinMax);
         assert!(matches!(s.transform(df.clone()), Err(Error::NotFitted(_))));
-        s.fit(df.clone()).unwrap();
+        s.fit(df).unwrap();
         assert_eq!(s.chosen_name(), Some("MinMaxScaler"));
     }
 

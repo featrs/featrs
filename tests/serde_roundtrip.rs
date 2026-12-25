@@ -200,7 +200,7 @@ where
     assert_frames_identical(&expected, &unfitted.transform(df.clone()).unwrap());
 
     let restored = roundtrip(&fitted);
-    assert_frames_identical(&expected, &restored.transform(df.clone()).unwrap());
+    assert_frames_identical(&expected, &restored.transform(df).unwrap());
     assert_eq!(
         fitted.feature_names_out(&input).unwrap(),
         restored.feature_names_out(&input).unwrap()
@@ -234,7 +234,7 @@ where
     assert_frames_identical(&expected, &unfitted.transform(df.clone()).unwrap());
 
     let restored = roundtrip(&fitted);
-    assert_frames_identical(&expected, &restored.transform(df.clone()).unwrap());
+    assert_frames_identical(&expected, &restored.transform(df).unwrap());
     assert_eq!(
         fitted.feature_names_out(&input).unwrap(),
         restored.feature_names_out(&input).unwrap()

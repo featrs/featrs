@@ -15,6 +15,7 @@ pickling. scikit-learn is imported lazily, only by ``__sklearn_tags__``.
 from __future__ import annotations
 
 import inspect
+import sys
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -72,6 +73,9 @@ class FeatrsTransformer:
     #: Whether the native code reads String columns only, so that Categorical
     #: and Enum input has to be cast (#647).
     _casts_categoricals: ClassVar[bool] = False
+    #: The input dtypes ``transform`` keeps; empty when it emits its own
+    #: dtype, such as the ``UInt32`` codes of ``OrdinalEncoder``.
+    _preserves_dtype: ClassVar[list[str]] = ["float64"]
     #: Whether each output row depends only on the matching input row.
     #: False for time-series transformers (lags, rolling windows, ...).
     _row_independent: ClassVar[bool] = True
@@ -226,8 +230,14 @@ class FeatrsTransformer:
             # keep it there.
             n_rows = source.height
             df = source.drop(source.columns)
-        config = self.__dict__.get("_sklearn_output_config", {})
-        return from_polars(df, container, _OUTPUTS.get(config.get("transform")), n_rows=n_rows)
+        transform = self.__dict__.get("_sklearn_output_config", {}).get("transform")
+        # Without set_output, follow scikit-learn's global config, as its own
+        # transformers do. Never import scikit-learn for it; get_config is
+        # missing while another thread is still importing it.
+        get_config = getattr(sys.modules.get("sklearn"), "get_config", None)
+        if transform is None and get_config is not None:
+            transform = get_config().get("transform_output")
+        return from_polars(df, container, _OUTPUTS.get(transform), n_rows=n_rows)
 
     def fit(self, X: Any, y: Any = None) -> Self:
         """Fit the transformer on ``X``.
@@ -253,7 +263,8 @@ class FeatrsTransformer:
         """Transform ``X`` with the fitted state.
 
         Returns the same container type as ``X`` (Polars, pandas or NumPy),
-        unless a different one was requested with :meth:`set_output`.
+        unless a different one was requested with :meth:`set_output` or, when
+        it was not called, with scikit-learn's global ``transform_output``.
         """
         core = self._check_fitted()
         df, container = self._input(X, reset=False)
@@ -305,8 +316,11 @@ class FeatrsTransformer:
         Parameters
         ----------
         transform : {"default", "polars", "pandas", "numpy"} or None
-            ``"default"`` (or ``None``) returns the input's container type:
-            Polars in, Polars out; pandas in, pandas out; arrays in, NumPy out.
+            ``"default"`` returns the input's container type: Polars in,
+            Polars out; pandas in, pandas out; arrays in, NumPy out. ``None``
+            leaves the setting unchanged, as in scikit-learn; an estimator
+            never configured follows scikit-learn's global ``transform_output``
+            when scikit-learn is imported, and ``"default"`` otherwise.
         """
         if transform not in _OUTPUTS:
             raise ValueError(
@@ -328,7 +342,7 @@ class FeatrsTransformer:
         return Tags(
             estimator_type=None,
             target_tags=TargetTags(required=bool(getattr(self, "_supervised", False))),
-            transformer_tags=TransformerTags(preserves_dtype=["float64"]),
+            transformer_tags=TransformerTags(preserves_dtype=list(self._preserves_dtype)),
             input_tags=InputTags(
                 two_d_array=True,
                 allow_nan=self._allow_nan,

@@ -25,9 +25,6 @@
 //! [`PINNED`] records what each numeric transformer does today with a
 //! constant column, an all-null column and a tiny-magnitude column, so a
 //! change to that behaviour has to update the table on purpose.
-//!
-//! Cases where a transformer breaks invariant 2 today are listed in
-//! [`known_gap`], each with a `// Known gap:` comment.
 
 #[path = "../src/property_test_support.rs"]
 mod property_test_support;
@@ -215,25 +212,6 @@ fn catalog() -> Vec<Case> {
     cases
 }
 
-/// Cases that break invariant 2 today: finite input whose true result is
-/// beyond `f64::MAX`, returned as `±inf` instead of a descriptive error. The
-/// PR that adds this harness lists them under "Known gaps found".
-///
-/// Only the frames that can hold such values are excused: `huge` (~1e300),
-/// `any_magnitude` (subnormal to ~1e308 in one column) and `wild` (the same,
-/// plus `f64::MAX`, when the generated cells happen to be finite).
-fn known_gap(case: &str, frame: &str) -> bool {
-    match (case, frame) {
-        // Known gap: EWMA(Var) of values ~1e300 overflows to +inf.
-        ("EWMA(Var)", "huge" | "any_magnitude" | "wild") => true,
-        // Known gap: Difference(PctChange) divides a huge change by a tiny previous value and overflows to ±inf.
-        ("Difference(PctChange)", "any_magnitude" | "wild") => true,
-        // Known gap: Rolling(Sum), Expanding(Sum) and Difference(Diff) of values near f64::MAX overflow to ±inf.
-        ("Rolling(Sum)" | "Expanding(Sum)" | "Difference(Diff)", "any_magnitude" | "wild") => true,
-        _ => false,
-    }
-}
-
 fn f64s(name: &str, v: &[f64]) -> Column {
     Column::from(Series::new(name.into(), v))
 }
@@ -410,15 +388,19 @@ fn run(case: &Case, df: &DataFrame) -> Outcome {
 
 /// The non-null values of every float column in `df`, with the column name.
 fn float_values(df: &DataFrame) -> Vec<(String, f64)> {
-    df.columns()
-        .iter()
-        .filter(|c| c.dtype().is_float())
-        .flat_map(|c| {
-            let values = c.cast(&DataType::Float64).unwrap();
-            let values: Vec<f64> = values.f64().unwrap().iter().flatten().collect();
-            values.into_iter().map(|v| (c.name().to_string(), v))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for c in df.columns().iter().filter(|c| c.dtype().is_float()) {
+        let values = c.cast(&DataType::Float64).unwrap();
+        out.extend(
+            values
+                .f64()
+                .unwrap()
+                .iter()
+                .flatten()
+                .map(|v| (c.name().to_string(), v)),
+        );
+    }
+    out
 }
 
 fn all_finite(df: &DataFrame) -> bool {
@@ -438,7 +420,7 @@ fn violations(case: &Case, frame: &str, df: &DataFrame) -> Vec<String> {
         Outcome::Ok(out) => out,
     };
     let mut found = Vec::new();
-    let finite_expected = case.finite && all_finite(df) && !known_gap(case.name, frame);
+    let finite_expected = case.finite && all_finite(df);
     if finite_expected
         && let Some((col, v)) = float_values(&out).into_iter().find(|(_, v)| !v.is_finite())
     {
@@ -786,10 +768,7 @@ fn f01_degenerate_columns_error_rather_than_warn() {
         ),
         ("MinMaxScaler", MinMaxScaler::new().fit(constant.clone())),
         ("RobustScaler", RobustScaler::new().fit(constant.clone())),
-        (
-            "PowerTransformer",
-            PowerTransformer::new().fit(constant.clone()),
-        ),
+        ("PowerTransformer", PowerTransformer::new().fit(constant)),
     ];
     for (name, result) in results {
         let err = result.expect_err(name);

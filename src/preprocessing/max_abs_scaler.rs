@@ -89,6 +89,20 @@ impl MaxAbsScaler {
             &format!("column '{name}' max absolute value"),
         )
     }
+
+    /// The fitted largest absolute value of each scaled column, in fit
+    /// order, or `None` before `fit`.
+    pub fn max_abs(&self) -> Option<Vec<(&str, f64)>> {
+        let names = self.column_names.as_ref()?;
+        let max_abs = self.max_abs.as_ref()?;
+        Some(
+            names
+                .iter()
+                .map(String::as_str)
+                .zip(max_abs.iter().copied())
+                .collect(),
+        )
+    }
 }
 
 impl Default for MaxAbsScaler {
@@ -225,7 +239,7 @@ impl Transform<DataFrame> for MaxAbsScaler {
             )
         })?;
 
-        let mut out = x.clone();
+        let mut out = x;
         for (name, scale) in names.iter().zip(max_abs) {
             replace_f64_column_finite(&mut out, name, "MaxAbsScaler", "transform", |v| {
                 if *scale == 0.0 {
@@ -261,7 +275,7 @@ impl InverseTransform<DataFrame> for MaxAbsScaler {
         let names = self.column_names.as_ref().ok_or_else(not_fitted)?;
         let max_abs = self.max_abs.as_ref().ok_or_else(not_fitted)?;
 
-        let mut out = x.clone();
+        let mut out = x;
         for (name, scale) in names.iter().zip(max_abs) {
             replace_f64_column(&mut out, name, "MaxAbsScaler", "inverse_transform", |v| {
                 if *scale == 0.0 { v } else { v * *scale }
@@ -621,7 +635,7 @@ mod tests {
         let df = DataFrame::new(2, vec![a]).unwrap();
 
         let mut scaler = MaxAbsScaler::new();
-        scaler.fit(df.clone()).unwrap();
+        scaler.fit(df).unwrap();
 
         // The transform-time frame no longer has the fitted column "x".
         let other = Column::from(Series::new("y".into(), &[1.0f64, 2.0]));
@@ -671,7 +685,7 @@ mod tests {
         let df = DataFrame::new(2, vec![col]).unwrap();
 
         let mut scaler = MaxAbsScaler::new();
-        scaler.fit(df.clone()).unwrap();
+        scaler.fit(df).unwrap();
 
         // An unseen value larger than the training maximum is still divided by
         // the training-time max_abs, so it can fall outside [-1, 1].
@@ -697,5 +711,13 @@ mod tests {
         let s = out.column("x").unwrap().f64().unwrap();
         assert_relative_eq!(s.get(0).unwrap(), 0.2, epsilon = 1e-12);
         assert_relative_eq!(s.get(1).unwrap(), 1.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn max_abs_scaler_reports_its_fitted_max_abs() {
+        let mut scaler = MaxAbsScaler::new();
+        assert!(scaler.max_abs().is_none());
+        scaler.fit(make_test_df()).unwrap();
+        assert_eq!(scaler.max_abs().unwrap(), vec![("a", 2.0), ("b", 1.0)]);
     }
 }
