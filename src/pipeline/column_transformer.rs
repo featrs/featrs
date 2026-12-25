@@ -4,8 +4,7 @@
 //! different column subsets and combines the results into a single
 //! [`DataFrame`].
 
-use crate::pipeline::DataFrameTransformer;
-use crate::pipeline::ensure_non_empty_rows;
+use crate::pipeline::{DataFrameTransformer, StepTransform, ensure_non_empty_rows};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_unique_names;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -192,10 +191,9 @@ impl Fit<DataFrame> for ColumnTransformer {
     }
 }
 
-impl Transform<DataFrame> for ColumnTransformer {
-    type Output = DataFrame;
-
-    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+impl ColumnTransformer {
+    /// Transform every column group through `run` and stack the outputs.
+    fn transform_with(&self, x: DataFrame, run: StepTransform) -> Result<DataFrame> {
         let remainder = self.fitted_remainder.as_ref().ok_or_else(|| {
             Error::NotFitted(
                 "ColumnTransformer has not been fitted. \
@@ -221,8 +219,7 @@ impl Transform<DataFrame> for ColumnTransformer {
                     e
                 ))
             })?;
-            let transformed = transformer
-                .transform(subset)
+            let transformed = run(&**transformer, subset)
                 .map_err(|e| wrap_child_error(e, t_name, "transform"))?;
             // Check the row count first, so a zero-width output cannot skip
             // it: stacking would otherwise truncate or fail on a short part.
@@ -289,6 +286,18 @@ impl Transform<DataFrame> for ColumnTransformer {
         }
 
         Ok(result)
+    }
+}
+
+impl Transform<DataFrame> for ColumnTransformer {
+    type Output = DataFrame;
+
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform(x))
+    }
+
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform_batch(x))
     }
 }
 
