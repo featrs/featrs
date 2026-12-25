@@ -864,7 +864,7 @@ mod tests {
         .unwrap();
         let mut pf = PolynomialFeatures::new(3).unwrap().include_bias(false);
         pf.fit(df.clone()).unwrap();
-        let out = pf.transform(df.clone()).unwrap();
+        let out = pf.transform(df).unwrap();
         let names: Vec<&str> = out.get_column_names().iter().map(|n| n.as_str()).collect();
         assert_eq!(
             names,
@@ -1604,7 +1604,7 @@ mod tests {
         poly.fit(df.clone()).unwrap();
         // Row 1 has a null `a` next to a `b` whose square overflows, so it
         // must be refused for `b^2` but not because of the null.
-        let msg = overflow_message(poly.transform(df.clone()));
+        let msg = overflow_message(poly.transform(df));
         assert!(msg.contains("'b' = 1e300"), "{msg}");
         assert!(msg.contains("row 1"), "{msg}");
 

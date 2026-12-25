@@ -34,7 +34,7 @@ fn test_schema_errors_are_invalid_input() {
     let string_frame =
         DataFrame::new(2, vec![Column::from(Series::new("a".into(), &["x", "y"]))]).unwrap();
     let mut remover = ConstantColumnRemover::new();
-    remover.fit(string_frame.clone()).unwrap();
+    remover.fit(string_frame).unwrap();
     let other =
         DataFrame::new(2, vec![Column::from(Series::new("c".into(), &["x", "y"]))]).unwrap();
     let error = remover.transform(other).unwrap_err();

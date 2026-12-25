@@ -126,7 +126,7 @@ impl Transform<DataFrame> for MissingIndicator {
         if !self.fitted {
             return Err(Error::NotFitted("MissingIndicator".into()));
         }
-        let mut out = x.clone();
+        let mut out = x;
 
         let mut seen: HashSet<String> = out
             .get_column_names()

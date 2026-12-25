@@ -972,7 +972,7 @@ mod tests {
                 .norm(NormMethod::None),
         );
         // The only term is in the only document, so its idf is 1.
-        assert_relative_eq!(values(&v.transform(df.clone()).unwrap(), "a")[0], 5.0);
+        assert_relative_eq!(values(&v.transform(df).unwrap(), "a")[0], 5.0);
 
         let (v, df) = fit_on(
             &["a a a a a"],

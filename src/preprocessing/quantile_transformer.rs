@@ -336,7 +336,7 @@ impl Transform<DataFrame> for QuantileTransformer {
             )
         })?;
 
-        let mut out = x.clone();
+        let mut out = x;
 
         let normal = match self.output_distribution {
             OutputDistribution::Normal => Some(Normal::new(0.0, 1.0).map_err(|e| {
@@ -434,7 +434,7 @@ impl InverseTransform<DataFrame> for QuantileTransformer {
             OutputDistribution::Uniform => None,
         };
 
-        let mut out = x.clone();
+        let mut out = x;
 
         for qr in refs {
             let n_q = qr.references.len();

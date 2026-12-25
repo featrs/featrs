@@ -1103,15 +1103,9 @@ mod tests {
             kurtosis: f64::NAN,
         };
         assert_eq!(s, s.clone());
-        let other = NumericStats {
-            mean: 2.0,
-            ..s.clone()
-        };
+        let other = NumericStats { mean: 2.0, ..s };
         assert_ne!(s, other);
-        let finite_skew = NumericStats {
-            skew: 0.0,
-            ..s.clone()
-        };
+        let finite_skew = NumericStats { skew: 0.0, ..s };
         assert_ne!(s, finite_skew);
     }
 

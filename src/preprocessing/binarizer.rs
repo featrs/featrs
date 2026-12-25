@@ -136,7 +136,7 @@ impl Transform<DataFrame> for Binarizer {
 
         let col_names = require_f64_columns(&x, "Binarizer")?;
 
-        let mut out = x.clone();
+        let mut out = x;
         let threshold = self.threshold;
 
         for name in &col_names {

@@ -90,7 +90,7 @@ where
     let mut eager = make();
     eager.fit(whole.clone()).unwrap();
     let mut batched = make();
-    batched.fit_batches(parts.clone()).unwrap();
+    batched.fit_batches(parts).unwrap();
     assert_close(
         &batched.transform(whole.clone()).unwrap(),
         &eager.transform(whole.clone()).unwrap(),

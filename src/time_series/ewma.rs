@@ -1149,7 +1149,7 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput(_)));
 
         let mut e2 = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(1.5));
-        let err2 = e2.fit(df.clone()).unwrap_err();
+        let err2 = e2.fit(df).unwrap_err();
         assert!(matches!(err2, Error::InvalidInput(_)));
     }
 

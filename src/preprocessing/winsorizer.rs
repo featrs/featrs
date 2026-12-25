@@ -368,7 +368,7 @@ impl Transform<DataFrame> for Winsorizer {
             )
         })?;
 
-        let mut out = x.clone();
+        let mut out = x;
         for p in limits {
             // lo <= hi holds for the exact percentile arithmetic (lower <
             // upper and percentiles are monotone non-decreasing), but each

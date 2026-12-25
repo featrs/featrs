@@ -702,7 +702,7 @@ impl Transform<DataFrame> for HolidayEncoder {
             ));
         }
 
-        let mut out = x.clone();
+        let mut out = x;
 
         // The transform input may contain columns absent at fit time; guard
         // against silently overwriting them, mirroring the fit-time check.

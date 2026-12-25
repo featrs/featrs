@@ -547,7 +547,7 @@ impl Transform<DataFrame> for OutlierClipper {
             )
         })?;
 
-        let mut out = x.clone();
+        let mut out = x;
         for p in bounds {
             // lo <= hi holds for every rule (IQR: Q1 - k·IQR <= Q3 + k·IQR
             // since k > 0 and Q1 <= Q3; z-score and MAD are symmetric around

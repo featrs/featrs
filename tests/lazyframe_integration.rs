@@ -267,7 +267,7 @@ fn fit_lazy_equals_fit() {
         .collect()
         .unwrap();
     let b = minmax_lazy
-        .transform_lazy(df.clone().lazy())
+        .transform_lazy(df.lazy())
         .unwrap()
         .collect()
         .unwrap();

@@ -444,7 +444,7 @@ impl Transform<DataFrame> for PowerTransformer {
             )
         })?;
 
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let lambda = p.lambda;
@@ -521,7 +521,7 @@ impl InverseTransform<DataFrame> for PowerTransformer {
             )
         })?;
         let method = self.method;
-        let mut out = x.clone();
+        let mut out = x;
 
         for p in params {
             let lambda = p.lambda;

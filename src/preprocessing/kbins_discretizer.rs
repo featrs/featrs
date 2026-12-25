@@ -974,7 +974,7 @@ impl Transform<DataFrame> for KBinsDiscretizer {
 
         match self.encode {
             EncodeMode::Ordinal => {
-                let mut out = x.clone();
+                let mut out = x;
                 for be in bins {
                     let edges = be.edges.clone();
                     replace_f64_column(
@@ -2218,7 +2218,7 @@ mod tests {
         assert_unfitted(&kb, &df);
 
         let mut kb = kb.encode(EncodeMode::Ordinal);
-        kb.fit(df.clone()).unwrap();
+        kb.fit(df).unwrap();
         assert_eq!(kb.effective_bins("x"), Some(2));
     }
 

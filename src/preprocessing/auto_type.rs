@@ -377,7 +377,6 @@ impl AutoTypeDetector {
             match detected {
                 ColumnType::Categorical => {
                     let subset = x
-                        .clone()
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
                     let mut enc = OneHotEncoder::new().max_output_cells(self.max_output_cells);
@@ -391,7 +390,6 @@ impl AutoTypeDetector {
                 }
                 ColumnType::HighCardinality => {
                     let subset = x
-                        .clone()
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
                     let mut fh = FeatureHasher::new(&[name.as_str()], self.hash_buckets)
@@ -482,7 +480,7 @@ impl Transform<DataFrame> for AutoTypeDetector {
                                 name
                             ))
                         })?;
-                    let subset = x.clone().select([name.as_str()]).map_err(|_| {
+                    let subset = x.select([name.as_str()]).map_err(|_| {
                         Error::InvalidInput(format!(
                             "AutoTypeDetector.transform: input column '{name}' not found."
                         ))

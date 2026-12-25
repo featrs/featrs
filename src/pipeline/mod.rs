@@ -633,7 +633,7 @@ mod tests {
         let scaler = StandardScaler::new();
         let mut pipeline = Pipeline::new(vec![("scaler".into(), Box::new(scaler))]).unwrap();
         let df = make_test_df();
-        pipeline.fit(df.clone()).unwrap();
+        pipeline.fit(df).unwrap();
 
         // Transform a dataframe missing column "a", causing an InvalidInput error.
         let col_b = Column::from(Series::new("b".into(), &[2.0f64, 4.0, 6.0]));
