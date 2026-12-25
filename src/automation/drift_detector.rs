@@ -40,7 +40,8 @@
 //! [`Auto`](DriftStatTest::Auto) uses the Kolmogorov–Smirnov test for numeric
 //! columns and the chi-squared test for categorical ones. Integer and float
 //! columns are numeric; `String`, `Categorical`, `Enum` and `Boolean` columns
-//! are categorical. Columns of any other dtype, such as dates and lists, are
+//! are categorical. Numbers are compared as `f64`, so integers beyond 2^53 are
+//! rounded. Columns of any other dtype, such as dates and lists, are
 //! reported as [`DriftStatus::NotApplicable`].
 //!
 //! # Missing values
@@ -54,12 +55,29 @@
 //!
 //! The p-value tests answer whether the samples differ at all. With many rows
 //! they flag shifts too small to matter, and with `alpha = 0.05` about one
-//! stable column in twenty is flagged by chance. The other tests answer how
-//! large the shift is, but on small samples noise alone raises them: without
-//! drift, the PSI of `b` bins averages about
-//! `(b - 1) * (1 / n_reference + 1 / n_current)`. That is 0.36 for 10 bins and
-//! 50 rows on each side, already above the default threshold. Use fewer bins
-//! or raise `min_samples` for a small batch.
+//! stable column in twenty is flagged by chance. When the two sides differ
+//! much in size, the smaller one limits what they can detect: a million
+//! reference rows against 100 current rows are about as sensitive as 100 rows
+//! against a known distribution.
+//!
+//! The other tests answer how large the shift is, but sampling noise alone
+//! raises them on small samples. Share of stable, normally distributed columns
+//! flagged with the default thresholds, by rows on each side:
+//!
+//! | Rows | PSI | JS | Wasserstein |
+//! |---|---|---|---|
+//! | 50 | 78% | 69% | 100% |
+//! | 100 | 23% | 15% | 94% |
+//! | 200 | 1% | 0% | 69% |
+//! | 500 | 0% | 0% | 20% |
+//! | 1000 | 0% | 0% | 4% |
+//!
+//! Raise the threshold or `min_samples`, or use fewer bins, for small batches.
+//!
+//! PSI and JS compare bin counts, so they don't see a shift that stays inside
+//! one bin. The outer bins are open: a column of zeros and ones whose ones
+//! all become 1000 has a PSI of 0. The Kolmogorov–Smirnov and Wasserstein
+//! tests do see it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
@@ -68,7 +86,7 @@ use polars::prelude::*;
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
 use crate::traits::{Error, Fit, Result};
-use crate::util::{finite_f64_values, require_finite};
+use crate::util::finite_f64_values;
 
 /// Share given to an empty bin or an unseen category in the PSI, whose
 /// logarithm is undefined at zero.
@@ -128,9 +146,11 @@ pub struct DriftConfig {
     pub wasserstein_threshold: f64,
     /// Usable values a column needs on each side to be tested. Default: `50`.
     pub min_samples: usize,
-    /// Largest number of bins a numeric column is cut into for
+    /// Quantile bins a numeric column is cut into for
     /// [`PSI`](DriftStatTest::PSI) and [`JS`](DriftStatTest::JS). Repeated
-    /// values can make it fewer. Default: `10`.
+    /// values can make it fewer. A value common enough to fill a bin gets one
+    /// of its own, which can make it more, but never twice as many.
+    /// Default: `10`.
     pub bins_for_psi: usize,
     /// Reference values kept per column for
     /// [`KSTest`](DriftStatTest::KSTest) and
@@ -240,7 +260,8 @@ pub struct ColumnDriftInfo {
     pub is_drifted: bool,
     /// The divergence or distance, for `PSI`, `JS` and `WassDistance`. The
     /// Wasserstein distance is in the units of the column here, and in
-    /// reference standard deviations in `statistic`.
+    /// reference standard deviations in `statistic`. It is infinite when it
+    /// is too large for `f64`.
     pub distribution_diff: Option<f64>,
 }
 
@@ -334,9 +355,8 @@ impl DriftDetector {
     /// # Errors
     ///
     /// - [`Error::NotFitted`] before a successful `fit`.
-    /// - [`Error::InvalidInput`] when a reference column is missing, when a
-    ///   column has another dtype than in the reference (cast it first), or
-    ///   when a Wasserstein distance is too large for `f64`.
+    /// - [`Error::InvalidInput`] when a reference column is missing, or when a
+    ///   column has another dtype than in the reference (cast it first).
     pub fn detect(&self, current: &DataFrame) -> Result<DriftReport> {
         if !self.fitted {
             return Err(Error::NotFitted(
@@ -383,12 +403,16 @@ impl DriftDetector {
         for r in &self.reference {
             match current.column(&r.name) {
                 Err(_) => missing.push(format!("'{}'", r.name)),
-                Ok(col) if col.dtype() != &r.dtype => retyped.push(format!(
-                    "'{}' (reference {}, current {})",
-                    r.name,
-                    r.dtype,
-                    col.dtype()
-                )),
+                Ok(col) if col.dtype() != &r.dtype => {
+                    let (reference, current) = (r.dtype.to_string(), col.dtype().to_string());
+                    // Two enums print alike when only their categories differ.
+                    let detail = if reference == current {
+                        format!("{reference} with other categories")
+                    } else {
+                        format!("reference {reference}, current {current}")
+                    };
+                    retyped.push(format!("'{}' ({detail})", r.name));
+                }
                 Ok(_) => {}
             }
         }
@@ -489,11 +513,7 @@ impl DriftDetector {
             let p = ks_p_value(statistic, values.len(), current.len());
             return Ok(self.significance(statistic, p));
         }
-        let distance = require_finite(
-            wasserstein(values, current),
-            "DriftDetector.detect",
-            &format!("column '{}' Wasserstein distance", reference.name),
-        )?;
+        let distance = wasserstein(values, current);
         let statistic = distance / std;
         Ok(Outcome {
             statistic,
@@ -566,7 +586,8 @@ impl DriftDetector {
                 self.config.min_samples,
             )));
         }
-        if values[0] == values[n - 1] {
+        // A subnormal range is noise whose standard deviation can round to 0.
+        if values[n - 1] - values[0] < f64::MIN_POSITIVE {
             return Ok(not_applicable("the reference column is constant".into()));
         }
         Ok(if matches!(test, DriftStatTest::PSI | DriftStatTest::JS) {
@@ -596,7 +617,6 @@ impl Fit<DataFrame> for DriftDetector {
     /// reports it as [`DriftStatus::Skipped`].
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.fitted = false;
-        self.reference.clear();
         self.config.validate()?;
         if x.width() == 0 || x.height() < self.config.min_samples {
             return Err(Error::InvalidInput(format!(
@@ -729,9 +749,10 @@ fn std_of_sorted(sorted: &[f64]) -> f64 {
     variance.sqrt() * scale / half
 }
 
-/// Upper edges that cut sorted, not all equal values into at most `bins` bins
-/// of similar size. A value belongs to the first bin whose edge is not below
-/// it, and values above the last edge go to a final open bin.
+/// Upper edges that cut sorted, not all equal values into about `bins` bins of
+/// similar size, and always fewer than `2 * bins`. A value belongs to the
+/// first bin whose edge is not below it, and values above the last edge go to
+/// a final open bin.
 ///
 /// A value common enough to fill a bin by itself gets its own bin, so a shift
 /// between it and the values next to it is not hidden inside one bin.
@@ -740,20 +761,16 @@ fn quantile_edges(sorted: &[f64], bins: usize) -> Vec<f64> {
     let max = sorted[n - 1];
     let bins = bins.min(n);
     let mut edges = Vec::with_capacity(bins);
-    let mut previous = None;
     for i in 1..bins {
         let value = sorted[(i as u128 * n as u128).div_ceil(bins as u128) as usize - 1];
-        let repeated = previous == Some(value);
-        if repeated || value == max {
-            let first = sorted.partition_point(|v| *v < value);
-            if first > 0 {
-                edges.push(sorted[first - 1]);
-            }
+        let first = sorted.partition_point(|v| *v < value);
+        let count = sorted[first..].partition_point(|v| *v == value);
+        if first > 0 && count >= n.div_ceil(bins) {
+            edges.push(sorted[first - 1]);
         }
         if value != max {
             edges.push(value);
         }
-        previous = Some(value);
     }
     edges.sort_unstable_by(f64::total_cmp);
     edges.dedup();
@@ -836,7 +853,13 @@ fn wasserstein(a: &[f64], b: &[f64]) -> f64 {
         if let Some(next) = next
             && x != y
         {
-            area += (x - y).abs() * (next - value);
+            let (share, gap) = ((x - y).abs(), next - value);
+            // The gap alone can overflow where its share of the area doesn't.
+            area += if gap.is_finite() {
+                share * gap
+            } else {
+                share * next - share * value
+            };
         }
     });
     area
@@ -1163,6 +1186,39 @@ mod tests {
     }
 
     #[test]
+    fn a_value_on_one_quantile_gets_its_own_bin() {
+        // 3 holds 10.5% of the rows but only one decile, next to a rarer 2.
+        let levels = |counts: [usize; 5]| {
+            let values = (1..).zip(counts);
+            numbers(
+                "x",
+                values.flat_map(|(v, n)| vec![f64::from(v); n]).collect(),
+            )
+        };
+        let reference = levels([120, 70, 105, 400, 305]);
+        let current = levels([120, 175, 0, 400, 305]);
+        for (test, expected) in [
+            (DriftStatTest::PSI, 0.8259521438333858),
+            (DriftStatTest::JS, 0.0692677303505877),
+        ] {
+            let c = run(config(test), reference.clone(), current.clone());
+            assert_relative_eq!(c.statistic, expected, epsilon = 1e-9);
+            assert!(c.is_drifted);
+        }
+    }
+
+    #[test]
+    fn common_values_never_double_the_bins() {
+        // Nine common values with a rare one below each.
+        let mut values: Vec<f64> = (0..9).map(|i| f64::from(i) - 0.5).collect();
+        values.extend((0..9).flat_map(|i| vec![f64::from(i); 110]));
+        values.sort_unstable_by(f64::total_cmp);
+        let edges = quantile_edges(&values, 10);
+        assert_eq!(edges.len(), 17);
+        assert!(bin_counts(&values, &edges).iter().all(|n| *n > 0));
+    }
+
+    #[test]
     fn quantile_edges_cut_the_reference_into_equal_bins() {
         let mut values = uniform(1000, 0.0);
         values.sort_unstable_by(f64::total_cmp);
@@ -1294,6 +1350,22 @@ mod tests {
             message(frame(vec![x.clone(), retyped])).contains("'y' (reference f64, current i32)")
         );
 
+        let level = |other: &str| {
+            let categories = FrozenCategories::new(["a", other]).unwrap();
+            let col = labels("e", &[("a", 60)]);
+            frame(vec![
+                col.cast(&DataType::from_frozen_categories(categories))
+                    .unwrap(),
+            ])
+        };
+        let mut enums = DriftDetector::default();
+        enums.fit(level("b")).unwrap();
+        let error = enums.detect(&level("c")).unwrap_err().to_string();
+        assert!(
+            error.contains("'e' (enum with other categories)"),
+            "{error}"
+        );
+
         // Column order doesn't matter, and a new column is not drift.
         let report = detector.detect(&frame(vec![z, y, x])).unwrap();
         let names: Vec<_> = report
@@ -1362,12 +1434,26 @@ mod tests {
             1.5e308
         );
 
-        let mut detector = DriftDetector::new(config(DriftStatTest::WassDistance));
-        detector
-            .fit(frame(vec![numbers("x", wide(-1e308))]))
-            .unwrap();
-        let far = frame(vec![numbers("x", vec![1.7e308; 60])]);
-        assert!(matches!(detector.detect(&far), Err(Error::InvalidInput(_))));
+        let wass = || config(DriftStatTest::WassDistance);
+        // A gap above f64::MAX that only a tenth of the rows cross.
+        let ends = |low: usize| {
+            let mut v = vec![-1e308; low];
+            v.extend(vec![1e308; 60 - low]);
+            numbers("x", v)
+        };
+        let c = run(wass(), ends(30), ends(24));
+        assert_relative_eq!(c.distribution_diff.unwrap(), 2e307, max_relative = 1e-9);
+        assert_relative_eq!(c.statistic, 0.2, max_relative = 1e-9);
+        // A distance that doesn't fit is infinite, and drift.
+        let low = numbers("x", wide(-1.0).iter().map(|v| v * 1e308 - 7e307).collect());
+        let c = run(wass(), low, numbers("x", vec![1.7e308; 60]));
+        assert_eq!(c.distribution_diff, Some(f64::INFINITY));
+        assert!(c.is_drifted);
+        // A spread too small for f64 counts as constant.
+        let mut tiny = vec![0.0; 59];
+        tiny.push(5e-324);
+        let c = run(wass(), numbers("x", tiny.clone()), numbers("x", tiny));
+        assert!(matches!(c.status, DriftStatus::NotApplicable { .. }));
     }
 
     #[test]
