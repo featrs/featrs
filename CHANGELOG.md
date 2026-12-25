@@ -117,6 +117,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,
+  like the other encoders, instead of marking itself fitted with no categories
+  (#744).
 - `SelectKBest` ranks a `NaN` score after every number, `-inf` included,
   as `SelectPercentile` does. It used to rank `NaN` first and select that
   column over every finite score (#226).
