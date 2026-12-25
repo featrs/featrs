@@ -48,6 +48,16 @@ FITTED_ATTRIBUTES = {
 }
 
 
+# The parameter that turns an attribute off.
+SWITCHES = {
+    ("StandardScaler", "mean_"): "with_mean",
+    ("StandardScaler", "var_"): "with_std",
+    ("StandardScaler", "scale_"): "with_std",
+    ("RobustScaler", "center_"): "with_centering",
+    ("RobustScaler", "scale_"): "with_scaling",
+}
+
+
 @pytest.mark.parametrize(("ours", "theirs"), PAIRS, ids=lambda p: repr(p))
 def test_fitted_attributes_match_sklearn(ours, theirs, rng) -> None:
     X = np.column_stack([rng.normal(5, 2, 200), rng.uniform(-10, 10, 200)])
@@ -57,9 +67,9 @@ def test_fitted_attributes_match_sklearn(ours, theirs, rng) -> None:
     theirs.fit(X)
     for name in FITTED_ATTRIBUTES[type(ours).__name__]:
         got = getattr(ours, name)
-        if got is None:
-            # Turned off by with_mean / with_std; scikit-learn may still report it.
-            assert name in ("mean_", "var_", "scale_", "center_")
+        if not ours.get_params().get(SWITCHES.get((type(ours).__name__, name)), True):
+            # Turned off; scikit-learn may still report it.
+            assert got is None, name
             continue
         np.testing.assert_allclose(got, getattr(theirs, name), rtol=1e-10, err_msg=name)
 

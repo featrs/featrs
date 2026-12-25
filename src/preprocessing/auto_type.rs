@@ -380,7 +380,7 @@ impl AutoTypeDetector {
                         .select([name.as_str()])
                         .map_err(|e| Error::Computation(e.to_string()))?;
                     let mut enc = OneHotEncoder::new().max_output_cells(self.max_output_cells);
-                    enc.fit(subset.clone()).map_err(|e| {
+                    enc.fit(subset).map_err(|e| {
                         Error::Computation(format!(
                             "AutoType.fit: one-hot failed on '{}': {}",
                             name, e
@@ -394,7 +394,7 @@ impl AutoTypeDetector {
                         .map_err(|e| Error::Computation(e.to_string()))?;
                     let mut fh = FeatureHasher::new(&[name.as_str()], self.hash_buckets)
                         .max_output_cells(self.max_output_cells);
-                    fh.fit(subset.clone()).map_err(|e| {
+                    fh.fit(subset).map_err(|e| {
                         Error::Computation(format!(
                             "AutoType.fit: hashing failed on '{}': {}",
                             name, e
@@ -1080,7 +1080,7 @@ mod tests {
         let mut atd = AutoTypeDetector::new().cat_threshold(2).hash_buckets(2);
         atd.fit(df.clone()).unwrap();
 
-        let out = atd.transform(df.clone()).unwrap();
+        let out = atd.transform(df).unwrap();
 
         let expected = [
             "first_hashed_0",

@@ -2837,7 +2837,7 @@ mod tests {
             }
             let mut batched = StandardScaler::new();
             batched.partial_fit(df.clone()).unwrap();
-            batched.partial_fit(df.clone()).unwrap();
+            batched.partial_fit(df).unwrap();
             assert!(
                 matches!(batched.finalize_fit(), Err(Error::Computation(_))),
                 "{value}"

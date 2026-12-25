@@ -670,7 +670,7 @@ mod tests {
                 .collect();
             let mut normalizer = Normalizer::new(norm);
             normalizer.fit(df.clone()).unwrap();
-            let out = normalizer.transform(df.clone()).unwrap();
+            let out = normalizer.transform(df).unwrap();
 
             for i in 0..rows {
                 let row: Vec<f64> = data.iter().filter_map(|col| col[i]).collect();

@@ -112,7 +112,9 @@ class MinMaxScaler(InverseTransformMixin, FeatrsTransformer):
         ``feature_range``.
     min_ : ndarray of shape (n_features_in_,)
         Per-feature offset, ``min - data_min_ * scale_``, so that
-        ``X * scale_ + min_`` is the transformed value.
+        ``X * scale_ + min_`` is the transformed value. For extreme data or
+        feature ranges these float64 coefficients can overflow or underflow
+        where ``transform``, which does not use them, stays finite.
 
     Features that are not scaled (non-``Float64`` columns) are ``nan``.
     """

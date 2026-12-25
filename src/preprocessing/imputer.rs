@@ -465,7 +465,7 @@ impl Fit<DataFrame> for SimpleImputer {
                     compensated_mean(&all_vals)
                 }
                 Strategy::Median => {
-                    let mut sorted = all_vals.clone();
+                    let mut sorted = all_vals;
                     sorted.sort_by(|a, b| a.total_cmp(b));
                     if sorted.is_empty() {
                         return Err(self.all_missing_error(&name, "median"));

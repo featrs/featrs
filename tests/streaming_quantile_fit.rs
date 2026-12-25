@@ -349,7 +349,7 @@ fn quantile_transformer_ranks_are_within_the_rank_tolerance() {
         let want = column(&eager.transform(whole.clone()).unwrap(), "x");
         let mut t = QuantileTransformer::new();
         t.fit_batches(batches(&values, n_batches, order)).unwrap();
-        let got = column(&t.transform(whole.clone()).unwrap(), "x");
+        let got = column(&t.transform(whole).unwrap(), "x");
         let errors: Vec<f64> = got
             .iter()
             .zip(&want)
