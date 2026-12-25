@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 from ._base import FeatrsTransformer
 
@@ -58,6 +58,7 @@ class PolynomialFeatures(FeatrsTransformer):
     """
 
     _native_name = "PolynomialFeatures"
+    _columns_in_names: ClassVar[Literal["first", "all", "none"]] = "all"
 
     def __init__(
         self, *, degree: int = 2, interaction_only: bool = False, include_bias: bool = True
@@ -92,6 +93,7 @@ class InteractionFeatures(FeatrsTransformer):
     """
 
     _native_name = "InteractionFeatures"
+    _columns_in_names: ClassVar[Literal["first", "all", "none"]] = "all"
 
     def __init__(
         self, *, columns: Sequence[str] | None = None, include_self_products: bool = False
@@ -135,6 +137,7 @@ class RatioFeatures(FeatrsTransformer):
     """
 
     _native_name = "RatioFeatures"
+    _columns_in_names: ClassVar[Literal["first", "all", "none"]] = "all"
 
     def __init__(
         self,

@@ -117,6 +117,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python: `get_feature_names_out(input_features)` of a transformer fitted on an
+  array uses the given names in generated names too (`a_lag_1`, `a_x_b`), which
+  kept `x0`, `x1` before (#659).
 - `SelectKBest` ranks a `NaN` score after every number, `-inf` included,
   as `SelectPercentile` does. It used to rank `NaN` first and select that
   column over every finite score (#226).

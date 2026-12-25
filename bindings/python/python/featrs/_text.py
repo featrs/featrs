@@ -22,6 +22,7 @@ class _Vectorizer(FeatrsTransformer):
     _array_dtype: ClassVar[ArrayDtype] = "string"
     _accepts_strings: ClassVar[bool] = True
     _casts_categoricals: ClassVar[bool] = True
+    _columns_in_names: ClassVar[Literal["first", "all", "none"]] = "none"
 
     column: str | None
     ngram_range: tuple[int, int]

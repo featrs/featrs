@@ -15,8 +15,9 @@ pickling. scikit-learn is imported lazily, only by ``__sklearn_tags__``.
 from __future__ import annotations
 
 import inspect
+import re
 import sys
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import polars as pl
@@ -45,6 +46,8 @@ if TYPE_CHECKING:
 __all__ = ["FeatrsTransformer", "InverseTransformMixin", "SupervisedMixin"]
 
 _STATE_VERSION = 1
+# A column name of array input (x0, x1, ...) as a whole word of an output name.
+_ARRAY_NAME = re.compile(r"(?<![^\W_])x\d+(?![^\W_])")
 _OUTPUTS: dict[str | None, OutputKind | None] = {
     None: None,
     "default": None,
@@ -79,6 +82,9 @@ class FeatrsTransformer:
     #: Whether each output row depends only on the matching input row.
     #: False for time-series transformers (lags, rolling windows, ...).
     _row_independent: ClassVar[bool] = True
+    #: Which column names an output name holds: only the first word that is
+    #: one (the rest can be a learned category), all of them, or none (terms).
+    _columns_in_names: ClassVar[Literal["first", "all", "none"]] = "first"
     #: Why fitted state cannot be pickled, for classes whose native
     #: ``SERIALIZABLE`` is false.
     _unpicklable_reason: ClassVar[str] = "featrs cannot serialize its fitted state"
@@ -306,8 +312,14 @@ class FeatrsTransformer:
             if fitted is None and names != array_names(self.n_features_in_):
                 # Array-fitted transformers know their columns as x0, x1, ...
                 out = core.feature_names_out(array_names(self.n_features_in_))
-                mapping = dict(zip(array_names(self.n_features_in_), names, strict=True))
-                return np.asarray([mapping.get(n, n) for n in out], dtype=object)
+                if self._columns_in_names != "none":
+                    mapping = dict(zip(array_names(self.n_features_in_), names, strict=True))
+                    count = 1 if self._columns_in_names == "first" else 0  # 0: no limit
+                    out = [
+                        _ARRAY_NAME.sub(lambda m: mapping.get(m[0], m[0]), n, count=count)
+                        for n in out
+                    ]
+                return np.asarray(out, dtype=object)
         return np.asarray(core.feature_names_out(names), dtype=object)
 
     def set_output(self, *, transform: str | None = None) -> Self:
