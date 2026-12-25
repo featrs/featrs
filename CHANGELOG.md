@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `DriftDetector` (experimental) in `src/automation/drift_detector.rs`: fit it
+  on a reference frame, then `detect` reports which columns of a later frame
+  have shifted, using a Kolmogorov–Smirnov, chi-squared, PSI, Jensen-Shannon
+  or Wasserstein comparison per column (#92).
 - `FClassif` (so `SelectKBest` and `SelectPercentile` with `f_classif`) and
   `MutualInformationSelector` with `MITask::Classification` accept `String` and
   `Categorical` class names as the target, scored as class indices. Regression
