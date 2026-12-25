@@ -77,7 +77,10 @@ impl TransformLazy for Reshape {
 
 impl FeatureNamesOut for Reshape {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        Ok(input_columns.to_vec())
+        Ok(match self.active_shape() {
+            Shape::DropColumns => Vec::new(),
+            _ => input_columns.to_vec(),
+        })
     }
 }
 
@@ -187,4 +190,39 @@ fn valid_pipeline_still_fits_and_transforms_lazily() {
     p.fit_lazy(frame().lazy()).unwrap();
     let out = p.transform_lazy(frame().lazy()).unwrap().collect().unwrap();
     assert_eq!(out.shape(), (3, 2));
+}
+
+#[test]
+fn feature_names_out_rejects_step_that_returns_no_columns() {
+    // A single step is not transformed during fit, so fit succeeds and the
+    // zero-column check is exercised by feature_names_out (#746).
+    let input = vec!["a".to_string(), "b".to_string()];
+
+    let mut lazy = LazyPipeline::new(vec![(
+        "drop".into(),
+        Box::new(Reshape::new(Shape::DropColumns)),
+    )])
+    .unwrap();
+    lazy.fit(frame()).unwrap();
+    let lazy_err = lazy.feature_names_out(&input).unwrap_err();
+    assert!(
+        matches!(&lazy_err, Error::InvalidInput(msg)
+            if msg == "LazyPipeline: step 0 ('drop') failed during feature_names_out: returned 0 columns."),
+        "expected InvalidInput naming the step, got {lazy_err:?}"
+    );
+
+    // The eager pipeline reports the same error, named for its own type.
+    let mut eager = Pipeline::new(vec![(
+        "drop".into(),
+        Box::new(Reshape::new(Shape::DropColumns)),
+    )])
+    .unwrap();
+    eager.fit(frame()).unwrap();
+    let eager_err = eager.feature_names_out(&input).unwrap_err();
+    assert_eq!(
+        lazy_err
+            .to_string()
+            .replacen("LazyPipeline: step", "Pipeline: step", 1),
+        eager_err.to_string()
+    );
 }
