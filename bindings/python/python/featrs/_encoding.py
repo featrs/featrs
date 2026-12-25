@@ -16,6 +16,8 @@ import warnings
 from collections.abc import Sequence
 from typing import Any, ClassVar, Literal
 
+import numpy as np
+import numpy.typing as npt
 import polars as pl
 
 from ._base import FeatrsTransformer, SupervisedMixin
@@ -67,6 +69,13 @@ class _ColumnSelection(_StringEncoder):
         return [str(c) for c in self.columns]
 
 
+def _categories(est: FeatrsTransformer) -> list[npt.NDArray[np.object_]]:
+    """Fitted categories per input column; empty for a column with none."""
+    core: Any = est._check_fitted()
+    by_name: dict[str, list[str]] = dict(core.categories())
+    return [np.array(by_name.get(n, []), dtype=object) for n in est._input_names]
+
+
 class OneHotEncoder(_StringEncoder):
     """Encode each ``String`` column as one ``Float64`` 0/1 column per category.
 
@@ -90,6 +99,14 @@ class OneHotEncoder(_StringEncoder):
         Largest output (rows times one-hot columns) ``transform`` builds; a
         larger one raises :class:`~featrs.exceptions.InvalidInputError` before
         allocating. ``None`` uses featrs' default of 100,000,000 cells.
+
+    Attributes
+    ----------
+    categories_ : list of ndarray
+        The categories of each input column, in input order and, within a
+        column, in output order. Includes the category ``drop_first`` drops.
+        Empty for a column that is not encoded (not ``String``, or entirely
+        null at fit time).
 
     Notes
     -----
@@ -121,6 +138,11 @@ class OneHotEncoder(_StringEncoder):
         self.drop_first = drop_first
         self.max_output_cells = max_output_cells
 
+    @property
+    def categories_(self) -> list[npt.NDArray[np.object_]]:
+        """The categories of each input column, in input order."""
+        return _categories(self)
+
 
 class LabelEncoder(_StringEncoder):
     """Encode the categories of a single ``String`` column as ``0 .. n_classes - 1``.
@@ -136,6 +158,11 @@ class LabelEncoder(_StringEncoder):
         :class:`~featrs.exceptions.InvalidInputError`, ``"ignore"`` encodes it
         as null.
 
+    Attributes
+    ----------
+    classes_ : ndarray of shape (n_classes,)
+        The classes, each at the index of its code.
+
     Notes
     -----
     Unlike :class:`sklearn.preprocessing.LabelEncoder`, which encodes a
@@ -144,14 +171,20 @@ class LabelEncoder(_StringEncoder):
     column, and the fitted encoder is bound to that column. ``transform``
     accepts only a frame whose single column has the same name; any other
     frame raises :class:`~featrs.exceptions.InvalidInputError`. It has no
-    ``classes_`` attribute and no ``inverse_transform``. For several feature
-    columns use :class:`OrdinalEncoder`.
+    ``inverse_transform``. For several feature columns use
+    :class:`OrdinalEncoder`.
     """
 
     _native_name = "LabelEncoder"
 
     def __init__(self, *, handle_unknown: HandleUnknown = "error") -> None:
         self.handle_unknown = handle_unknown
+
+    @property
+    def classes_(self) -> npt.NDArray[np.object_]:
+        """The classes, each at the index of its code."""
+        core: Any = self._check_fitted()
+        return np.array(core.classes(), dtype=object)
 
 
 class OrdinalEncoder(_StringEncoder):
@@ -168,6 +201,13 @@ class OrdinalEncoder(_StringEncoder):
         ``fit``: ``"error"`` raises
         :class:`~featrs.exceptions.InvalidInputError`, ``"ignore"`` encodes it
         as null.
+
+    Attributes
+    ----------
+    categories_ : list of ndarray
+        The categories of each input column, in input order, each category at
+        the index of its code. Empty for a column that was entirely null at
+        fit time.
 
     Notes
     -----
@@ -189,6 +229,11 @@ class OrdinalEncoder(_StringEncoder):
 
     def __init__(self, *, handle_unknown: HandleUnknown = "error") -> None:
         self.handle_unknown = handle_unknown
+
+    @property
+    def categories_(self) -> list[npt.NDArray[np.object_]]:
+        """The categories of each input column, in input order."""
+        return _categories(self)
 
 
 class CountEncoder(_StringEncoder):

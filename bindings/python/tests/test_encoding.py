@@ -3,6 +3,8 @@ properties."""
 
 from __future__ import annotations
 
+import pickle
+
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -79,6 +81,63 @@ def test_one_hot_parity_with_sklearn(ours, theirs, frame) -> None:
     assert out.columns == list(theirs.get_feature_names_out())
     assert out.columns == list(ours.get_feature_names_out())
     assert set(out.dtypes) == {pl.Float64}
+
+
+def _assert_same_categories(ours, theirs) -> None:
+    assert len(ours) == len(theirs)
+    for a, b in zip(ours, theirs, strict=True):
+        assert a.dtype == object
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize(
+    ("ours", "theirs"),
+    [
+        (featrs.OneHotEncoder(), skp.OneHotEncoder()),
+        (featrs.OneHotEncoder(drop_first=True), skp.OneHotEncoder(drop="first")),
+        (featrs.OrdinalEncoder(), skp.OrdinalEncoder()),
+    ],
+    ids=["one_hot", "one_hot_drop_first", "ordinal"],
+)
+def test_categories_match_sklearn(ours, theirs, frame) -> None:
+    train = frame.select("plan", "city")
+    ours.fit(train)
+    theirs.fit(train.to_pandas())
+    _assert_same_categories(ours.categories_, theirs.categories_)
+    _assert_same_categories(pickle.loads(pickle.dumps(ours)).categories_, ours.categories_)
+
+
+def test_categories_are_empty_for_columns_without_any() -> None:
+    df = pl.DataFrame(
+        {"x": [1.0, 2.0], "none": [None, None], "c": ["b", "a"]},
+        schema_overrides={"none": pl.String},
+    )
+    one_hot = featrs.OneHotEncoder().fit(df)
+    _assert_same_categories(one_hot.categories_, [[], [], ["a", "b"]])
+    ordinal = featrs.OrdinalEncoder().fit(df.drop("x"))
+    _assert_same_categories(ordinal.categories_, [[], ["a", "b"]])
+
+
+def test_label_encoder_classes_match_sklearn(frame) -> None:
+    ours = featrs.LabelEncoder().fit(frame.select("city"))
+    theirs = skp.LabelEncoder().fit(frame["city"].to_numpy())
+    np.testing.assert_array_equal(ours.classes_, theirs.classes_)
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(ours)).classes_, ours.classes_)
+
+
+@pytest.mark.parametrize(
+    ("cls", "attribute"),
+    [
+        (featrs.OneHotEncoder, "categories_"),
+        (featrs.OrdinalEncoder, "categories_"),
+        (featrs.LabelEncoder, "classes_"),
+    ],
+)
+def test_fitted_attributes_need_fit(cls, attribute) -> None:
+    est = cls()
+    assert not hasattr(est, attribute)
+    with pytest.raises(NotFittedError):
+        getattr(est, attribute)
 
 
 def test_one_hot_unknown_error_vs_ignore() -> None:

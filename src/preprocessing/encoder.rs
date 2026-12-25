@@ -268,6 +268,21 @@ impl OneHotEncoder {
         self
     }
 
+    /// The fitted categories of each encoded column, in output order, or
+    /// `None` before `fit`. The first category is listed even when
+    /// [`drop_first`](Self::drop_first) leaves it out of the output.
+    pub fn categories(&self) -> Option<Vec<(&str, Vec<&str>)>> {
+        let cats = self.categories.as_ref()?;
+        Some(
+            cats.iter()
+                .map(|cat| {
+                    let categories = cat.categories.iter().map(String::as_str).collect();
+                    (cat.column.as_str(), categories)
+                })
+                .collect(),
+        )
+    }
+
     /// Check the name budget before allocating any generated names and return
     /// the output width. Every emitted name consumes at least one byte.
     fn check_output_names(&self, cats: &[OneHotCategory]) -> Result<usize> {
@@ -538,6 +553,12 @@ impl LabelEncoder {
         self
     }
 
+    /// The fitted classes, each at the index of its code, or `None` before
+    /// `fit`.
+    pub fn classes(&self) -> Option<&[String]> {
+        self.classes.as_deref()
+    }
+
     /// The single fitted column, or an error naming what `transform` and
     /// `feature_names_out` received instead.
     fn check_columns<'a>(&'a self, names: &[&str], op: &str) -> Result<&'a str> {
@@ -700,6 +721,25 @@ impl OrdinalEncoder {
     pub fn handle_unknown(mut self, value: HandleUnknown) -> Self {
         self.handle_unknown = value;
         self
+    }
+
+    /// The fitted categories of each column, in fit order and each at the
+    /// index of its code, or `None` before `fit`. An all-null column has none.
+    pub fn categories(&self) -> Option<Vec<(&str, Vec<&str>)>> {
+        let cats = self.categories.as_ref()?;
+        Some(
+            cats.iter()
+                .map(|(column, mapping)| {
+                    let mut coded: Vec<(u32, &str)> = mapping
+                        .iter()
+                        .map(|(category, code)| (*code, category.as_str()))
+                        .collect();
+                    coded.sort_unstable();
+                    let categories = coded.into_iter().map(|(_, category)| category).collect();
+                    (column.as_str(), categories)
+                })
+                .collect(),
+        )
     }
 
     /// Create a new `OrdinalEncoder`. Unseen categories are rejected at
@@ -1646,6 +1686,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn encoders_report_their_fitted_categories() {
+        let cities = Series::new("city".into(), &[Some("b"), None, Some("a"), Some("b")]);
+        let empty = Series::new("none".into(), &[None::<&str>; 4]);
+        let df = DataFrame::new(4, vec![Column::from(cities), Column::from(empty)]).unwrap();
+
+        let mut one_hot = OneHotEncoder::new().drop_first(true);
+        assert!(one_hot.categories().is_none());
+        one_hot.fit(df.clone()).unwrap();
+        assert_eq!(one_hot.categories().unwrap(), [("city", vec!["a", "b"])]);
+
+        let mut ordinal = OrdinalEncoder::new();
+        assert!(ordinal.categories().is_none());
+        ordinal.fit(df.clone()).unwrap();
+        assert_eq!(
+            ordinal.categories().unwrap(),
+            [("city", vec!["a", "b"]), ("none", vec![])]
+        );
+
+        let mut label = LabelEncoder::new();
+        assert!(label.classes().is_none());
+        label.fit(df.select(["city"]).unwrap()).unwrap();
+        assert_eq!(label.classes().unwrap(), ["a", "b"]);
+    }
 
     /// Fitted categories that are not sorted (only a hand-edited model can
     /// hold them) still set the indicator of every matching output column.
