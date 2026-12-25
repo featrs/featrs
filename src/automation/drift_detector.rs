@@ -68,7 +68,7 @@
 //! |---|---|---|---|
 //! | 50 | 78% | 69% | 100% |
 //! | 100 | 23% | 15% | 94% |
-//! | 200 | 1% | 0% | 69% |
+//! | 200 | <1% | 0% | 69% |
 //! | 500 | 0% | 0% | 20% |
 //! | 1000 | 0% | 0% | 4% |
 //!
@@ -253,6 +253,7 @@ pub struct ColumnDriftInfo {
     /// Whether the column was tested.
     pub status: DriftStatus,
     /// Value of the test statistic, or `NaN` when the column was not tested.
+    /// The Wasserstein one is infinite when it is too large for `f64`.
     pub statistic: f64,
     /// p-value, for the tests that have one.
     pub p_value: Option<f64>,
@@ -405,9 +406,9 @@ impl DriftDetector {
                 Err(_) => missing.push(format!("'{}'", r.name)),
                 Ok(col) if col.dtype() != &r.dtype => {
                     let (reference, current) = (r.dtype.to_string(), col.dtype().to_string());
-                    // Two enums print alike when only their categories differ.
+                    // Nested dtypes and enums can print alike and still differ.
                     let detail = if reference == current {
-                        format!("{reference} with other categories")
+                        format!("both {reference}, but not the same categories or fields")
                     } else {
                         format!("reference {reference}, current {current}")
                     };
@@ -547,6 +548,20 @@ impl DriftDetector {
         }
     }
 
+    fn learn_frame(&self, x: &DataFrame) -> Result<Vec<ReferenceColumn>> {
+        self.config.validate()?;
+        if x.width() == 0 || x.height() < self.config.min_samples {
+            return Err(Error::InvalidInput(format!(
+                "DriftDetector.fit: the reference has {} rows and {} columns; \
+                 at least {} rows (min_samples) and 1 column are required.",
+                x.height(),
+                x.width(),
+                self.config.min_samples
+            )));
+        }
+        x.columns().iter().map(|col| self.learn(col)).collect()
+    }
+
     fn learn(&self, col: &Column) -> Result<ReferenceColumn> {
         let kind = kind_of(col.dtype());
         let test = resolve(self.config.test, kind);
@@ -616,23 +631,11 @@ impl Fit<DataFrame> for DriftDetector {
     /// single column with too few usable values is not an error: `detect`
     /// reports it as [`DriftStatus::Skipped`].
     fn fit(&mut self, x: DataFrame) -> Result<()> {
-        self.fitted = false;
-        self.config.validate()?;
-        if x.width() == 0 || x.height() < self.config.min_samples {
-            return Err(Error::InvalidInput(format!(
-                "DriftDetector.fit: the reference has {} rows and {} columns; \
-                 at least {} rows (min_samples) and 1 column are required.",
-                x.height(),
-                x.width(),
-                self.config.min_samples
-            )));
-        }
-        self.reference = x
-            .columns()
-            .iter()
-            .map(|col| self.learn(col))
-            .collect::<Result<_>>()?;
-        self.fitted = true;
+        // Nothing changes until all of `x` is checked and learned. A failed
+        // refit then leaves the detector unfitted.
+        let learned = self.learn_frame(&x);
+        self.fitted = learned.is_ok();
+        self.reference = learned?;
         Ok(())
     }
 }
@@ -1362,7 +1365,7 @@ mod tests {
         enums.fit(level("b")).unwrap();
         let error = enums.detect(&level("c")).unwrap_err().to_string();
         assert!(
-            error.contains("'e' (enum with other categories)"),
+            error.contains("'e' (both enum, but not the same categories or fields)"),
             "{error}"
         );
 
