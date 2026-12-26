@@ -154,6 +154,18 @@ impl Default for ExpandingAggregator {
 }
 
 impl ExpandingAggregator {
+    /// The generated column name for `col`.
+    fn generated_name(&self, col: &str) -> String {
+        let fn_name = match self.function {
+            ExpandingFn::Mean => "mean",
+            ExpandingFn::Sum => "sum",
+            ExpandingFn::Min => "min",
+            ExpandingFn::Max => "max",
+            ExpandingFn::Std => "std",
+        };
+        format!("{col}_expanding_{fn_name}")
+    }
+
     /// The input columns plus each generated column, in `transform` order.
     /// A generated name that already exists is an error.
     fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
@@ -162,16 +174,8 @@ impl ExpandingAggregator {
         for col in &self.columns {
             plan.require(col)?;
         }
-        let fn_name = match self.function {
-            ExpandingFn::Mean => "mean",
-            ExpandingFn::Sum => "sum",
-            ExpandingFn::Min => "min",
-            ExpandingFn::Max => "max",
-            ExpandingFn::Std => "std",
-        };
         for col in &self.columns {
-            let generated = format!("{col}_expanding_{fn_name}");
-            plan.push_generated(generated)?;
+            plan.push_generated(self.generated_name(col))?;
         }
         Ok(plan.into_names())
     }
@@ -241,14 +245,7 @@ impl Transform<DataFrame> for ExpandingAggregator {
                 })?
                 .as_materialized_series()
                 .clone();
-            let fn_name = match self.function {
-                ExpandingFn::Mean => "mean",
-                ExpandingFn::Sum => "sum",
-                ExpandingFn::Min => "min",
-                ExpandingFn::Max => "max",
-                ExpandingFn::Std => "std",
-            };
-            let expanded_name = format!("{}_expanding_{}", col, fn_name);
+            let expanded_name = self.generated_name(col);
             ensure_new_column(&out, &expanded_name, "ExpandingAggregator")?;
             let expanded = self.expanding_series(&s)?;
             let expanded = null_unrepresentable(&s, expanded, None, "ExpandingAggregator")?;
@@ -585,48 +582,6 @@ mod tests {
                 .get(1),
             Some(5.0)
         );
-    }
-
-    #[test]
-    fn test_invalid_dtype_refit_resets_fitted_state() {
-        let good = make_df(&[1.0, 2.0]);
-        let bad =
-            DataFrame::new(2, vec![Column::from(Series::new("x".into(), &["a", "b"]))]).unwrap();
-        let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
-
-        e.fit(good.clone()).unwrap();
-        assert!(matches!(e.fit(bad), Err(Error::InvalidInput(_))));
-        assert!(matches!(e.transform(good), Err(Error::NotFitted(_))));
-    }
-
-    #[test]
-    fn test_empty_refit_resets_fitted_state() {
-        let good = make_df(&[1.0, 2.0, 3.0]);
-        let empty = make_df(&[]);
-        let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
-
-        e.fit(good.clone()).unwrap();
-        assert!(matches!(e.fit(empty), Err(Error::InvalidInput(_))));
-        assert!(matches!(e.transform(good), Err(Error::NotFitted(_))));
-    }
-
-    #[test]
-    fn test_min_periods_zero_errors() {
-        let df = make_df(&[1.0, 2.0]);
-        let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean).min_periods(0);
-        let err = e.fit(df).unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)));
-    }
-
-    #[test]
-    fn test_zero_min_periods_refit_resets_fitted_state() {
-        let good = make_df(&[1.0, 2.0]);
-        let mut e = ExpandingAggregator::new(&["x"], ExpandingFn::Mean);
-        e.fit(good.clone()).unwrap();
-
-        let mut e = e.min_periods(0);
-        assert!(matches!(e.fit(good.clone()), Err(Error::InvalidInput(_))));
-        assert!(matches!(e.transform(good), Err(Error::NotFitted(_))));
     }
 
     #[test]

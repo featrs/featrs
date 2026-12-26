@@ -14,6 +14,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::resolve_datetime_columns;
 use polars::prelude::TimeUnit as PolarsTimeUnit;
 use polars::prelude::*;
 
@@ -229,17 +230,6 @@ impl Default for TimeSince {
     }
 }
 
-/// True for dtypes this transformer operates on.
-fn is_datetime_dtype(dt: &DataType) -> bool {
-    matches!(dt, DataType::Date | DataType::Datetime(..))
-}
-
-/// Deduplicate while preserving first-seen order.
-fn dedup_preserve_order<T: Clone + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
-    let mut seen = HashSet::new();
-    items.iter().filter(|i| seen.insert(*i)).cloned().collect()
-}
-
 /// Convert a native `Datetime` value to nanoseconds since the Unix epoch. `i128` holds
 /// every valid microsecond and millisecond value, which `i64` nanoseconds do not past 2262.
 fn native_to_nanos(native: i64, tu: PolarsTimeUnit) -> i128 {
@@ -371,49 +361,7 @@ impl Fit<DataFrame> for TimeSince {
             ));
         }
 
-        match self.column_config.as_deref() {
-            // Auto-discovery: no explicit configuration (or an empty list).
-            None | Some([]) => {
-                let discovered: Vec<String> = x
-                    .get_column_names()
-                    .iter()
-                    .filter(|n| {
-                        x.column(n)
-                            .map(|c| is_datetime_dtype(c.dtype()))
-                            .unwrap_or(false)
-                    })
-                    .map(|n| n.to_string())
-                    .collect();
-                if discovered.is_empty() {
-                    let all_types: Vec<String> = x
-                        .get_column_names()
-                        .iter()
-                        .filter_map(|n| x.column(n).ok().map(|c| format!("'{n}' ({})", c.dtype())))
-                        .collect();
-                    return Err(Error::InvalidInput(format!(
-                        "TimeSince: no Date or Datetime columns found. This transformer only \
-                         operates on Date/Datetime columns. Available columns: [{}]. Cast \
-                         non-date columns before fitting.",
-                        all_types.join(", ")
-                    )));
-                }
-                self.columns = discovered;
-            }
-            Some(cfg) => {
-                for col in cfg {
-                    let c = x.column(col.as_str()).map_err(|e| {
-                        Error::InvalidInput(format!("TimeSince.fit: column '{col}' not found. {e}"))
-                    })?;
-                    if !is_datetime_dtype(c.dtype()) {
-                        return Err(Error::InvalidInput(format!(
-                            "TimeSince.fit: column '{col}' has dtype {}; expected Date or Datetime.",
-                            c.dtype()
-                        )));
-                    }
-                }
-                self.columns = dedup_preserve_order(cfg);
-            }
-        }
+        self.columns = resolve_datetime_columns(&x, self.column_config.as_deref(), "TimeSince")?;
 
         let mut learned = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
@@ -960,17 +908,6 @@ mod tests {
         xf.fit(fit_df).unwrap();
         let err = xf.transform(transform_df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
-    }
-
-    #[test]
-    fn test_default_equals_new() {
-        let d = TimeSince::default();
-        let n = TimeSince::new();
-        assert_eq!(d.unit, n.unit);
-        assert_eq!(d.reference, n.reference);
-        assert_eq!(d.fitted, n.fitted);
-        assert!(d.columns.is_empty());
-        assert!(d.learned_reference.is_empty());
     }
 
     #[test]

@@ -64,6 +64,23 @@ def test_simple_imputer_parity_with_sklearn(ours, theirs, gappy) -> None:
     X_test = gappy[::-1] * 1.5
     np.testing.assert_allclose(a.transform(X_test), b.transform(X_test), rtol=1e-12)
     assert not np.isnan(a.transform(X_test)).any()
+    # scikit-learn keeps a constant fill as an object array.
+    np.testing.assert_allclose(a.statistics_, b.statistics_.astype(np.float64), rtol=1e-12)
+
+
+def test_simple_imputer_statistics_nan_for_columns_it_does_not_fill() -> None:
+    df = pl.DataFrame({"s": ["x", None], "a": [1.0, None], "b": [1.0, float("inf")], "k": [1, 2]})
+    est = featrs.SimpleImputer().fit(df)
+    np.testing.assert_array_equal(est.statistics_, [np.nan, 1.0, np.nan, np.nan])
+
+
+def test_simple_imputer_statistics_needs_fit_and_survives_pickling(gappy) -> None:
+    est = featrs.SimpleImputer(strategy="median")
+    assert not hasattr(est, "statistics_")
+    with pytest.raises(NotFittedError):
+        _ = est.statistics_
+    est.fit(gappy)
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(est)).statistics_, est.statistics_)
 
 
 def test_simple_imputer_most_frequent_tie_takes_smallest() -> None:
@@ -146,6 +163,7 @@ def test_missing_indicator_parity_with_sklearn(gappy) -> None:
     # featrs keeps the input and appends the indicators.
     np.testing.assert_array_equal(out[:, :3], X_test)
     np.testing.assert_array_equal(out[:, 3:], theirs.transform(X_test).astype(np.float64))
+    np.testing.assert_array_equal(ours.features_, theirs.features_)
     assert list(ours.get_feature_names_out()) == [
         "x0",
         "x1",
@@ -176,10 +194,23 @@ def test_missing_indicator_subset() -> None:
     df = pl.DataFrame({"a": [1.0, None], "b": [None, 2.0]})
     est = featrs.MissingIndicator(columns=["b"]).fit(df)
     assert est.transform(df).columns == ["a", "b", "b_missing"]
+    np.testing.assert_array_equal(est.features_, [1])
     with pytest.raises(InvalidInputError, match="not found"):
         featrs.MissingIndicator(columns=["zzz"]).fit(df)
     with pytest.raises(InvalidInputError, match="not found"):
         est.transform(pl.DataFrame({"a": [1.0]}))
+
+
+def test_missing_indicator_features_follow_indicator_order() -> None:
+    df = pl.DataFrame({"a": [1.0, None], "b": [None, 2.0], "c": [1.0, 2.0]})
+    est = featrs.MissingIndicator(columns=["c", "a"])
+    assert not hasattr(est, "features_")
+    with pytest.raises(NotFittedError):
+        _ = est.features_
+    est.fit(df)
+    assert est.transform(df).columns[3:] == ["c_missing", "a_missing"]
+    np.testing.assert_array_equal(est.features_, [2, 0])
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(est)).features_, [2, 0])
 
 
 def test_missing_indicator_name_collision() -> None:
@@ -269,19 +300,13 @@ def test_auto_imputer_thresholds(auto_frame) -> None:
     assert featrs.AutoImputer(skew_threshold=1e9).fit(auto_frame).column_types_["skewed"] == "mean"
 
 
-def test_auto_imputer_all_columns_dropped() -> None:
-    df = pl.DataFrame({"a": [None, None]}, schema={"a": pl.Float64})
-    est = featrs.AutoImputer().fit(df)
-    assert est.transform(df).width == 0
-    assert list(est.get_feature_names_out()) == []
-
-
 def test_auto_imputer_all_columns_dropped_keeps_row_count() -> None:
     df = pl.DataFrame({"a": [None, None]}, schema={"a": pl.Float64})
     est = featrs.AutoImputer()
     # Polars 1 cannot represent a frame with rows but no columns.
     polars_rows = 2 if int(pl.__version__.split(".")[0]) >= 2 else 0
     assert est.fit_transform(df).shape == (polars_rows, 0)
+    assert list(est.get_feature_names_out()) == []
     assert est.transform(df).shape == (polars_rows, 0)
     assert est.transform(df.to_pandas()).shape == (2, 0)
     with pytest.warns(UserWarning, match="does not have valid feature names"):

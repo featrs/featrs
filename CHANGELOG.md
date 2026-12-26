@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Python scalers expose them as scikit-learn's fitted attributes (`mean_`,
   `var_`, `scale_`, `data_min_`, `data_max_`, `data_range_`, `min_`,
   `center_`, `max_abs_`), in input order (part of #688).
+- Fitted state of the imputers: `SimpleImputer::statistics` (the fill value
+  of each column) and `MissingIndicator::columns` (the columns marked). The
+  Python classes expose them as `SimpleImputer.statistics_` and
+  `MissingIndicator.features_` (part of #688).
+- Fitted categories of the encoders: `OneHotEncoder::categories`,
+  `OrdinalEncoder::categories` and `LabelEncoder::classes`, exposed in Python
+  as `categories_` and `classes_` (part of #688).
+- Fitted state of `PowerTransformer` (`lambdas`), `QuantileTransformer`
+  (`quantiles`) and the text vectorizers (`vocabulary`, and `idf` of
+  `TFIDFVectorizer`), exposed in Python as `lambdas_`, `quantiles_`,
+  `vocabulary_` and `idf_` (part of #688).
 - Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
   fitted state of every leaf transformer. The `Auto*` transformers, pipeline
   and automation types, and an in-progress `FitPartial` batch fit are not
@@ -117,6 +128,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CachedPipeline` names itself, not `Pipeline`, when a step returns the wrong
+  number of rows or no columns (#745).
+- `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step
+  that returns no columns, as `Pipeline` does (#746).
+- `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,
+  like the other encoders, instead of marking itself fitted with no categories
+  (#744).
+- Python: `get_feature_names_out(input_features)` of a transformer fitted on an
+  array uses the given names in generated names too (`a_lag_1`, `a_x_b`), which
+  kept `x0`, `x1` before (#659).
 - `SelectKBest` ranks a `NaN` score after every number, `-inf` included,
   as `SelectPercentile` does. It used to rank `NaN` first and select that
   column over every finite score (#226).

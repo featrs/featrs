@@ -8,7 +8,9 @@
 //! stays eager: its steps are type-erased behind a trait whose vtable has no
 //! lazy method, so lazy support lives in this separate type.
 
-use crate::pipeline::{ensure_non_empty_rows, ensure_step_output_for};
+use crate::pipeline::{
+    ensure_non_empty_rows, ensure_step_output_for, feature_names_out_steps, wrap_step_error_for,
+};
 use crate::traits::lazy::collect_fit_frame;
 use crate::traits::{Error, FeatureNamesOut, Fit, FitLazy, Result, Transform, TransformLazy};
 use polars::prelude::{DataFrame, LazyFrame};
@@ -114,15 +116,7 @@ impl LazyPipeline {
 }
 
 fn wrap_step_error(e: Error, i: usize, name: &str, phase: &str) -> Error {
-    let msg = format!(
-        "LazyPipeline: step {} ('{}') failed during {}: {}",
-        i, name, phase, e,
-    );
-    match e {
-        Error::NotFitted(_) => Error::NotFitted(msg),
-        Error::InvalidInput(_) => Error::InvalidInput(msg),
-        Error::Computation(_) => Error::Computation(msg),
-    }
+    wrap_step_error_for("LazyPipeline", e, i, name, phase)
 }
 
 impl Fit<DataFrame> for LazyPipeline {
@@ -200,12 +194,12 @@ impl FeatureNamesOut for LazyPipeline {
                     .into(),
             ));
         }
-        let mut names = input_columns.to_vec();
-        for (i, (name, transformer)) in self.steps.iter().enumerate() {
-            names = transformer
-                .feature_names_out(&names)
-                .map_err(|e| wrap_step_error(e, i, name, "feature_names_out"))?;
-        }
-        Ok(names)
+        feature_names_out_steps(
+            "LazyPipeline",
+            self.steps
+                .iter()
+                .map(|(name, step)| (name.as_str(), &**step as &dyn FeatureNamesOut)),
+            input_columns,
+        )
     }
 }

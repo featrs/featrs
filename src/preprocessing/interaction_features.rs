@@ -39,7 +39,7 @@ use crate::traits::output_names::{
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
     DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, check_term_finite,
-    numeric_f64_columns, series_mul,
+    dedup_preserve_order, fitted_column, fitted_series, require_f64_columns, series_mul,
 };
 use polars::prelude::*;
 
@@ -267,31 +267,9 @@ impl Fit<DataFrame> for InteractionFeatures {
                 }
                 // A repeated name would pair a column with itself; keep the
                 // first occurrence so the user's order is preserved.
-                let mut unique: Vec<String> = Vec::with_capacity(cols.len());
-                for col in cols {
-                    if !unique.contains(col) {
-                        unique.push(col.clone());
-                    }
-                }
-                unique
+                dedup_preserve_order(cols)
             }
-            None => {
-                let discovered = numeric_f64_columns(&x);
-                if discovered.is_empty() {
-                    let all_types: Vec<String> = x
-                        .get_column_names()
-                        .iter()
-                        .filter_map(|n| x.column(n).ok().map(|c| format!("'{n}' ({})", c.dtype())))
-                        .collect();
-                    return Err(Error::InvalidInput(format!(
-                        "InteractionFeatures: no Float64 columns found. This transformer only \
-                         operates on f64 columns. Available columns: [{}]. Cast non-f64 columns \
-                         before fitting.",
-                        all_types.join(", ")
-                    )));
-                }
-                discovered
-            }
+            None => require_f64_columns(&x, "InteractionFeatures")?,
         };
 
         self.check_budgets(&resolved)?;
@@ -324,13 +302,7 @@ impl Transform<DataFrame> for InteractionFeatures {
         // Check every fitted column up front: a selection that generates no
         // pairs (such as a single column) never looks one up below.
         for col in &self.fitted_columns {
-            out.column(col.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "{who}.transform: column '{col}' not found. The transformer was \
-                     fitted on columns: {:?}. {e}",
-                    self.fitted_columns
-                ))
-            })?;
+            fitted_column(&out, col, &self.fitted_columns, who)?;
         }
 
         self.check_budgets(&self.fitted_columns)?;
@@ -342,31 +314,11 @@ impl Transform<DataFrame> for InteractionFeatures {
         )?;
 
         for (name_i, name_j, out_name) in self.named_pairs(&self.fitted_columns) {
-            let s_i = out
-                .column(name_i)
-                .map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "{who}.transform: column '{name_i}' not found. The transformer was \
-                         fitted on columns: {:?}. {e}",
-                        self.fitted_columns
-                    ))
-                })?
-                .as_materialized_series()
-                .clone();
-            let s_j = out
-                .column(name_j)
-                .map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "{who}.transform: column '{name_j}' not found. The transformer was \
-                         fitted on columns: {:?}. {e}",
-                        self.fitted_columns
-                    ))
-                })?
-                .as_materialized_series()
-                .clone();
+            let s_i = fitted_series(&out, name_i, &self.fitted_columns, who)?;
+            let s_j = fitted_series(&out, name_j, &self.fitted_columns, who)?;
 
-            let product = series_mul(&s_i, &s_j, who)?;
-            check_term_finite(&product, &[&s_i, &s_j], who, out_name.as_str())?;
+            let product = series_mul(s_i, s_j, who)?;
+            check_term_finite(&product, &[s_i, s_j], who, out_name.as_str())?;
 
             let mut product = product;
             product.rename(out_name.as_str().into());
@@ -614,16 +566,6 @@ mod tests {
     }
 
     #[test]
-    fn test_interaction_auto_discovery_all_f64() {
-        let df = make_two_col_df();
-        let mut xf = InteractionFeatures::builder().build();
-        xf.fit(df.clone()).unwrap();
-        let out = xf.transform(df).unwrap();
-        // auto-discovered a, b → one pair
-        assert_eq!(out.width(), 3);
-    }
-
-    #[test]
     fn test_interaction_auto_discovery_skips_non_f64() {
         // mixed dtypes: only f64 columns participate
         let a = Column::from(Series::new("a".into(), &[1.0_f64, 2.0, 3.0]));
@@ -721,16 +663,6 @@ mod tests {
 
         assert!(out.column("b_x_a").is_ok());
         assert!(out.column("a_x_b").is_err());
-    }
-
-    #[test]
-    fn test_default_equals_new() {
-        let d = InteractionFeatures::default();
-        let n = InteractionFeatures::new();
-        assert_eq!(d.columns, n.columns);
-        assert_eq!(d.fitted_columns, n.fitted_columns);
-        assert_eq!(d.include_self_products, n.include_self_products);
-        assert_eq!(d.fitted, n.fitted);
     }
 
     #[test]

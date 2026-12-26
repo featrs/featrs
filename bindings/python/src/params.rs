@@ -38,3 +38,11 @@ pub fn finite(param: &str, value: f64) -> PyResult<f64> {
         )))
     }
 }
+
+/// Require a budget of at least one.
+pub fn budget(param: &str, value: usize) -> PyResult<usize> {
+    if value == 0 {
+        return Err(invalid_param(format!("{param} must be >= 1, got 0")));
+    }
+    Ok(value)
+}

@@ -5,18 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from ._base import FeatrsTransformer
+from ._base import FeatrsTransformer, column_list
 
 __all__ = ["InteractionFeatures", "PolynomialFeatures", "RatioFeatures"]
-
-
-def _columns(columns: Sequence[str] | None) -> list[str] | None:
-    if columns is None:
-        return None
-    if isinstance(columns, str):
-        # A bare string is a sequence of characters; name it as one column.
-        return [columns]
-    return [str(c) for c in columns]
 
 
 class PolynomialFeatures(FeatrsTransformer):
@@ -58,6 +49,7 @@ class PolynomialFeatures(FeatrsTransformer):
     """
 
     _native_name = "PolynomialFeatures"
+    _columns_in_names = "all"
 
     def __init__(
         self, *, degree: int = 2, interaction_only: bool = False, include_bias: bool = True
@@ -92,6 +84,7 @@ class InteractionFeatures(FeatrsTransformer):
     """
 
     _native_name = "InteractionFeatures"
+    _columns_in_names = "all"
 
     def __init__(
         self, *, columns: Sequence[str] | None = None, include_self_products: bool = False
@@ -101,7 +94,7 @@ class InteractionFeatures(FeatrsTransformer):
 
     def _native_params(self) -> dict[str, Any]:
         return {
-            "columns": _columns(self.columns),
+            "columns": column_list(self.columns),
             "include_self_products": self.include_self_products,
         }
 
@@ -135,6 +128,7 @@ class RatioFeatures(FeatrsTransformer):
     """
 
     _native_name = "RatioFeatures"
+    _columns_in_names = "all"
 
     def __init__(
         self,
@@ -149,7 +143,7 @@ class RatioFeatures(FeatrsTransformer):
 
     def _native_params(self) -> dict[str, Any]:
         return {
-            "columns": _columns(self.columns),
+            "columns": column_list(self.columns),
             "include_reciprocal": self.include_reciprocal,
             "epsilon": float(self.epsilon),
         }

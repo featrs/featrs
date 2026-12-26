@@ -6,7 +6,8 @@
 use std::collections::HashSet;
 
 use polars::prelude::{
-    ChunkApply, ChunkFilter, ChunkedArray, DataFrame, DataType, Float64Type, IntoSeries, Series,
+    ChunkApply, ChunkFilter, ChunkedArray, Column, DataFrame, DataType, Float64Type, IntoSeries,
+    Series, StringChunked,
 };
 
 use crate::traits::{Error, Result};
@@ -27,6 +28,38 @@ pub fn numeric_f64_columns(df: &DataFrame) -> Vec<String> {
         .collect()
 }
 
+/// The values of `col` if it is `Float64`.
+///
+/// The dtype is checked first because `Column::f64` expands a constant column
+/// to full length, and builds a Polars error, before it reports a mismatch.
+pub(crate) fn f64_values(col: &Column) -> Option<&ChunkedArray<Float64Type>> {
+    if col.dtype() == &DataType::Float64 {
+        col.f64().ok()
+    } else {
+        None
+    }
+}
+
+/// The values of `col` if it is `String`. Checks the dtype first, as
+/// [`f64_values`] does.
+pub(crate) fn str_values(col: &Column) -> Option<&StringChunked> {
+    if col.dtype() == &DataType::String {
+        col.str().ok()
+    } else {
+        None
+    }
+}
+
+/// Every column of `df` as `'name' (dtype)`, comma-separated, for error text.
+pub(crate) fn column_dtypes(df: &DataFrame) -> String {
+    let columns: Vec<String> = df
+        .columns()
+        .iter()
+        .map(|c| format!("'{}' ({})", c.name(), c.dtype()))
+        .collect();
+    columns.join(", ")
+}
+
 /// Return the names of all `Float64` columns, or an `InvalidInput` error that
 /// lists every column and its dtype when none are `Float64`.
 ///
@@ -36,18 +69,102 @@ pub fn numeric_f64_columns(df: &DataFrame) -> Vec<String> {
 pub fn require_f64_columns(df: &DataFrame, who: &str) -> Result<Vec<String>> {
     let cols = numeric_f64_columns(df);
     if cols.is_empty() {
-        let all_types: Vec<String> = df
-            .get_column_names()
-            .iter()
-            .filter_map(|n| df.column(n).ok().map(|c| format!("'{n}' ({})", c.dtype())))
-            .collect();
         return Err(Error::InvalidInput(format!(
             "{who}: no Float64 columns found. This transformer only operates on f64 columns. \
              Available columns: [{}]. Cast non-f64 columns before fitting.",
-            all_types.join(", ")
+            column_dtypes(df)
         )));
     }
     Ok(cols)
+}
+
+/// The distinct `names` in first-seen order, joined with `+`, or `None` when
+/// there are none.
+pub(crate) fn joined_names<S: AsRef<str>>(names: impl Iterator<Item = S>) -> Option<String> {
+    let mut joined: Vec<S> = Vec::new();
+    for name in names {
+        if !joined.iter().any(|seen| seen.as_ref() == name.as_ref()) {
+            joined.push(name);
+        }
+    }
+    let parts: Vec<&str> = joined.iter().map(AsRef::as_ref).collect();
+    (!parts.is_empty()).then(|| parts.join("+"))
+}
+
+/// True for `Date` and `Datetime` columns.
+pub(crate) fn is_datetime_dtype(dt: &DataType) -> bool {
+    matches!(dt, DataType::Date | DataType::Datetime(..))
+}
+
+/// Deduplicate while preserving first-seen order.
+pub(crate) fn dedup_preserve_order<T: Clone + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items.iter().filter(|i| seen.insert(*i)).cloned().collect()
+}
+
+/// The `Date`/`Datetime` columns a calendar transformer works on: the
+/// `configured` ones, checked, or every such column when none are configured.
+pub(crate) fn resolve_datetime_columns(
+    x: &DataFrame,
+    configured: Option<&[String]>,
+    who: &str,
+) -> Result<Vec<String>> {
+    if let Some(columns @ [_, ..]) = configured {
+        for col in columns {
+            let c = x.column(col).map_err(|e| {
+                Error::InvalidInput(format!("{who}.fit: column '{col}' not found. {e}"))
+            })?;
+            if !is_datetime_dtype(c.dtype()) {
+                return Err(Error::InvalidInput(format!(
+                    "{who}.fit: column '{col}' has dtype {}; expected Date or Datetime.",
+                    c.dtype()
+                )));
+            }
+        }
+        return Ok(dedup_preserve_order(columns));
+    }
+    let discovered: Vec<String> = x
+        .columns()
+        .iter()
+        .filter(|c| is_datetime_dtype(c.dtype()))
+        .map(|c| c.name().to_string())
+        .collect();
+    if discovered.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "{who}: no Date or Datetime columns found. This transformer only \
+             operates on Date/Datetime columns. Available columns: [{}]. Cast non-date \
+             columns before fitting.",
+            column_dtypes(x)
+        )));
+    }
+    Ok(discovered)
+}
+
+/// A column learned at fit, or the error naming what the transformer `who` was
+/// fitted on.
+pub(crate) fn fitted_column<'a>(
+    x: &'a DataFrame,
+    name: &str,
+    fitted: &[String],
+    who: &str,
+) -> Result<&'a Column> {
+    x.column(name).map_err(|e| {
+        Error::InvalidInput(format!(
+            "{who}.transform: column '{name}' not found. The transformer was \
+             fitted on columns: {fitted:?}. {e}"
+        ))
+    })
+}
+
+/// The series of a [`fitted_column`]. This expands a constant column to full
+/// length, so a check that needs no values uses `fitted_column`.
+pub(crate) fn fitted_series<'a>(
+    x: &'a DataFrame,
+    name: &str,
+    fitted: &[String],
+    who: &str,
+) -> Result<&'a Series> {
+    fitted_column(x, name, fitted, who).map(Column::as_materialized_series)
 }
 
 /// The `InvalidInput` error for a computed statistic that is not finite.
@@ -210,8 +327,8 @@ pub(crate) fn check_pair_budgets(
     check_generated_name_bytes(
         who,
         pair_name_bytes(columns, separator, include_self, directions),
-    )?;
-    Ok(())
+    )
+    .map(drop)
 }
 
 /// Total UTF-8 bytes for pair names, including separators and reciprocals.
@@ -326,7 +443,7 @@ where
 
 /// The named `Float64` column of `df`, with the shared not-found and dtype
 /// errors of [`replace_f64_column`] and [`replace_f64_column_opt`].
-fn f64_column<'a>(
+pub(crate) fn f64_column<'a>(
     df: &'a DataFrame,
     name: &str,
     who: &str,
@@ -440,17 +557,22 @@ where
     replace_column(df, name, who, op, mapped)
 }
 
+/// The `f64` values of `s`; `who` names the calling transformer.
+fn as_f64<'a>(s: &'a Series, who: &str) -> Result<&'a ChunkedArray<Float64Type>> {
+    s.f64().map_err(|e| {
+        Error::InvalidInput(format!(
+            "{who}: expected f64 series for column '{}'. {e}",
+            s.name()
+        ))
+    })
+}
+
 /// Raise every non-null `f64` element of `s` to the integer power `exp`.
 ///
 /// `who` names the calling transformer so failures are easy to trace.
 /// Nulls are preserved; the returned series keeps the input's name.
 pub(crate) fn series_pow(s: &Series, exp: usize, who: &str) -> Result<Series> {
-    let ca = s.f64().map_err(|e| {
-        Error::InvalidInput(format!(
-            "{who}: expected f64 series for column '{}'. {e}",
-            s.name()
-        ))
-    })?;
+    let ca = as_f64(s, who)?;
     let exp_f64 = exp as f64;
     let result: ChunkedArray<Float64Type> =
         ca.iter().map(|opt| opt.map(|v| v.powf(exp_f64))).collect();
@@ -603,18 +725,8 @@ fn first_overflow_row(
 /// input is null at a given row, the output is null at that row; NaN
 /// values are propagated by the underlying `f64` multiplication.
 pub(crate) fn series_mul(a: &Series, b: &Series, who: &str) -> Result<Series> {
-    let ca_a = a.f64().map_err(|e| {
-        Error::InvalidInput(format!(
-            "{who}: expected f64 series for column '{}'. {e}",
-            a.name()
-        ))
-    })?;
-    let ca_b = b.f64().map_err(|e| {
-        Error::InvalidInput(format!(
-            "{who}: expected f64 series for column '{}'. {e}",
-            b.name()
-        ))
-    })?;
+    let ca_a = as_f64(a, who)?;
+    let ca_b = as_f64(b, who)?;
     let result: ChunkedArray<Float64Type> = ca_a
         .iter()
         .zip(ca_b.iter())
@@ -656,18 +768,8 @@ pub(crate) fn series_div(
     who: &str,
     output_name: &str,
 ) -> Result<Series> {
-    let ca_a = a.f64().map_err(|e| {
-        Error::InvalidInput(format!(
-            "{who}: expected f64 series for column '{}'. {e}",
-            a.name()
-        ))
-    })?;
-    let ca_b = b.f64().map_err(|e| {
-        Error::InvalidInput(format!(
-            "{who}: expected f64 series for column '{}'. {e}",
-            b.name()
-        ))
-    })?;
+    let ca_a = as_f64(a, who)?;
+    let ca_b = as_f64(b, who)?;
     let result: ChunkedArray<Float64Type> = ca_a
         .iter()
         .zip(ca_b.iter())
@@ -792,7 +894,27 @@ pub(crate) fn assert_generated_name_budget<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polars::prelude::{Column, NamedFrom};
+    use polars::prelude::{Column, NamedFrom, Scalar};
+
+    #[test]
+    fn test_dtype_lookups_skip_other_columns_without_expanding_them() {
+        let expanded = |col: &Column| match col {
+            Column::Scalar(s) => s.lazy_as_materialized_series().is_some(),
+            Column::Series(_) => panic!("expected a scalar column"),
+        };
+        let number = Column::new_scalar("n".into(), Scalar::from(1.5f64), 3);
+        assert!(str_values(&number).is_none());
+        assert!(!expanded(&number));
+        assert_eq!(f64_values(&number).unwrap().get(2), Some(1.5));
+
+        let id = Column::new_scalar("i".into(), Scalar::from(7i64), 3);
+        assert!(f64_values(&id).is_none());
+        assert!(!expanded(&id));
+
+        let text = Column::from(Series::new("s".into(), &["a", "b"]));
+        assert!(f64_values(&text).is_none());
+        assert_eq!(str_values(&text).unwrap().get(1), Some("b"));
+    }
 
     #[test]
     fn test_require_finite_passes_finite_values_and_names_the_statistic_otherwise() {

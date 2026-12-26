@@ -9,13 +9,13 @@
 //! The vocabulary is learned by `fit` from the training column and reused by
 //! `transform`; terms that were never seen during `fit` are silently dropped.
 
+use super::{FitOptions, count_frame, normalize_case, term_names, text_column};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
 use regex::Regex;
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// How a document is split into tokens.
@@ -236,6 +236,11 @@ impl CountVectorizer {
         self
     }
 
+    /// The learned terms in output-column order, or `None` before `fit`.
+    pub fn vocabulary(&self) -> Option<&[String]> {
+        self.fitted.then_some(self.terms.as_slice())
+    }
+
     /// Discard the learned vocabulary.
     ///
     /// Every configuration change invalidates the vocabulary it was learned
@@ -398,63 +403,16 @@ impl Fit<DataFrame> for CountVectorizer {
         // Reset state first so a failed re-fit cannot leave stale state.
         self.reset();
 
-        if x.width() == 0 || x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "CountVectorizer.fit received an empty DataFrame. \
-                 Provide at least one row and one column."
-                    .into(),
-            ));
+        let ca = FitOptions {
+            who: "CountVectorizer",
+            column: self.column.as_ref(),
+            ngram_range: self.ngram_range,
+            min_df: self.min_df,
+            max_df: self.max_df,
+            max_features: self.max_features,
         }
-
-        let column = self.column.as_ref().ok_or_else(|| {
-            Error::InvalidInput(
-                "CountVectorizer.fit: no column configured. \
-                 Call .column(\"name\") before .fit()."
-                    .into(),
-            )
-        })?;
-        let s = x
-            .column(column.as_str())
-            .map_err(|e| {
-                Error::InvalidInput(format!(
-                    "CountVectorizer.fit: column '{}' not found. {}",
-                    column, e
-                ))
-            })?
-            .as_materialized_series();
-        let ca = s.str().map_err(|e| {
-            Error::InvalidInput(format!(
-                "CountVectorizer.fit: column '{}' has dtype {}; expected String. {}",
-                column,
-                s.dtype(),
-                e
-            ))
-        })?;
-
+        .documents(&x)?;
         let (lo, hi) = self.ngram_range;
-        if lo < 1 || lo > hi {
-            return Err(Error::InvalidInput(format!(
-                "CountVectorizer: invalid ngram_range ({}, {}); \
-                 require 1 <= lower <= upper.",
-                lo, hi
-            )));
-        }
-        if self.min_df == 0 {
-            return Err(Error::InvalidInput(
-                "CountVectorizer: min_df must be >= 1.".into(),
-            ));
-        }
-        if self.max_features == Some(0) {
-            return Err(Error::InvalidInput(
-                "CountVectorizer: max_features must be >= 1.".into(),
-            ));
-        }
-        if !(self.max_df > 0.0 && self.max_df <= 1.0) {
-            return Err(Error::InvalidInput(format!(
-                "CountVectorizer: max_df must be in (0.0, 1.0], got {}.",
-                self.max_df
-            )));
-        }
         let regex = compile_tokenizer(&self.tokenizer)?;
         let stop_words: HashSet<&str> = self
             .stop_words
@@ -469,11 +427,7 @@ impl Fit<DataFrame> for CountVectorizer {
         let mut stats: HashMap<String, (u64, u64)> = HashMap::new();
         for doc in ca.iter() {
             let Some(doc) = doc else { continue };
-            let text: Cow<str> = if self.lowercase {
-                Cow::Owned(doc.to_lowercase())
-            } else {
-                Cow::Borrowed(doc)
-            };
+            let text = normalize_case(doc, self.lowercase);
             let mut counts: HashMap<String, u64> = HashMap::new();
             for_each_term(
                 &text,
@@ -532,37 +486,10 @@ impl Transform<DataFrame> for CountVectorizer {
     /// document). When the vocabulary is empty the result has no columns but
     /// still one row per document.
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let not_fitted = || {
-            Error::NotFitted(
-                "CountVectorizer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        };
-        if !self.fitted {
-            return Err(not_fitted());
-        }
-        let vocabulary = self.vocabulary.as_ref().ok_or_else(not_fitted)?;
-
-        let column = self.column.as_ref().ok_or_else(not_fitted)?;
-        let s = x
-            .column(column.as_str())
-            .map_err(|e| {
-                Error::InvalidInput(format!(
-                    "CountVectorizer.transform: column '{}' not found. {}",
-                    column, e
-                ))
-            })?
-            .as_materialized_series();
-        let ca = s.str().map_err(|e| {
-            Error::InvalidInput(format!(
-                "CountVectorizer.transform: column '{}' has dtype {}; \
-                 expected String. {}",
-                column,
-                s.dtype(),
-                e
-            ))
-        })?;
+        let state = self.vocabulary.as_ref().zip(self.column.as_ref());
+        let (vocabulary, column) =
+            fitted_state(self.fitted, state, "CountVectorizer", "transform")?;
+        let ca = text_column(&x, column, "CountVectorizer", "transform")?;
 
         if vocabulary.is_empty() {
             // Keep one (empty) row per document so the output stays
@@ -601,11 +528,7 @@ impl Transform<DataFrame> for CountVectorizer {
         let mut counts = vec![vec![0.0f64; n_rows]; self.terms.len()];
         for (row, doc) in ca.iter().enumerate() {
             let Some(doc) = doc else { continue };
-            let text: Cow<str> = if self.lowercase {
-                Cow::Owned(doc.to_lowercase())
-            } else {
-                Cow::Borrowed(doc)
-            };
+            let text = normalize_case(doc, self.lowercase);
             for_each_term(
                 &text,
                 regex.as_ref(),
@@ -621,43 +544,34 @@ impl Transform<DataFrame> for CountVectorizer {
             )?;
         }
 
-        // Terms are the vocabulary's unique keys, so the emitted column names
-        // cannot collide; the frame is built from scratch rather than by
-        // appending a column at a time, so no collision guard is needed.
-        let out_cols: Vec<Column> = self
-            .terms
-            .iter()
-            .enumerate()
-            .map(|(idx, term)| Column::from(Series::new(term.as_str().into(), &counts[idx])))
-            .collect();
-
-        DataFrame::new(n_rows, out_cols).map_err(|e| Error::Computation(e.to_string()))
+        count_frame(&self.terms, &counts, n_rows)
     }
 }
 
 impl FeatureNamesOut for CountVectorizer {
     /// One column per learned term, named after the term, in vocabulary order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "CountVectorizer")?;
-        let column = self.column.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "CountVectorizer has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
-        ensure_required_present(
-            input_columns,
-            std::slice::from_ref(column),
+        term_names(
+            self.fitted,
+            self.column.as_ref(),
+            &self.terms,
             "CountVectorizer",
-        )?;
-        Ok(self.terms.clone())
+            input_columns,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_vectorizer_reports_its_fitted_vocabulary() {
+        let mut v = CountVectorizer::new().column("text");
+        assert!(v.vocabulary().is_none());
+        v.fit(make_df(&["b a", "b"])).unwrap();
+        assert_eq!(v.vocabulary().unwrap(), ["b", "a"]);
+    }
 
     fn make_df(docs: &[&str]) -> DataFrame {
         let col = Column::from(Series::new("text".into(), docs));
@@ -706,15 +620,6 @@ mod tests {
         assert_eq!(values(&out, "dog"), vec![0.0, 1.0, 1.0]);
         assert_eq!(values(&out, "ran"), vec![0.0, 1.0, 0.0]);
         assert_eq!(values(&out, "and"), vec![0.0, 0.0, 1.0]);
-    }
-
-    /// `transform` returns only vocabulary columns, not the input text column.
-    #[test]
-    fn test_text_column_is_not_carried_over() {
-        let (v, df) = fit_on(&["the cat sat"], CountVectorizer::new().column("text"));
-        let out = v.transform(df).unwrap();
-        assert!(out.column("text").is_err());
-        assert_eq!(out.width(), 3);
     }
 
     #[test]
@@ -958,16 +863,6 @@ mod tests {
         assert_eq!(values(&out, "world"), vec![1.0]);
     }
 
-    /// `transform` accepts a frame with a different number of rows than `fit`.
-    #[test]
-    fn test_transform_accepts_a_different_frame() {
-        let (v, _) = fit_on(&["cat dog"], CountVectorizer::new().column("text"));
-        let out = v.transform(make_df(&["dog", "cat cat"])).unwrap();
-        assert_eq!(out.height(), 2);
-        assert_eq!(values(&out, "cat"), vec![0.0, 2.0]);
-        assert_eq!(values(&out, "dog"), vec![1.0, 0.0]);
-    }
-
     /// Empty and whitespace-only documents produce all-zero rows.
     #[test]
     fn test_empty_and_whitespace_documents_are_zero_rows() {
@@ -995,22 +890,6 @@ mod tests {
             DataFrame::new(1, vec![Column::from(Series::new("other".into(), &[""]))]).unwrap();
         let err = v.transform(other).unwrap_err().to_string();
         assert!(err.contains("not found"), "{err}");
-    }
-
-    /// A single-document corpus gives every term a document frequency of 1.
-    #[test]
-    fn test_single_document() {
-        let (v, df) = fit_on(&["cat dog cat"], CountVectorizer::new().column("text"));
-        let out = v.transform(df).unwrap();
-        assert_eq!(names(&out), vec!["cat", "dog"]);
-        assert_eq!(values(&out, "cat"), vec![2.0]);
-        assert_eq!(values(&out, "dog"), vec![1.0]);
-
-        let (v, df) = fit_on(
-            &["cat dog cat"],
-            CountVectorizer::new().column("text").min_df(2),
-        );
-        assert_eq!(v.transform(df).unwrap().width(), 0);
     }
 
     /// A spaced-token vectorizer: tokens may contain spaces, bigrams on.

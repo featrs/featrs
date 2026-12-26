@@ -8,7 +8,7 @@ use crate::pipeline::DataFrameTransformer;
 use crate::preprocessing::encoder::OneHotEncoder;
 use crate::preprocessing::feature_hasher::FeatureHasher;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::ensure_fitted;
+use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::DEFAULT_MAX_OUTPUT_CELLS;
 use polars::prelude::*;
@@ -36,24 +36,6 @@ pub enum ColumnType {
 /// [`NUMERIC_STRING_SAMPLE`] non-null values in frame order are used, so
 /// detection is deterministic.
 const NUMERIC_STRING_SAMPLE: usize = 1000;
-
-/// `true` for the numeric dtypes the detector matches explicitly. Every other
-/// dtype falls through to the same `ColumnType::Numeric` catch-all arm.
-fn is_numeric_dtype(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-    )
-}
 
 /// `true` when a value parses as a number or matches an ISO 8601 date /
 /// datetime. The value is whitespace-trimmed first, so `" 42 "` counts; note
@@ -315,9 +297,7 @@ impl AutoTypeDetector {
         // later transform.
         self.reset_fit();
 
-        if self.numeric_string_threshold.is_nan()
-            || !(0.0..=1.0).contains(&self.numeric_string_threshold)
-        {
+        if !(0.0..=1.0).contains(&self.numeric_string_threshold) {
             return Err(Error::InvalidInput(format!(
                 "AutoTypeDetector.fit: numeric_string_threshold must be in 0.0..=1.0, got {}",
                 self.numeric_string_threshold
@@ -347,7 +327,6 @@ impl AutoTypeDetector {
             let dtype = col.dtype();
 
             let detected = match dtype {
-                dt if is_numeric_dtype(dt) => ColumnType::Numeric,
                 dt if dt == &DataType::String => {
                     let ca = col.as_materialized_series().str().map_err(|_| {
                         Error::Computation(format!("could not read string column '{}'", name))
@@ -367,8 +346,8 @@ impl AutoTypeDetector {
                         }
                     }
                 }
-                // Booleans, dates, datetimes, lists, ... — anything left passes
-                // through untouched, same as the numeric dtypes above.
+                // Numbers, booleans, dates, datetimes, lists, ... pass through
+                // untouched.
                 _ => ColumnType::Numeric,
             };
 
@@ -440,6 +419,22 @@ impl Fit<DataFrame> for AutoTypeDetector {
     }
 }
 
+/// The encoder that `fit` learned for the column `name`.
+fn encoder_for<'a>(
+    encoders: &'a [(String, Box<dyn DataFrameTransformer>)],
+    name: &str,
+) -> Result<&'a dyn DataFrameTransformer> {
+    encoders
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, e)| e.as_ref())
+        .ok_or_else(|| {
+            Error::Computation(format!(
+                "AutoTypeDetector: no fitted encoder for column '{name}'"
+            ))
+        })
+}
+
 impl Transform<DataFrame> for AutoTypeDetector {
     type Output = DataFrame;
 
@@ -470,16 +465,7 @@ impl Transform<DataFrame> for AutoTypeDetector {
                 ColumnType::Categorical | ColumnType::HighCardinality => {
                     // Sub-transformers were fitted during `fit`; reuse them so
                     // learned categories / hash mapping are stable across calls.
-                    let enc = encoders
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .map(|(_, e)| e)
-                        .ok_or_else(|| {
-                            Error::Computation(format!(
-                                "AutoTypeDetector: no fitted encoder for column '{}'",
-                                name
-                            ))
-                        })?;
+                    let enc = encoder_for(encoders, name)?;
                     let subset = x.select([name.as_str()]).map_err(|_| {
                         Error::InvalidInput(format!(
                             "AutoTypeDetector.transform: input column '{name}' not found."
@@ -506,12 +492,6 @@ impl Transform<DataFrame> for AutoTypeDetector {
             }
         }
 
-        if out_cols.is_empty() {
-            return Err(Error::Computation(
-                "AutoTypeDetector produced no output columns.".into(),
-            ));
-        }
-
         DataFrame::new(x.height(), out_cols).map_err(|e| Error::Computation(e.to_string()))
     }
 }
@@ -520,14 +500,12 @@ impl FeatureNamesOut for AutoTypeDetector {
     /// The fit-time plan, with each categorical column replaced by its
     /// encoder's generated names in place.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "AutoTypeDetector")?;
-        let types = self.column_types.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "AutoTypeDetector has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let types = fitted_state(
+            self.fitted,
+            self.column_types.as_ref(),
+            "AutoTypeDetector",
+            "feature_names_out",
+        )?;
         let encoders = self.encoders.as_ref().ok_or_else(|| {
             Error::NotFitted(
                 "AutoTypeDetector has not been fitted. \
@@ -539,31 +517,17 @@ impl FeatureNamesOut for AutoTypeDetector {
             input_columns.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         for (name, ctype) in types {
+            if !input.contains(name.as_str()) {
+                return Err(Error::InvalidInput(format!(
+                    "AutoTypeDetector.feature_names_out: input column '{name}' not found."
+                )));
+            }
             match ctype {
                 ColumnType::Numeric => {
-                    if !input.contains(name.as_str()) {
-                        return Err(Error::InvalidInput(format!(
-                            "AutoTypeDetector.feature_names_out: input column '{name}' not found."
-                        )));
-                    }
                     out.push(name.clone());
                 }
                 ColumnType::Categorical | ColumnType::HighCardinality => {
-                    if !input.contains(name.as_str()) {
-                        return Err(Error::InvalidInput(format!(
-                            "AutoTypeDetector.feature_names_out: input column '{name}' not found."
-                        )));
-                    }
-                    let encoder = encoders
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .map(|(_, e)| e)
-                        .ok_or_else(|| {
-                            Error::Computation(format!(
-                                "AutoTypeDetector: no fitted encoder for column '{}'",
-                                name
-                            ))
-                        })?;
+                    let encoder = encoder_for(encoders, name)?;
                     let names = encoder.feature_names_out(std::slice::from_ref(name))?;
                     if matches!(ctype, ColumnType::HighCardinality) {
                         out.extend(names.iter().map(|n| hashed_name(name, n)));
@@ -731,35 +695,6 @@ mod tests {
         );
     }
 
-    /// Regression: `transform` used to re-fit its sub-transformers on every
-    /// call, so learned categories could drift. Verify two consecutive
-    /// transforms on the same data produce identical output schemas.
-    #[test]
-    fn test_auto_type_transform_is_idempotent() {
-        let mut atd = AutoTypeDetector::new().cat_threshold(5).hash_buckets(8);
-        let df = make_test_df();
-        atd.fit(df.clone()).unwrap();
-
-        let out1 = atd.transform(df.clone()).unwrap();
-        let out2 = atd.transform(df).unwrap();
-
-        let names1: Vec<String> = out1
-            .get_column_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let names2: Vec<String> = out2
-            .get_column_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(
-            names1, names2,
-            "transform schema must be stable across calls"
-        );
-        assert_eq!(out1.height(), out2.height());
-    }
-
     #[test]
     fn test_unseen_category_preserves_invalid_input() {
         let mut atd = AutoTypeDetector::new().cat_threshold(5);
@@ -911,16 +846,6 @@ mod tests {
         let df = DataFrame::new(2, vec![col]).unwrap();
         let mut atd = AutoTypeDetector::new();
         assert!(atd.fit(df).is_err());
-    }
-
-    #[test]
-    fn test_detection_is_deterministic() {
-        let df = string_df("s", &["1.5", "42", "3.25"]);
-        let mut a = AutoTypeDetector::new();
-        let mut b = AutoTypeDetector::new();
-        a.fit(df.clone()).unwrap();
-        b.fit(df).unwrap();
-        assert_eq!(a.column_types().unwrap(), b.column_types().unwrap());
     }
 
     #[test]

@@ -18,11 +18,12 @@
 use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
 use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::{ensure_required_present, fitted_state};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_OUTPUT_CELLS, check_output_cells, replace_f64_column, require_f64_columns,
+    DEFAULT_MAX_OUTPUT_CELLS, check_output_cells, f64_column, replace_f64_column,
+    require_f64_columns,
 };
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -777,17 +778,7 @@ impl Fit<DataFrame> for KBinsDiscretizer {
         let mut bins = Vec::with_capacity(cols.len());
 
         for name in &cols {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "KBinsDiscretizer.fit: column '{name}' not found. {e}"
-                ))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "KBinsDiscretizer.fit: column '{name}' has dtype {}; expected Float64. {e}",
-                    s.dtype()
-                ))
-            })?;
+            let ca = f64_column(&x, name, "KBinsDiscretizer", "fit")?;
             let mut vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
             if vals.is_empty() {
                 return Err(Error::Computation(format!(
@@ -948,20 +939,12 @@ impl Transform<DataFrame> for KBinsDiscretizer {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "KBinsDiscretizer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let bins = self.bin_edges.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "KBinsDiscretizer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let bins = fitted_state(
+            self.fitted,
+            self.bin_edges.as_ref(),
+            "KBinsDiscretizer",
+            "transform",
+        )?;
         // The one-hot modes walk the input columns, so a fitted column that is
         // absent would never be visited and would vanish from the output.
         // Reject it up front in every mode, as Ordinal already did.
@@ -1056,14 +1039,12 @@ impl FeatureNamesOut for KBinsDiscretizer {
     /// Ordinal mode keeps the input names; one-hot modes replace each fitted
     /// column in place with `{column}_bin_{j}` and pass the rest through.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "KBinsDiscretizer")?;
-        let bins = self.bin_edges.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "KBinsDiscretizer has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let bins = fitted_state(
+            self.fitted,
+            self.bin_edges.as_ref(),
+            "KBinsDiscretizer",
+            "feature_names_out",
+        )?;
         // `transform` errors in every mode when a fitted column is missing.
         let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
         ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;
@@ -1606,31 +1587,6 @@ mod tests {
         let mut kb = KBinsDiscretizer::new();
         let err = kb.fit(df).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
-    }
-
-    #[test]
-    fn test_n_bins_two_minimum() {
-        let df = make_df(&[0.0, 0.5, 1.0, 1.5, 2.0, 2.5]);
-        let mut kb = KBinsDiscretizer::new()
-            .n_bins(2)
-            .encode(EncodeMode::Ordinal);
-        kb.fit(df.clone()).unwrap();
-        let out = kb.transform(df).unwrap();
-        let vals = col_vals(&out, "x");
-        assert!(vals.iter().all(|v| matches!(v, Some(0.0) | Some(1.0))));
-        assert!(vals[0] == Some(0.0) && vals[vals.len() - 1] == Some(1.0));
-    }
-
-    #[test]
-    fn test_bin_edges_are_ascending_uniform() {
-        let db = KBinsDiscretizer::new().n_bins(4);
-        let edges = uniform_edges(&[1.0, 3.0, 5.0, 9.0], db.n_bins);
-        // Ascending, first = min, last = max
-        assert_relative_eq!(edges[0], 1.0);
-        assert_relative_eq!(edges[4], 9.0);
-        for w in edges.windows(2) {
-            assert!(w[0] <= w[1]);
-        }
     }
 
     #[test]

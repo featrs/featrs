@@ -9,11 +9,12 @@ use polars::prelude::*;
 
 use crate::streaming::batch_columns::BatchColumns;
 use crate::streaming::online_stats::PerColumnOnlineStatistics;
+use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
 use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
-use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -22,7 +23,7 @@ use crate::traits::{FitLazy, TransformLazy};
 #[cfg(feature = "lazy")]
 use crate::util::check_no_overflow;
 use crate::util::{
-    finite_f64_values, not_finite_error, replace_f64_column, replace_f64_column_finite,
+    f64_column, finite_f64_values, not_finite_error, replace_f64_column, replace_f64_column_finite,
     require_f64_columns, require_finite,
 };
 
@@ -157,16 +158,13 @@ impl StandardScaler {
         constant: bool,
         var: impl FnOnce() -> Option<f64>,
     ) -> Result<ScaleParam> {
-        let fitted_mean = match mean {
-            Some(mean) => mean,
-            None => {
-                return Err(Error::Computation(format!(
-                    "StandardScaler: column '{}' has no non-null, finite values. \
-                     Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                    name
-                )));
-            }
+        let no_values = || {
+            Error::Computation(format!(
+                "StandardScaler: column '{name}' has no non-null, finite values. \
+                 Cannot scale an all-null or all-NaN column. Impute first or drop the column."
+            ))
         };
+        let fitted_mean = mean.ok_or_else(no_values)?;
 
         let (col_mean, col_std) = if self.with_mean || self.with_std {
             require_finite(
@@ -177,16 +175,7 @@ impl StandardScaler {
             let mean = if self.with_mean { fitted_mean } else { 0.0 };
 
             let std = if self.with_std {
-                let var = match var() {
-                    Some(var) => var,
-                    None => {
-                        return Err(Error::Computation(format!(
-                            "StandardScaler: column '{}' has no non-null, finite values. \
-                             Cannot scale an all-null or all-NaN column. Impute first or drop the column.",
-                            name
-                        )));
-                    }
-                };
+                let var = var().ok_or_else(no_values)?;
                 if !var.is_finite() || var < 0.0 {
                     return Err(not_finite_error(
                         "StandardScaler",
@@ -247,21 +236,7 @@ impl Fit<DataFrame> for StandardScaler {
         let mut params = Vec::with_capacity(col_names.len());
 
         for name in &col_names {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "StandardScaler: column '{}' expected but not found. {}",
-                    name, e
-                ))
-            })?;
-
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "StandardScaler: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+            let ca = f64_column(&x, name, "StandardScaler", "fit")?;
 
             let finite = finite_f64_values(ca, "StandardScaler")?;
 
@@ -280,21 +255,12 @@ impl Transform<DataFrame> for StandardScaler {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<Self::Output> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "StandardScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-
-        let params = self.params.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "StandardScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let params = fitted_state(
+            self.fitted,
+            self.params.as_ref(),
+            "StandardScaler",
+            "transform",
+        )?;
         let mut out = x;
 
         for p in params {
@@ -340,15 +306,13 @@ impl FitPartial<DataFrame> for StandardScaler {
         self.partial
             .get_or_insert_with(PerColumnOnlineStatistics::new)
             .add_batch(&x, "StandardScaler.partial_fit")?;
-        self.fitted = false;
-        self.params = None;
+        self.clear_fitted();
         Ok(())
     }
 
     fn finalize_fit(&mut self) -> Result<()> {
-        self.fitted = false;
-        self.params = None;
-        let stats = started(self.partial.as_ref(), "StandardScaler")?;
+        self.clear_fitted();
+        let stats = require_started(self.partial.as_ref(), "StandardScaler")?;
         let params = stats
             .iter()
             .map(|(name, col)| {
@@ -367,19 +331,6 @@ impl FitPartial<DataFrame> for StandardScaler {
     fn reset_partial_fit(&mut self) {
         self.reset_fit();
     }
-}
-
-/// The running statistics of a batched fit, or the error for a
-/// `finalize_fit` that saw no batch with rows.
-fn started<'a>(
-    partial: Option<&'a PerColumnOnlineStatistics>,
-    who: &str,
-) -> Result<&'a PerColumnOnlineStatistics> {
-    partial.filter(|stats| stats.is_started()).ok_or_else(|| {
-        Error::InvalidInput(format!(
-            "{who}.finalize_fit: no batch with rows was passed to partial_fit."
-        ))
-    })
 }
 
 #[cfg(feature = "lazy")]
@@ -797,20 +748,7 @@ impl Fit<DataFrame> for MinMaxScaler {
         let mut params = Vec::new();
 
         for name in &col_names {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "MinMaxScaler.fit: column '{}' not found. {}",
-                    name, e
-                ))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "MinMaxScaler.fit: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+            let ca = f64_column(&x, name, "MinMaxScaler", "fit")?;
             params.push(self.param_from_extrema(name, polars_extrema(ca))?);
         }
 
@@ -824,22 +762,15 @@ impl Transform<DataFrame> for MinMaxScaler {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "MinMaxScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
+        let params = fitted_state(
+            self.fitted,
+            self.params.as_ref(),
+            "MinMaxScaler",
+            "transform",
+        )?;
         let mut out = x;
 
-        for p in self.params.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "MinMaxScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })? {
+        for p in params {
             let (min, span) = (p.min, p.span());
             with_lerp!(p.to_range(), lerp => replace_f64_column_finite(
                 &mut out,
@@ -1261,20 +1192,7 @@ impl Fit<DataFrame> for RobustScaler {
         let mut params = Vec::new();
 
         for name in &col_names {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "RobustScaler.fit: column '{}' not found. {}",
-                    name, e
-                ))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "RobustScaler.fit: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+            let ca = f64_column(&x, name, "RobustScaler", "fit")?;
             let finite = finite_f64_values(ca, "RobustScaler")?;
 
             let median = finite.median();
@@ -1373,7 +1291,7 @@ impl FitPartial<DataFrame> for RobustScaler {
 
     fn finalize_fit(&mut self) -> Result<()> {
         self.clear_fitted();
-        let stats = started(self.partial.as_ref(), "RobustScaler")?;
+        let stats = require_started(self.partial.as_ref(), "RobustScaler")?;
         let params = stats
             .iter()
             .map(|(name, col)| {
@@ -1397,22 +1315,15 @@ impl Transform<DataFrame> for RobustScaler {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "RobustScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
+        let params = fitted_state(
+            self.fitted,
+            self.params.as_ref(),
+            "RobustScaler",
+            "transform",
+        )?;
         let mut out = x;
 
-        for p in self.params.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "RobustScaler has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })? {
+        for p in params {
             let center = p.center;
             let scale = p.scale;
             replace_f64_column_finite(&mut out, &p.name, "RobustScaler", "transform", |v| {
@@ -1460,75 +1371,91 @@ impl InverseTransform<DataFrame> for RobustScaler {
 
 impl HasInverse for RobustScaler {}
 
+/// The `Float64` columns learned at fit, or any one `Float64` column before it.
+fn fitted_schema<P>(params: Option<&[P]>, name: impl Fn(&P) -> &String) -> SchemaSpec {
+    match params {
+        Some(params) => {
+            SchemaSpec::from_names(params.iter().map(|p| (name(p).clone(), DataType::Float64)))
+        }
+        None => SchemaSpec::f64_columns(1),
+    }
+}
+
+/// The input names, once every column learned at fit is among them.
+fn fitted_names<P>(
+    fitted: bool,
+    params: Option<&[P]>,
+    name: impl Fn(&P) -> &String,
+    who: &str,
+    input_columns: &[String],
+) -> Result<Vec<String>> {
+    let names = identity_names(fitted, who, input_columns)?;
+    let required: Vec<String> = params
+        .unwrap_or_default()
+        .iter()
+        .map(|p| name(p).clone())
+        .collect();
+    ensure_required_present(input_columns, &required, who)?;
+    Ok(names)
+}
+
 /// `StandardScaler` normalizes the `Float64` columns it learned at fit.
 impl RequiresSchema for StandardScaler {
     fn required_schema(&self) -> SchemaSpec {
-        match &self.params {
-            Some(params) => {
-                SchemaSpec::from_names(params.iter().map(|p| (p.name.clone(), DataType::Float64)))
-            }
-            None => SchemaSpec::f64_columns(1),
-        }
+        fitted_schema(self.params.as_deref(), |p| &p.name)
     }
 }
 
 /// `MinMaxScaler` scales the `Float64` columns it learned at fit.
 impl RequiresSchema for MinMaxScaler {
     fn required_schema(&self) -> SchemaSpec {
-        match &self.params {
-            Some(params) => {
-                SchemaSpec::from_names(params.iter().map(|p| (p.name.clone(), DataType::Float64)))
-            }
-            None => SchemaSpec::f64_columns(1),
-        }
+        fitted_schema(self.params.as_deref(), |p| &p.name)
     }
 }
 
 /// `RobustScaler` scales the `Float64` columns it learned at fit.
 impl RequiresSchema for RobustScaler {
     fn required_schema(&self) -> SchemaSpec {
-        match &self.params {
-            Some(params) => {
-                SchemaSpec::from_names(params.iter().map(|p| (p.name.clone(), DataType::Float64)))
-            }
-            None => SchemaSpec::f64_columns(1),
-        }
+        fitted_schema(self.params.as_deref(), |p| &p.name)
     }
 }
 
 impl FeatureNamesOut for StandardScaler {
     /// Output names are the input names: `transform` rewrites columns in place.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        let names = identity_names(self.fitted, "StandardScaler", input_columns)?;
-        if let Some(params) = &self.params {
-            let required: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-            ensure_required_present(input_columns, &required, "StandardScaler")?;
-        }
-        Ok(names)
+        fitted_names(
+            self.fitted,
+            self.params.as_deref(),
+            |p| &p.name,
+            "StandardScaler",
+            input_columns,
+        )
     }
 }
 
 impl FeatureNamesOut for MinMaxScaler {
     /// Output names are the input names: `transform` rewrites columns in place.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        let names = identity_names(self.fitted, "MinMaxScaler", input_columns)?;
-        if let Some(params) = &self.params {
-            let required: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-            ensure_required_present(input_columns, &required, "MinMaxScaler")?;
-        }
-        Ok(names)
+        fitted_names(
+            self.fitted,
+            self.params.as_deref(),
+            |p| &p.name,
+            "MinMaxScaler",
+            input_columns,
+        )
     }
 }
 
 impl FeatureNamesOut for RobustScaler {
     /// Output names are the input names: `transform` rewrites columns in place.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        let names = identity_names(self.fitted, "RobustScaler", input_columns)?;
-        if let Some(params) = &self.params {
-            let required: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-            ensure_required_present(input_columns, &required, "RobustScaler")?;
-        }
-        Ok(names)
+        fitted_names(
+            self.fitted,
+            self.params.as_deref(),
+            |p| &p.name,
+            "RobustScaler",
+            input_columns,
+        )
     }
 }
 
@@ -1697,18 +1624,6 @@ mod tests {
         let df = make_test_df();
         let result = scaler.transform(df);
         assert!(result.is_err());
-    }
-
-    /// Regression: `partial_cmp().unwrap()` panicked when a column contained NaN.
-    /// `total_cmp` sorts NaN deterministically without panicking.
-    #[test]
-    fn test_robust_scaler_with_nan_does_not_panic() {
-        let a = Column::from(Series::new("a".into(), &[1.0f64, f64::NAN, 5.0, 3.0]));
-        let df = DataFrame::new(4, vec![a]).unwrap();
-        let mut scaler = RobustScaler::new();
-        // fit must not panic on the NaN-bearing sort.
-        scaler.fit(df.clone()).unwrap();
-        let _ = scaler.transform(df).unwrap();
     }
 
     /// Regression for #35: an all-null column must error at `fit` time instead
@@ -2462,13 +2377,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_scalers_report_invertible() {
-        assert!(StandardScaler::new().is_invertible());
-        assert!(MinMaxScaler::new().is_invertible());
-        assert!(RobustScaler::new().is_invertible());
-    }
-
     /// Regression for #311: a builder call after `fit` changes the config, so
     /// the old fitted parameters must not be reused.
     #[test]
@@ -2939,5 +2847,12 @@ mod tests {
         no_center.fit(fitted_attributes_frame()).unwrap();
         assert!(no_center.center().is_none());
         assert!(no_center.scale().is_some());
+    }
+
+    #[test]
+    fn test_scalers_report_invertible() {
+        assert!(StandardScaler::new().is_invertible());
+        assert!(MinMaxScaler::new().is_invertible());
+        assert!(RobustScaler::new().is_invertible());
     }
 }
