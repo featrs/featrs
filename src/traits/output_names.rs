@@ -227,6 +227,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fitted_state_needs_both_the_flag_and_the_state() {
+        assert_eq!(fitted_state(true, Some(1), "Test", "transform").unwrap(), 1);
+        for (fitted, state) in [(false, Some(1)), (true, None)] {
+            let err = fitted_state(fitted, state, "Test", "transform").unwrap_err();
+            assert!(matches!(err, Error::NotFitted(_)));
+        }
+    }
+
+    #[test]
     fn identity_names_rejects_unfitted() {
         let err = identity_names(false, "Test", &["a".to_string()]).unwrap_err();
         assert!(matches!(err, Error::NotFitted(_)));

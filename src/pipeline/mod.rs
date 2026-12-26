@@ -383,8 +383,9 @@ pub(crate) fn ensure_step_output_for(
 }
 
 /// Thread input names through every step, rejecting a step that returns
-/// no columns. Shared by [`Pipeline`] and `LazyPipeline` (with the `lazy`
-/// feature) so both report the same error, named for their own type.
+/// no columns. Shared by [`Pipeline`], [`StreamingPipeline`] and `LazyPipeline`
+/// (with the `lazy` feature) so all report the same error, named for their own
+/// type.
 pub(crate) fn feature_names_out_steps<'a>(
     owner: &str,
     steps: impl IntoIterator<Item = (&'a str, &'a dyn FeatureNamesOut)>,

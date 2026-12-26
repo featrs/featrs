@@ -10,6 +10,7 @@ import numpy.typing as npt
 
 from ._base import FeatrsTransformer
 from ._io import ArrayDtype
+from ._scaling import _by_input
 
 __all__ = ["AutoImputer", "MissingIndicator", "SimpleImputer"]
 
@@ -66,8 +67,7 @@ class SimpleImputer(FeatrsTransformer):
     def statistics_(self) -> npt.NDArray[np.float64]:
         """The fill value of each input column, in input order."""
         core: Any = self._check_fitted()
-        by_name: dict[str, float] = dict(core.statistics())
-        return np.array([by_name.get(n, np.nan) for n in self._input_names], dtype=np.float64)
+        return _by_input(self, core.statistics())
 
 
 class AutoImputer(FeatrsTransformer):

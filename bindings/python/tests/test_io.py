@@ -226,6 +226,15 @@ def test_get_feature_names_out_swaps_array_names() -> None:
     assert list(est.get_feature_names_out(["x1", "x0"])) == ["x1", "x0", "x1_x_x0"]
 
 
+def test_ratio_names_keep_the_fitted_direction_for_array_fit() -> None:
+    # The pair is x0 / x1. A frame fit sorts its names, so it would give a_div_b.
+    X = np.array([[1.0, 2.0], [3.0, 4.0]])
+    est = featrs.RatioFeatures().fit(X)
+    names = list(est.get_feature_names_out(["b", "a"]))
+    assert names == ["b", "a", "b_div_a"]
+    np.testing.assert_allclose(np.asarray(est.transform(X))[:, 2], X[:, 0] / X[:, 1])
+
+
 def test_get_feature_names_out_keeps_learned_text_for_array_fit() -> None:
     # Only the column is renamed, not a category or term that reads like one.
     X = np.array([["x1", "u"], ["x0", "v"]], dtype=object)

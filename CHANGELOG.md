@@ -128,6 +128,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CachedPipeline` names itself, not `Pipeline`, when a step returns the wrong
+  number of rows or no columns (#745).
+- `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step
+  that returns no columns, as `Pipeline` does (#746).
 - `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,
   like the other encoders, instead of marking itself fitted with no categories
   (#744).

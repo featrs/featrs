@@ -47,8 +47,8 @@ if TYPE_CHECKING:
 __all__ = ["FeatrsTransformer", "InverseTransformMixin", "SupervisedMixin"]
 
 _STATE_VERSION = 1
-# A column name of array input (x0, x1, ...) as a whole word of an output name.
-_ARRAY_NAME = re.compile(r"(?<![^\W_])x\d+(?![^\W_])")
+# A column name of array input (x0, x1, ...) inside an output name.
+_ARRAY_NAME = re.compile(r"x\d+")
 _OUTPUTS: dict[str | None, OutputKind | None] = {
     None: None,
     "default": None,
