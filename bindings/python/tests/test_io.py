@@ -202,6 +202,39 @@ def test_get_feature_names_out_with_custom_names_for_array_fit() -> None:
         est.get_feature_names_out(["only_one"])
 
 
+@pytest.mark.parametrize(
+    "est",
+    [
+        featrs.PolynomialFeatures(degree=3),
+        featrs.InteractionFeatures(),
+        featrs.RatioFeatures(),
+        featrs.Lagger(periods=1),
+        featrs.MissingIndicator(),
+        featrs.KBinsDiscretizer(n_bins=2, encode="onehot"),
+    ],
+    ids=lambda est: type(est).__name__,
+)
+def test_get_feature_names_out_renames_generated_names_for_array_fit(est) -> None:
+    X = np.array([[1.0, 2.0, 5.0], [3.0, 4.0, 1.0], [5.0, 7.0, 2.0]])
+    renamed = est.fit(X).get_feature_names_out(["a", "b", "c"])
+    fitted_on_frame = est.fit(pl.DataFrame(X, schema=["a", "b", "c"], orient="row"))
+    assert list(renamed) == list(fitted_on_frame.get_feature_names_out())
+
+
+def test_get_feature_names_out_swaps_array_names() -> None:
+    est = featrs.InteractionFeatures().fit(np.arange(6.0).reshape(3, 2))
+    assert list(est.get_feature_names_out(["x1", "x0"])) == ["x1", "x0", "x1_x_x0"]
+
+
+def test_get_feature_names_out_keeps_learned_text_for_array_fit() -> None:
+    # Only the column is renamed, not a category or term that reads like one.
+    X = np.array([["x1", "u"], ["x0", "v"]], dtype=object)
+    ohe = featrs.OneHotEncoder().fit(X)
+    assert list(ohe.get_feature_names_out(["a", "b"])) == ["a_x0", "a_x1", "b_u", "b_v"]
+    vectorizer = featrs.CountVectorizer().fit(X[:, :1])
+    assert list(vectorizer.get_feature_names_out(["a"])) == ["x0", "x1"]
+
+
 def test_target_conversion() -> None:
     assert target_to_polars([1, 2, 3], 3).dtypes == [pl.Float64]
     assert target_to_polars(np.array(["a", "b"]), 2).dtypes == [pl.String]
