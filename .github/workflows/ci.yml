@@ -196,6 +196,8 @@ jobs:
       # published version from a release until the next one.
       - name: Reject a version that is already published
         if: github.event_name == 'pull_request'
+        env:
+          HEAD: ${{ github.event.pull_request.head.repo.full_name }}:${{ github.head_ref }}
         run: |
           set -euo pipefail
           version() { python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])'; }
@@ -204,6 +206,11 @@ jobs:
           current=$(version < Cargo.toml)
           if [ "$current" = "$base" ]; then
             echo "The version is still $base."
+            exit 0
+          fi
+          # milestone-release.yml publishes a version before it syncs it to main.
+          if [ "$HEAD" = "$GITHUB_REPOSITORY:release/v$current" ]; then
+            echo "This PR syncs the released version $current to main."
             exit 0
           fi
           status=$(curl -sS -o /dev/null -w '%{http_code}' \

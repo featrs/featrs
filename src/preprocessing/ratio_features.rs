@@ -59,8 +59,8 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, fitted_series,
-    require_f64_columns, series_div,
+    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, fitted_column,
+    fitted_series, require_f64_columns, series_div,
 };
 
 /// Suffix inserted between the two source column names to form a ratio
@@ -331,7 +331,7 @@ impl Transform<DataFrame> for RatioFeatures {
         // Verify every fitted column exists up front, so the n < 2
         // pass-through behaves the same as the pair-generating path.
         for name in &self.fitted_columns {
-            fitted_series(&out, name, &self.fitted_columns, who)?;
+            fitted_column(&out, name, &self.fitted_columns, who)?;
         }
 
         self.check_budgets(&self.fitted_columns)?;

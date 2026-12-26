@@ -39,7 +39,7 @@ use crate::traits::output_names::{
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
     DEFAULT_MAX_TERMS, check_generated_name_collisions, check_pair_budgets, check_term_finite,
-    dedup_preserve_order, fitted_series, require_f64_columns, series_mul,
+    dedup_preserve_order, fitted_column, fitted_series, require_f64_columns, series_mul,
 };
 use polars::prelude::*;
 
@@ -302,7 +302,7 @@ impl Transform<DataFrame> for InteractionFeatures {
         // Check every fitted column up front: a selection that generates no
         // pairs (such as a single column) never looks one up below.
         for col in &self.fitted_columns {
-            fitted_series(&out, col, &self.fitted_columns, who)?;
+            fitted_column(&out, col, &self.fitted_columns, who)?;
         }
 
         self.check_budgets(&self.fitted_columns)?;

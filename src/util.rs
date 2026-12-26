@@ -140,22 +140,31 @@ pub(crate) fn resolve_datetime_columns(
     Ok(discovered)
 }
 
-/// The series of a column learned at fit, or the error naming what the
-/// transformer `who` was fitted on.
+/// A column learned at fit, or the error naming what the transformer `who` was
+/// fitted on.
+pub(crate) fn fitted_column<'a>(
+    x: &'a DataFrame,
+    name: &str,
+    fitted: &[String],
+    who: &str,
+) -> Result<&'a Column> {
+    x.column(name).map_err(|e| {
+        Error::InvalidInput(format!(
+            "{who}.transform: column '{name}' not found. The transformer was \
+             fitted on columns: {fitted:?}. {e}"
+        ))
+    })
+}
+
+/// The series of a [`fitted_column`]. This expands a constant column to full
+/// length, so a check that needs no values uses `fitted_column`.
 pub(crate) fn fitted_series<'a>(
     x: &'a DataFrame,
     name: &str,
     fitted: &[String],
     who: &str,
 ) -> Result<&'a Series> {
-    x.column(name)
-        .map(Column::as_materialized_series)
-        .map_err(|e| {
-            Error::InvalidInput(format!(
-                "{who}.transform: column '{name}' not found. The transformer was \
-                 fitted on columns: {fitted:?}. {e}"
-            ))
-        })
+    fitted_column(x, name, fitted, who).map(Column::as_materialized_series)
 }
 
 /// The `InvalidInput` error for a computed statistic that is not finite.
