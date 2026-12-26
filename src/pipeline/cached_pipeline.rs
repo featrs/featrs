@@ -19,7 +19,7 @@
 //!   the step outputs it produced on the way.
 
 use crate::pipeline::{
-    Pipeline, StepTransform, ensure_non_empty_rows, ensure_step_output, wrap_step_error_for,
+    Pipeline, StepTransform, ensure_non_empty_rows, ensure_step_output_for, wrap_step_error_for,
 };
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
@@ -205,7 +205,7 @@ impl CachedPipeline {
             let in_rows = current.height();
             current = run(&**step, current)
                 .map_err(|e| wrap_step_error_for("CachedPipeline", e, i, name, "transform"))?;
-            ensure_step_output(in_rows, &current, i, name, "transform")?;
+            ensure_step_output_for("CachedPipeline", in_rows, &current, i, name, "transform")?;
             outputs.push(current.clone());
         }
         Ok(outputs)
@@ -1004,6 +1004,64 @@ mod tests {
 
         fn transform(&self, x: DataFrame) -> Result<DataFrame> {
             Ok(x.head(Some(1)))
+        }
+    }
+
+    /// Returns no columns while retaining the input row count.
+    struct ColumnDropper;
+
+    impl Fit<DataFrame> for ColumnDropper {
+        type Output = ();
+
+        fn fit(&mut self, _x: DataFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transform<DataFrame> for ColumnDropper {
+        type Output = DataFrame;
+
+        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+            x.select(Vec::<&str>::new())
+                .map_err(|e| Error::Computation(e.to_string()))
+        }
+    }
+
+    identity_feature_names!(ColumnDropper);
+
+    #[test]
+    fn test_output_validation_names_cached_pipeline() {
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+        for drop_columns in [false, true] {
+            let build = || {
+                let step: Box<dyn DataFrameTransformer> = if drop_columns {
+                    Box::new(ColumnDropper)
+                } else {
+                    Box::new(FirstRowOnly)
+                };
+                CachedPipeline::new(Pipeline::new(vec![("drop".into(), step)]).unwrap())
+            };
+            let mut two_pass = build();
+            two_pass.fit(df.clone()).unwrap();
+            let expected = two_pass.transform(df.clone()).unwrap_err();
+            let mut one_pass = build();
+            let got = one_pass.fit_transform(df.clone()).unwrap_err();
+            assert!(matches!(&expected, Error::InvalidInput(_)), "{expected:?}");
+            assert!(
+                expected
+                    .to_string()
+                    .contains("CachedPipeline: step 0 ('drop') failed during transform"),
+                "{expected}"
+            );
+            let detail = if drop_columns {
+                "0 columns"
+            } else {
+                "returned 1 rows but the input has 3 rows"
+            };
+            assert!(expected.to_string().contains(detail), "{expected}");
+            assert_eq!(got.to_string(), expected.to_string());
+            assert_eq!(one_pass.cache_size(), 0);
+            assert_eq!(two_pass.cache_size(), 0);
         }
     }
 
