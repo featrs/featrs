@@ -2,7 +2,7 @@
 name = "featrs"
 version = "0.7.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.95"
 description = "Feature engineering library for Rust, inspired by scikit-learn"
 authors = ["Aditya Vikram Mahendru"]
 license = "MIT"
@@ -33,7 +33,7 @@ members = [".", "bindings/python"]
 default-members = ["."]
 
 [dependencies]
-polars = "0.54"
+polars = "0.55"
 rayon = { version = "1", optional = true }
 regex = "1"
 serde = { version = "1", features = ["derive"], optional = true }
@@ -43,8 +43,7 @@ thiserror = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
-# LazyFrame support. Needs Rust 1.95+, because the Polars lazy engine
-# compiles `polars-stream`, which uses `Atomic*::try_update`.
+# LazyFrame support.
 lazy = ["polars/lazy", "polars/strings", "polars/log"]
 # Approximate quantiles in `OnlineStatistics` through a t-digest.
 quantiles = ["dep:tdigest"]
