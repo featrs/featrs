@@ -225,9 +225,6 @@ class MaxAbsScaler(InverseTransformMixin, FeatrsTransformer):
 
     _native_name = "MaxAbsScaler"
 
-    def __init__(self) -> None:
-        pass
-
     @property
     def max_abs_(self) -> npt.NDArray[np.float64]:
         """Largest absolute value of each feature in the training data, in input order."""

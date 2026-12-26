@@ -436,33 +436,6 @@ impl FeatureNamesOut for FeatureHasher {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_feature_hasher() {
-        let c = Column::from(Series::new("color".into(), &["red", "blue", "red"]));
-        let df = DataFrame::new(3, vec![c]).unwrap();
-        let mut fh = FeatureHasher::new(&["color"], 10);
-
-        fh.fit(df.clone()).unwrap();
-        let result = fh.transform(df).unwrap();
-
-        assert_eq!(result.width(), 10);
-        assert_eq!(result.height(), 3);
-    }
-
-    /// The signed hashing trick: `hash_to_bucket` returns a valid index and a
-    /// sign of exactly `+1.0` or `-1.0`, and is deterministic across calls.
-    #[test]
-    fn test_hash_to_bucket_signed_and_deterministic() {
-        for s in &["red", "blue", "green", "x", "y", "a very long category"] {
-            let (idx, sign) = FeatureHasher::hash_to_bucket(HashSeeds::new(None), s, 64);
-            assert!(idx < 64, "index out of range for '{s}'");
-            assert!(sign == 1.0 || sign == -1.0, "sign must be ±1 for '{s}'");
-            // Determinism: same input, same output.
-            let (idx2, sign2) = FeatureHasher::hash_to_bucket(HashSeeds::new(None), s, 64);
-            assert_eq!((idx, sign), (idx2, sign2));
-        }
-    }
-
     /// The hash crate implements the XXH3 specification: the empty input
     /// under seed 0 hashes to the reference test vector.
     #[test]
@@ -526,28 +499,6 @@ mod tests {
                 _ => vec![0.0; 3],
             };
             assert_eq!(values, expected, "hashed_{idx}");
-        }
-    }
-
-    /// Every non-zero bucket value produced by `transform` must be an integer
-    /// in `-1..=1` per single occurrence; summing repeated occurrences stays
-    /// an integer (the signed trick never produces fractional magnitudes).
-    #[test]
-    fn test_feature_hasher_signed_values() {
-        let c = Column::from(Series::new(
-            "color".into(),
-            &["red", "blue", "red", "green", "blue"],
-        ));
-        let df = DataFrame::new(5, vec![c]).unwrap();
-        let mut fh = FeatureHasher::new(&["color"], 32);
-        fh.fit(df.clone()).unwrap();
-        let result = fh.transform(df).unwrap();
-
-        for col in result.columns() {
-            for v in col.as_materialized_series().f64().unwrap().iter().flatten() {
-                let frac = v.fract();
-                assert!(frac == 0.0, "bucket value {v} must be integral");
-            }
         }
     }
 

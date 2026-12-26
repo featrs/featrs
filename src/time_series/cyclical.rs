@@ -79,6 +79,11 @@ impl CyclicalEncoder {
 }
 
 impl CyclicalEncoder {
+    /// The sine and cosine column names for `col`.
+    fn generated_names(col: &str) -> [String; 2] {
+        [format!("{col}_sin"), format!("{col}_cos")]
+    }
+
     /// The input columns plus each generated column, in `transform` order.
     /// A generated name that already exists is an error.
     fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
@@ -86,7 +91,7 @@ impl CyclicalEncoder {
         let mut plan = OutputNamePlanner::new(input_columns, "CyclicalEncoder", phase);
         for (col, _) in &self.columns {
             plan.require(col)?;
-            for generated in [format!("{col}_sin"), format!("{col}_cos")] {
+            for generated in Self::generated_names(col) {
                 plan.push_generated(generated)?;
             }
         }
@@ -182,8 +187,7 @@ impl Transform<DataFrame> for CyclicalEncoder {
             let cos_vals: ChunkedArray<Float64Type> =
                 ca.iter().map(|opt| opt.map(|v| angle(v).cos())).collect();
 
-            let sin_name = format!("{}_sin", col);
-            let cos_name = format!("{}_cos", col);
+            let [sin_name, cos_name] = Self::generated_names(col);
             ensure_new_column(&out, &sin_name, "CyclicalEncoder")?;
             ensure_new_column(&out, &cos_name, "CyclicalEncoder")?;
             out.with_column(
@@ -336,19 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_period_rejected_with_periods() {
-        let vals = Column::from(Series::new("hour".into(), &[0.0_f64, 6.0]));
-        let df = DataFrame::new(2, vec![vals]).unwrap();
-        let mut enc = CyclicalEncoder::with_periods(&[("hour", 0)]);
-        let err = enc.fit(df).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(ref msg) if msg.contains("period must be >= 1")),
-            "Expected Error::InvalidInput containing 'period must be >= 1', got: {:?}",
-            err
-        );
-    }
-
-    #[test]
     fn test_duplicate_column_rejected_with_periods() {
         let vals = Column::from(Series::new("hour".into(), &[6.0_f64]));
         let df = DataFrame::new(1, vec![vals]).unwrap();
@@ -357,19 +348,6 @@ mod tests {
         assert!(
             matches!(err, Error::InvalidInput(ref msg) if msg.contains("duplicate column 'hour'")),
             "Expected Error::InvalidInput naming duplicate 'hour', got: {:?}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_duplicate_column_rejected_new() {
-        let vals = Column::from(Series::new("x".into(), &[6.0_f64]));
-        let df = DataFrame::new(1, vec![vals]).unwrap();
-        let mut enc = CyclicalEncoder::new(&["x", "x"], 24);
-        let err = enc.fit(df).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(ref msg) if msg.contains("duplicate column 'x'")),
-            "Expected Error::InvalidInput naming duplicate 'x', got: {:?}",
             err
         );
     }

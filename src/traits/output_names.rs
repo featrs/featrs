@@ -100,6 +100,35 @@ pub(crate) fn ensure_fitted(fitted: bool, who: &str) -> Result<()> {
     }
 }
 
+/// The learned `state` of a fitted transformer, or [`Error::NotFitted`] naming
+/// the `method` that needed it.
+///
+/// `fitted` and `state` are checked together because deserialized input can set
+/// one without the other.
+pub(crate) fn fitted_state<T>(
+    fitted: bool,
+    state: Option<T>,
+    who: &str,
+    method: &str,
+) -> Result<T> {
+    fitted_state_by(fitted, state, who, "fit(dataframe)", method)
+}
+
+/// [`fitted_state`] for a transformer whose fit call is not `fit(dataframe)`.
+pub(crate) fn fitted_state_by<T>(
+    fitted: bool,
+    state: Option<T>,
+    who: &str,
+    fit_call: &str,
+    method: &str,
+) -> Result<T> {
+    state.filter(|_| fitted).ok_or_else(|| {
+        Error::NotFitted(format!(
+            "{who} has not been fitted. Call .{fit_call} before .{method}()."
+        ))
+    })
+}
+
 /// The identity plan: a fitted pass-through transformer emits its input names.
 pub(crate) fn identity_names(
     fitted: bool,
@@ -120,12 +149,7 @@ pub(crate) fn subset_names(
     learned: Option<&[String]>,
     input_columns: &[String],
 ) -> Result<Vec<String>> {
-    ensure_fitted(fitted, who)?;
-    let learned = learned.ok_or_else(|| {
-        Error::NotFitted(format!(
-            "{who} has not been fitted. Call .fit(dataframe) before .feature_names_out()."
-        ))
-    })?;
+    let learned = fitted_state(fitted, learned, who, "feature_names_out")?;
     ensure_required_present(input_columns, learned, who)?;
     Ok(learned.to_vec())
 }

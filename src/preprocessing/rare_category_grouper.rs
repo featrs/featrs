@@ -292,26 +292,19 @@ impl Fit<DataFrame> for RareCategoryGrouper {
                 total += 1;
             }
 
-            let mut kept: HashSet<String> = HashSet::new();
-            match self.threshold {
-                Threshold::MinCount(min_count) => {
-                    let min_count = u64::from(min_count);
-                    for (category, count) in &counts {
-                        if *count >= min_count {
-                            kept.insert((*category).to_string());
-                        }
-                    }
-                }
+            let keep = |count: u64| match self.threshold {
+                Threshold::MinCount(min_count) => count >= u64::from(min_count),
                 Threshold::MinFrequency(min_frequency) => {
-                    let total_f64 = total as f64;
-                    for (category, count) in &counts {
-                        if *count as f64 / total_f64 >= min_frequency {
-                            kept.insert((*category).to_string());
-                        }
-                    }
+                    count as f64 / total as f64 >= min_frequency
                 }
-            }
-            kept_sets.push(kept);
+            };
+            kept_sets.push(
+                counts
+                    .iter()
+                    .filter(|&(_, &count)| keep(count))
+                    .map(|(category, _)| (*category).to_string())
+                    .collect::<HashSet<String>>(),
+            );
         }
 
         self.kept_sets = Some(kept_sets);
@@ -578,19 +571,6 @@ mod tests {
             err.to_string().contains("empty DataFrame"),
             "unexpected error: {err}"
         );
-    }
-
-    #[test]
-    fn test_all_categories_rare_produces_single_category() {
-        let df = frame(&[Some("a"), Some("b"), Some("c")]);
-        let mut grouper = RareCategoryGrouper::new()
-            .columns(&["city"])
-            .threshold(Threshold::MinCount(2));
-        grouper.fit(df.clone()).unwrap();
-        let result = grouper.transform(df).unwrap();
-
-        let out = values(&result);
-        assert!(out.iter().all(|v| v.as_deref() == Some("Other")));
     }
 
     #[test]

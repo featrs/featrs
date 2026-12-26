@@ -105,6 +105,8 @@ pub mod feature_union;
 #[cfg(feature = "lazy")]
 pub mod lazy_pipeline;
 pub mod streaming_pipeline;
+#[cfg(test)]
+mod test_steps;
 
 pub use cached_pipeline::CachedPipeline;
 pub use column_transformer::ColumnTransformer;
@@ -116,6 +118,7 @@ pub use streaming_pipeline::{StreamingPipeline, StreamingTransformer};
 
 use crate::traits::{Error, FeatureNamesOut, Fit, Result, Transform};
 use polars::prelude::*;
+use std::collections::HashMap;
 
 /// Trait alias for [`Box<dyn ...>`](Box) type erasure in [`Pipeline`],
 /// [`ColumnTransformer`] and [`FeatureUnion`].
@@ -414,11 +417,51 @@ pub(crate) fn wrap_step_error_for(
     phase: &str,
 ) -> Error {
     let msg = format!("{owner}: step {i} ('{name}') failed during {phase}: {e}");
+    relabel(&e, msg)
+}
+
+/// The column names of `x`, for error text that lists what is available.
+fn available_columns(x: &DataFrame) -> Vec<&str> {
+    x.get_column_names().iter().map(|s| s.as_str()).collect()
+}
+
+/// An error of the same variant as `e` with `msg` as its text, so a composite
+/// can name the failing child without changing what callers match on.
+pub(crate) fn relabel(e: &Error, msg: String) -> Error {
     match e {
         Error::NotFitted(_) => Error::NotFitted(msg),
         Error::InvalidInput(_) => Error::InvalidInput(msg),
         Error::Computation(_) => Error::Computation(msg),
     }
+}
+
+/// Stack the labelled `parts` of a composite side by side.
+///
+/// This is the first point where all outgoing names are known, so it is where
+/// two parts that produce the same column are rejected: `hstack` would fail
+/// without naming either source. `collision` builds that error from the column
+/// name and the two labels, and `failure` starts the text of a stacking error.
+pub(crate) fn stack_parts(
+    parts: Vec<(String, DataFrame)>,
+    collision: impl Fn(&str, &str, &str) -> String,
+    failure: &str,
+) -> Result<DataFrame> {
+    let mut owner: HashMap<&str, &str> = HashMap::new();
+    for (label, part) in &parts {
+        for name in part.get_column_names() {
+            if let Some(prev) = owner.insert(name, label) {
+                return Err(Error::InvalidInput(collision(name, prev, label)));
+            }
+        }
+    }
+    let mut parts = parts.into_iter().map(|(_, part)| part);
+    let mut stacked = parts.next().unwrap_or_default();
+    for part in parts {
+        stacked = stacked
+            .hstack(part.columns())
+            .map_err(|e| Error::Computation(format!("{failure}: {e}")))?;
+    }
+    Ok(stacked)
 }
 
 /// How a composite runs a child: through [`Transform::transform`] or
@@ -490,6 +533,7 @@ impl FeatureNamesOut for Pipeline {
 
 #[cfg(test)]
 mod tests {
+    use super::test_steps::{CountingStep, RowDropper};
     use super::*;
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::scaler::StandardScaler;
@@ -504,69 +548,12 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_single_step() {
-        let scaler = StandardScaler::new();
-        let mut pipeline = Pipeline::new(vec![("scaler".into(), Box::new(scaler))]).unwrap();
-        let df = make_test_df();
-
-        pipeline.fit(df.clone()).unwrap();
-        let result = pipeline.transform(df).unwrap();
-
-        assert_eq!(result.width(), 2);
-        assert_eq!(result.height(), 3);
-    }
-
-    #[test]
-    fn test_pipeline_multi_step() {
-        let scaler = StandardScaler::new();
-        let binarizer = Binarizer::new(0.0);
-        let mut pipeline = Pipeline::new(vec![
-            ("scaler".into(), Box::new(scaler)),
-            ("binarizer".into(), Box::new(binarizer)),
-        ])
-        .unwrap();
-        let df = make_test_df();
-
-        pipeline.fit(df.clone()).unwrap();
-        let result = pipeline.transform(df).unwrap();
-
-        assert_eq!(result.width(), 2);
-        assert_eq!(result.height(), 3);
-    }
-
-    /// Test-only step that returns only the first row, so its output height
-    /// differs from its input.
-    struct FirstRowOnly;
-
-    impl Fit<DataFrame> for FirstRowOnly {
-        type Output = ();
-
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for FirstRowOnly {
-        type Output = DataFrame;
-
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            Ok(x.head(Some(1)))
-        }
-    }
-
-    impl FeatureNamesOut for FirstRowOnly {
-        fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-            Ok(input_columns.to_vec())
-        }
-    }
-
-    #[test]
     fn test_pipeline_rejects_step_that_drops_rows() {
         // Single step: the last step is not transformed during fit, so fit
         // succeeds and the row-count check is exercised by transform.
         let mut pipeline = Pipeline::new(vec![(
             "first".into(),
-            Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>,
+            Box::new(RowDropper) as Box<dyn DataFrameTransformer>,
         )])
         .unwrap();
         let df = make_test_df();
@@ -586,7 +573,7 @@ mod tests {
         let mut pipeline = Pipeline::new(vec![
             (
                 "first".into(),
-                Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>,
+                Box::new(RowDropper) as Box<dyn DataFrameTransformer>,
             ),
             ("binarizer".into(), Box::new(Binarizer::new(2.0))),
         ])
@@ -607,7 +594,7 @@ mod tests {
         // same row-count check as transform and leave the pipeline fitted.
         let mut pipeline = Pipeline::new(vec![(
             "first".into(),
-            Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>,
+            Box::new(RowDropper) as Box<dyn DataFrameTransformer>,
         )])
         .unwrap();
 
@@ -708,26 +695,6 @@ mod tests {
             "expected NotFitted after failed refit, got {err:?}",
         );
     }
-
-    /// Identity step that counts how many times `transform` runs.
-    struct CountingStep(Arc<AtomicUsize>);
-
-    impl Fit<DataFrame> for CountingStep {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for CountingStep {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(x)
-        }
-    }
-
-    impl FeatureNamesOut for CountingStep {}
 
     #[test]
     fn test_pipeline_fit_transform_transforms_each_step_once() {

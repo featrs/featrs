@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from ._base import FeatrsTransformer
+from ._base import FeatrsTransformer, column_list
 from .exceptions import InvalidParameterError
 
 __all__ = ["DatetimeFeatures", "HolidayEncoder", "TimeSince"]
@@ -32,14 +32,6 @@ Component = Literal[
 ]
 
 _EPOCH = dt.datetime(1970, 1, 1)
-
-
-def _columns(columns: Sequence[str] | None) -> list[str] | None:
-    if columns is None:
-        return None
-    if isinstance(columns, str):
-        return [columns]
-    return [str(c) for c in columns]
 
 
 class DatetimeFeatures(FeatrsTransformer):
@@ -86,7 +78,7 @@ class DatetimeFeatures(FeatrsTransformer):
         components = (
             [self.components] if isinstance(self.components, str) else list(self.components)
         )
-        return {"columns": _columns(self.columns), "components": components}
+        return {"columns": column_list(self.columns), "components": components}
 
 
 def _epoch_microseconds(value: object) -> int:
@@ -155,7 +147,7 @@ class TimeSince(FeatrsTransformer):
         self.reference = reference
 
     def _native_params(self) -> dict[str, Any]:
-        params: dict[str, Any] = {"columns": _columns(self.columns), "unit": self.unit}
+        params: dict[str, Any] = {"columns": column_list(self.columns), "unit": self.unit}
         if isinstance(self.reference, str):
             params["reference"] = self.reference
         else:
@@ -204,4 +196,4 @@ class HolidayEncoder(FeatrsTransformer):
         self.country = country
 
     def _native_params(self) -> dict[str, Any]:
-        return {"columns": _columns(self.columns), "country": self.country}
+        return {"columns": column_list(self.columns), "country": self.country}

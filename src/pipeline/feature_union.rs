@@ -5,12 +5,14 @@
 //! horizontally, so independent feature extractors operating on the same
 //! columns contribute complementary features side by side.
 
-use crate::pipeline::{DataFrameTransformer, StepTransform, ensure_non_empty_rows};
+use crate::pipeline::{
+    DataFrameTransformer, StepTransform, ensure_non_empty_rows, relabel, stack_parts,
+};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_unique_names};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Apply multiple transformers to the same input and concatenate their outputs.
 ///
@@ -190,11 +192,7 @@ fn wrap_error(e: Error, name: &str, phase: &str) -> Error {
         "FeatureUnion: transformer '{}' failed during {}: {}",
         name, phase, e
     );
-    match e {
-        Error::NotFitted(_) => Error::NotFitted(msg),
-        Error::InvalidInput(_) => Error::InvalidInput(msg),
-        Error::Computation(_) => Error::Computation(msg),
-    }
+    relabel(&e, msg)
 }
 
 impl Fit<DataFrame> for FeatureUnion {
@@ -256,7 +254,7 @@ impl FeatureUnion {
             .collect::<Vec<_>>();
         self.validate_input_columns(&input_columns, "transform")?;
 
-        let mut parts: Vec<(&str, DataFrame)> = Vec::with_capacity(self.transformers.len());
+        let mut parts: Vec<(String, DataFrame)> = Vec::with_capacity(self.transformers.len());
 
         for (name, transformer) in &self.transformers {
             let out =
@@ -276,7 +274,7 @@ impl FeatureUnion {
                 // A transformer that drops every column contributes nothing.
                 continue;
             }
-            parts.push((name.as_str(), out));
+            parts.push((name.clone(), out));
         }
 
         if parts.is_empty() {
@@ -287,31 +285,16 @@ impl FeatureUnion {
             ));
         }
 
-        // Detect duplicate output names before stacking: hstack would fail with
-        // an opaque error, and the useful information is which transformers clash.
-        let mut seen: HashMap<&str, &str> = HashMap::new();
-        for (owner, part) in &parts {
-            for col in part.get_column_names() {
-                if let Some(prev) = seen.insert(col.as_str(), owner) {
-                    return Err(Error::InvalidInput(format!(
-                        "FeatureUnion: transformers '{}' and '{}' both produce a column \
-                         named '{}'. Rename one of the outputs.",
-                        prev, owner, col
-                    )));
-                }
-            }
-        }
-
-        let mut result = parts.remove(0).1;
-        for (_, other) in &parts {
-            result = result.hstack(other.columns()).map_err(|e| {
-                Error::Computation(format!(
-                    "FeatureUnion: failed to stack transformer outputs: {}",
-                    e
-                ))
-            })?;
-        }
-        Ok(result)
+        stack_parts(
+            parts,
+            |name, prev, owner| {
+                format!(
+                    "FeatureUnion: transformers '{prev}' and '{owner}' both produce a column \
+                     named '{name}'. Rename one of the outputs."
+                )
+            },
+            "FeatureUnion: failed to stack transformer outputs",
+        )
     }
 }
 
@@ -357,75 +340,16 @@ mod tests {
     use super::*;
     use crate::pipeline::ColumnTransformer;
     use crate::pipeline::column_transformer::Remainder;
+    use crate::pipeline::test_steps::{ColumnDropper, RowDropper};
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::scaler::StandardScaler;
 
-    /// These test-only transformers have no output plan of their own; their
-    /// identity plan is enough for the pipeline validation tests.
-    macro_rules! identity_feature_names {
-        ($($t:ty),* $(,)?) => {
-            $(impl crate::traits::FeatureNamesOut for $t {
-                fn feature_names_out(
-                    &self,
-                    input_columns: &[String],
-                ) -> crate::traits::Result<Vec<String>> {
-                    Ok(input_columns.to_vec())
-                }
-            })*
-        };
-    }
-    identity_feature_names!(RowDropper);
-    impl crate::traits::FeatureNamesOut for ColumnDropper {
-        fn feature_names_out(
-            &self,
-            _input_columns: &[String],
-        ) -> crate::traits::Result<Vec<String>> {
-            Ok(Vec::new())
-        }
-    }
     impl crate::traits::FeatureNamesOut for EmptyFrameDropper {
         fn feature_names_out(
             &self,
             _input_columns: &[String],
         ) -> crate::traits::Result<Vec<String>> {
             Ok(Vec::new())
-        }
-    }
-
-    /// Test-only transformer that keeps only the first row, so the row-count
-    /// validation can be exercised.
-    struct RowDropper;
-
-    impl Fit<DataFrame> for RowDropper {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for RowDropper {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            Ok(x.head(Some(1)))
-        }
-    }
-
-    /// Test-only transformer that drops every column but keeps the row count.
-    struct ColumnDropper;
-
-    impl Fit<DataFrame> for ColumnDropper {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for ColumnDropper {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            let none: Vec<&str> = Vec::new();
-            x.select(none)
-                .map_err(|e| Error::Computation(e.to_string()))
         }
     }
 

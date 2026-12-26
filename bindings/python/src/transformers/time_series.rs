@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 
 use crate::errors::invalid_param;
 use crate::native::native_transformer;
-use crate::params::{choice, finite, strs};
+use crate::params::{budget, choice, finite, strs};
 
 fn non_empty(columns: &[String]) -> PyResult<()> {
     if columns.is_empty() {
@@ -91,10 +91,7 @@ native_transformer! {
             }
             let mut rolling = featrs::RollingAggregator::new(&strs(&columns), window, function);
             if let Some(n) = max_rolling_work {
-                if n == 0 {
-                    return Err(invalid_param("max_rolling_work must be >= 1, got 0"));
-                }
-                rolling = rolling.max_rolling_work(n);
+                rolling = rolling.max_rolling_work(budget("max_rolling_work", n)?);
             }
             Ok(rolling)
         }

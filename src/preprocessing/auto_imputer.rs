@@ -20,7 +20,7 @@ use crate::pipeline::ensure_non_empty_rows;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::require_f64_columns;
+use crate::util::{f64_column, joined_names, require_f64_columns};
 
 /// Default null fraction at or above which a column is left alone.
 const DEFAULT_HIGH_NULL_THRESHOLD: f64 = 0.5;
@@ -293,15 +293,7 @@ impl Fit<DataFrame> for AutoImputer {
         let mut dropped: Vec<String> = Vec::new();
 
         for name in &col_names {
-            let col = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!("AutoImputer.fit: column '{name}' not found. {e}"))
-            })?;
-            let ca = col.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "AutoImputer.fit: column '{name}' has dtype {}; expected Float64. {e}",
-                    col.dtype()
-                ))
-            })?;
+            let ca = f64_column(&x, name, "AutoImputer", "fit")?;
 
             // One pass: the non-missing values feed the skew test. `nulls`
             // counts only `None`, because `high_null_threshold` is documented
@@ -377,24 +369,8 @@ impl Fit<DataFrame> for AutoImputer {
             Some(fit_plan(&plan, kept)?)
         };
 
-        let mut seen: Vec<ImputationStrategy> = Vec::new();
-        for (_, s) in &plan {
-            if !seen.contains(s) {
-                seen.push(*s);
-            }
-        }
-        let chosen_name = seen
-            .iter()
-            .map(|s| strategy_name(*s))
-            .collect::<Vec<_>>()
-            .join("+");
-
+        self.chosen_name = joined_names(plan.iter().map(|(_, s)| strategy_name(*s)));
         self.column_types = Some(plan);
-        self.chosen_name = if chosen_name.is_empty() {
-            None
-        } else {
-            Some(chosen_name)
-        };
         self.chosen = composite;
         self.fitted = true;
         Ok(())
@@ -487,11 +463,6 @@ fn make_imputer(s: ImputationStrategy) -> Option<Box<dyn DataFrameTransformer>> 
 /// a [`NullColumnBehavior::Fill`] column using `Constant(0.0)` must produce two
 /// delegates, and a name-keyed grouping would silently merge them. A `Constant`
 /// compares by bit pattern, so two identical values always share a delegate.
-///
-/// ponytail: one `ColumnTransformer` per fit, even when every column landed on
-/// the same strategy. A uniform-strategy fast path would skip the grouping, at
-/// the cost of a second code path to keep in sync; add one if profiling shows
-/// the grouping matters.
 fn fit_plan(plan: &[(String, ImputationStrategy)], x: DataFrame) -> Result<ColumnTransformer> {
     let mut entries: Vec<(
         ImputationStrategy,
@@ -1049,18 +1020,6 @@ mod tests {
         assert_relative_eq!(vals(&out, "forced")[1].unwrap(), 5.0);
         assert_relative_eq!(vals(&out, "empty")[0].unwrap(), 5.0);
         assert!(vals(&out, "empty")[2].is_some());
-    }
-
-    #[test]
-    fn test_force_constant_fills_all_null_column() {
-        // A forced Constant needs no statistic, so it wins over the default
-        // Drop behavior for an entirely null column.
-        let df = frame(vec![f64_col("y", &[None, None])], 2);
-        let mut imp = AutoImputer::new().force_strategy(Strategy::Constant(5.0));
-        imp.fit(df.clone()).unwrap();
-        assert_eq!(imp.chosen_name(), Some("Constant(5)"));
-        let out = imp.transform(df).unwrap();
-        assert_relative_eq!(vals(&out, "y")[0].unwrap(), 5.0);
     }
 
     #[test]

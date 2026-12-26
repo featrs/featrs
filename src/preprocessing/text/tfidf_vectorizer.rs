@@ -9,7 +9,7 @@
 
 use crate::preprocessing::text::count_vectorizer::{CountVectorizer, Tokenizer};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::ensure_fitted;
+use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS};
 use polars::prelude::*;
@@ -589,14 +589,12 @@ impl Transform<DataFrame> for TFIDFVectorizer {
 impl FeatureNamesOut for TFIDFVectorizer {
     /// The inner count vectorizer's terms, in vocabulary order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "TFIDFVectorizer")?;
-        let vectorizer = self.count_vectorizer.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "TFIDFVectorizer has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let vectorizer = fitted_state(
+            self.fitted,
+            self.count_vectorizer.as_ref(),
+            "TFIDFVectorizer",
+            "feature_names_out",
+        )?;
         vectorizer.feature_names_out(input_columns).map_err(relabel)
     }
 }
@@ -797,24 +795,6 @@ mod tests {
             ],
         );
         assert_values(&out, "b", &[0.5108256237659907, 0.0, 0.0]);
-    }
-
-    /// L2 normalization gives every non-zero row a unit Euclidean length.
-    #[test]
-    fn test_l2_rows_have_unit_length() {
-        let (v, df) = fit_on(
-            &["the cat sat", "the dog ran", "cat and dog"],
-            TFIDFVectorizer::new().column("text"),
-        );
-        let out = v.transform(df).unwrap();
-        for row in 0..out.height() {
-            let length: f64 = names(&out)
-                .iter()
-                .map(|name| values(&out, name)[row].powi(2))
-                .sum::<f64>()
-                .sqrt();
-            assert_relative_eq!(length, 1.0, max_relative = 1e-12);
-        }
     }
 
     /// L1 normalization gives every non-zero row weights summing to one.

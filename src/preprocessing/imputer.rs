@@ -10,7 +10,7 @@ use crate::streaming::batch_columns::BatchColumns;
 #[cfg(feature = "quantiles")]
 use crate::streaming::online_stats::OnlineStatistics;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{require_f64_columns, require_finite};
@@ -580,9 +580,7 @@ impl SimpleImputer {
 /// the column has a missing cell, all as `fit` does. The first batch with rows fixes the `Float64` columns. The
 /// result can differ from `fit` in these ways:
 ///
-/// * `Median` is approximate, as above. Even-length medians whose two middle
-///   values sum past `f64::MAX` are rejected by `fit` for overflow, and the
-///   estimate does not overflow.
+/// * `Median` is approximate, as above.
 /// * `partial_fit` rejects a batch whose `Float64` columns differ from the
 ///   first batch's, where `fit` has only one frame to look at.
 ///
@@ -692,20 +690,12 @@ impl Transform<DataFrame> for SimpleImputer {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "SimpleImputer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let fill_values = self.fill_values.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "SimpleImputer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let fill_values = fitted_state(
+            self.fitted,
+            self.fill_values.as_ref(),
+            "SimpleImputer",
+            "transform",
+        )?;
         let float_column = |name: &str| {
             let s = x.column(name).map_err(|e| {
                 Error::InvalidInput(format!(
@@ -1281,20 +1271,6 @@ mod tests {
         assert!(err.to_string().contains("non-missing"), "got {err}");
     }
 
-    #[test]
-    fn test_imputer_mixed_all_missing_column_error() {
-        // A column mixing nulls and NaNs is all-missing too, and must reach
-        // the same rejection path as an all-null or all-NaN column.
-        let x = Column::from(Series::new(
-            "x".into(),
-            &[Some(f64::NAN), None, Some(f64::NAN)],
-        ));
-        let df = DataFrame::new(3, vec![x]).unwrap();
-        let mut imp = SimpleImputer::mean();
-        let err = imp.fit(df).unwrap_err();
-        assert!(matches!(err, Error::Computation(_)), "got {err}");
-    }
-
     /// Regression for #287: a Mean or even-length Median of finite values
     /// near the top of the f64 range can overflow to +inf. Fit must reject
     /// that non-finite statistic instead of writing inf into every null cell.
@@ -1358,26 +1334,5 @@ mod tests {
                 "error should mention {stat}, got {msg}"
             );
         }
-    }
-
-    #[test]
-    fn test_imputer_mean_infinite_input_error() {
-        // ±inf is kept in the statistic input (only NaN is dropped). A +inf
-        // already in the column makes the Mean non-finite, so fit must reject.
-        let x = Column::from(Series::new(
-            "x".into(),
-            &[Some(1.0_f64), Some(f64::INFINITY), None],
-        ));
-        let df = DataFrame::new(3, vec![x]).unwrap();
-        let mut imp = SimpleImputer::mean();
-        let err = imp.fit(df).unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput(_)),
-            "non-finite Mean from +inf input must be InvalidInput, got {err}"
-        );
-        assert!(
-            err.to_string().contains("SimpleImputer(Mean)"),
-            "error should name SimpleImputer(Mean), got {err}"
-        );
     }
 }

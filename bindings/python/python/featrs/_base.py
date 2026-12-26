@@ -36,6 +36,7 @@ from ._io import (
 from .exceptions import InvalidInputError, InvalidParameterError, NotFittedError, SerializationError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Self
 
     import numpy.typing as npt
@@ -52,6 +53,16 @@ _OUTPUTS: dict[str | None, OutputKind | None] = {
     "pandas": "pandas",
     "numpy": "numpy",
 }
+
+
+def column_list(columns: Sequence[str] | None) -> list[str] | None:
+    """The names in a ``columns`` parameter; ``None`` stays ``None``."""
+    if columns is None:
+        return None
+    if isinstance(columns, str):
+        # A bare string is a sequence of characters; name it as one column.
+        return [columns]
+    return [str(c) for c in columns]
 
 
 class FeatrsTransformer:
@@ -196,21 +207,17 @@ class FeatrsTransformer:
         df, container = self._to_polars(X)
         fitted_named = "feature_names_in_" in self.__dict__
         cls = type(self).__name__
-        if container.named and not fitted_named:
+        if not (container.named and fitted_named):
             if df.width != self.n_features_in_:
                 raise InvalidInputError(
                     f"X has {df.width} features, but {cls} is expecting "
                     f"{self.n_features_in_} features as input."
                 )
-            warn_feature_names(f"X has feature names, but {cls} was fitted without feature names")
-            df = df.rename(dict(zip(df.columns, self._input_names, strict=True)))
-        elif not container.named:
-            if df.width != self.n_features_in_:
-                raise InvalidInputError(
-                    f"X has {df.width} features, but {cls} is expecting "
-                    f"{self.n_features_in_} features as input."
+            if container.named:
+                warn_feature_names(
+                    f"X has feature names, but {cls} was fitted without feature names"
                 )
-            if fitted_named:
+            elif fitted_named:
                 warn_feature_names(
                     f"X does not have valid feature names, but {cls} was fitted with feature names"
                 )
@@ -396,6 +403,15 @@ class SupervisedMixin:
 
     _supervised: ClassVar[bool] = True
 
+    def _fit_input(self: Any, X: Any, y: Any) -> tuple[pl.DataFrame, pl.DataFrame, Container]:
+        """The training frame, the target frame and the container of ``X``."""
+        if y is None:
+            raise InvalidInputError(
+                f"{type(self).__name__} requires y to be passed, but the target y is None."
+            )
+        df, container = self._input(X, reset=True)
+        return df, target_to_polars(y, df.height), container
+
     def fit(self: Any, X: Any, y: Any = None) -> Any:
         """Fit the transformer on ``X`` and the target ``y``.
 
@@ -410,12 +426,7 @@ class SupervisedMixin:
         -------
         self
         """
-        if y is None:
-            raise InvalidInputError(
-                f"{type(self).__name__} requires y to be passed, but the target y is None."
-            )
-        df, _ = self._input(X, reset=True)
-        target = target_to_polars(y, df.height)
+        df, target, _ = self._fit_input(X, y)
         native = self._make_native()
         native.fit(df, target)
         self._core = native
@@ -423,12 +434,7 @@ class SupervisedMixin:
 
     def fit_transform(self: Any, X: Any, y: Any = None) -> Any:
         """Fit on ``X`` and ``y``, then transform ``X``, in one native call."""
-        if y is None:
-            raise InvalidInputError(
-                f"{type(self).__name__} requires y to be passed, but the target y is None."
-            )
-        df, container = self._input(X, reset=True)
-        target = target_to_polars(y, df.height)
+        df, target, container = self._fit_input(X, y)
         native = self._make_native()
         out = native.fit_transform(df, target)
         self._core = native

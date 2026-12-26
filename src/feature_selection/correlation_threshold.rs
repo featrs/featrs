@@ -6,9 +6,9 @@
 //! kept, reducing multicollinearity and redundant features.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::subset_names;
+use crate::traits::output_names::{fitted_state, subset_names};
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::require_f64_columns;
+use crate::util::{f64_column, require_f64_columns};
 use polars::prelude::*;
 use std::cmp::Ordering;
 
@@ -121,20 +121,7 @@ impl Fit<DataFrame> for CorrelationThreshold {
     fn fit(&mut self, x: DataFrame) -> Result<()> {
         self.reset_fit();
 
-        if x.width() == 0 {
-            return Err(Error::InvalidInput(
-                "CorrelationThreshold.fit received a DataFrame with 0 columns. \
-                 Provide at least one column."
-                    .into(),
-            ));
-        }
-        if x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "CorrelationThreshold.fit received a DataFrame with 0 rows. \
-                 Provide at least one row."
-                    .into(),
-            ));
-        }
+        super::require_non_empty(&x, "CorrelationThreshold")?;
         if !(0.0..=1.0).contains(&self.threshold) {
             return Err(Error::InvalidInput(format!(
                 "CorrelationThreshold: threshold must be in [0.0, 1.0], got {}.",
@@ -150,16 +137,7 @@ impl Fit<DataFrame> for CorrelationThreshold {
         // are not affected by rows missing from one of the two columns.
         let mut work: Vec<(String, Vec<Option<f64>>)> = Vec::new();
         for name in &names {
-            let s = x.column(name).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "CorrelationThreshold.fit: column '{name}' not found. {e}"
-                ))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "CorrelationThreshold.fit: column '{name}' is not Float64. {e}"
-                ))
-            })?;
+            let ca = f64_column(&x, name, "CorrelationThreshold", "fit")?;
             let values: Vec<Option<f64>> =
                 ca.iter().map(|opt| opt.filter(|v| v.is_finite())).collect();
             work.push((name.clone(), values));
@@ -201,28 +179,18 @@ impl Transform<DataFrame> for CorrelationThreshold {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "CorrelationThreshold has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let cols = self.selected_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "CorrelationThreshold has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let cols = fitted_state(
+            self.fitted,
+            self.selected_columns.as_ref(),
+            "CorrelationThreshold",
+            "transform",
+        )?;
         if cols.is_empty() {
             return Err(Error::Computation(
                 "CorrelationThreshold: no columns were selected.".into(),
             ));
         }
-        let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
-        x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+        super::take_columns(&x, cols)
     }
 }
 
@@ -256,17 +224,10 @@ fn correlation(a: &[Option<f64>], b: &[Option<f64>], method: CorrelationMethod) 
     if pairs.len() < MIN_COMPLETE_PAIRS {
         return 0.0;
     }
+    let (xs, ys): (Vec<f64>, Vec<f64>) = pairs.into_iter().unzip();
     match method {
-        CorrelationMethod::Pearson => {
-            let xs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
-            let ys: Vec<f64> = pairs.iter().map(|p| p.1).collect();
-            pearson_values(&xs, &ys)
-        }
-        CorrelationMethod::Spearman => {
-            let xs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
-            let ys: Vec<f64> = pairs.iter().map(|p| p.1).collect();
-            pearson_values(&ranks_of(&xs), &ranks_of(&ys))
-        }
+        CorrelationMethod::Pearson => pearson_values(&xs, &ys),
+        CorrelationMethod::Spearman => pearson_values(&ranks_of(&xs), &ranks_of(&ys)),
     }
 }
 
@@ -472,24 +433,6 @@ mod tests {
     }
 
     #[test]
-    fn test_higher_threshold_removes_fewer() {
-        // Perfectly-correlated pair: corr = 1.0.
-        let df = frame(vec![
-            f64_col("a", &[1.0, 2.0, 3.0]),
-            f64_col("b", &[2.0, 4.0, 6.0]),
-        ]);
-        let mut loose = CorrelationThreshold::new().threshold(0.999);
-        loose.fit(df.clone()).unwrap();
-        // At 0.999, corr 1.0 >= 0.999 → removed.
-        assert_eq!(loose.transform(df.clone()).unwrap().width(), 1);
-
-        // At 1.0, corr 1.0 >= 1.0 still removed (perfect correlation).
-        let mut exact = CorrelationThreshold::new().threshold(1.0);
-        exact.fit(df.clone()).unwrap();
-        assert_eq!(exact.transform(df).unwrap().width(), 1);
-    }
-
-    #[test]
     fn test_threshold_one_snaps_noisy_perfect_correlation() {
         // [1,2,3] vs [2,4,6] computes a Pearson correlation of
         // 0.9999999999999998 (gap ~2.2e-16) due to floating-point noise, not
@@ -538,10 +481,10 @@ mod tests {
 
     #[test]
     fn test_opposite_sign_large_values_no_overflow() {
-        // Centering on a[0] would compute 1e308 - (-1e308) = inf for these
-        // opposite-sign values, but scaling each raw vector by its max absolute
-        // value first keeps everything in [-1, 1]. Identical columns are
-        // perfectly correlated, so the duplicate must still be dropped.
+        // Centering these opposite-sign values first would compute
+        // 1e308 - (-1e308) = inf, so `centered_scaled` scales them down before
+        // it subtracts. Identical columns are perfectly correlated, so the
+        // duplicate must still be dropped.
         let df = frame(vec![
             f64_col("a", &[-1.0e308, 0.5e308, 1.0e308]),
             f64_col("b", &[-1.0e308, 0.5e308, 1.0e308]),

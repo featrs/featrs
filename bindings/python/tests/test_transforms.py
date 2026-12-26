@@ -559,20 +559,13 @@ def test_transform_missing_column_is_invalid_input(cls) -> None:
         est.transform(pl.DataFrame({"a": [1.0]}))
 
 
-@pytest.mark.parametrize(
-    ("cls", "column_param"),
-    [
-        (featrs.LogTransformer, "columns"),
-        (featrs.Winsorizer, "columns"),
-        (featrs.OutlierClipper, "columns"),
-    ],
-)
-def test_named_columns_must_exist_and_be_float(cls, column_param) -> None:
+@pytest.mark.parametrize("cls", [featrs.LogTransformer, featrs.Winsorizer, featrs.OutlierClipper])
+def test_named_columns_must_exist_and_be_float(cls) -> None:
     df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "s": ["x", "y", "z"]})
     with pytest.raises(InvalidInputError, match="not found"):
-        cls(**{column_param: ["missing"]}).fit(df)
+        cls(columns=["missing"]).fit(df)
     with pytest.raises(InvalidInputError):
-        cls(**{column_param: ["s"]}).fit(df)
+        cls(columns=["s"]).fit(df)
 
 
 @pytest.mark.parametrize(

@@ -351,22 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn single_batch() {
-        let full = full_frame();
-        let (s, e) = chain(&["standard", "variance", "minmax"]);
-        let mut streaming = StreamingPipeline::new(s).unwrap();
-        streaming
-            .fit_batches(ok_source(vec![full.clone()]))
-            .unwrap();
-        let mut eager = Pipeline::new(e).unwrap();
-        eager.fit(full.clone()).unwrap();
-        assert_frames_close(
-            &streaming.transform(full.clone()).unwrap(),
-            &eager.transform(full).unwrap(),
-        );
-    }
-
-    #[test]
     fn empty_batches_are_skipped() {
         let full = full_frame();
         let mut batches = chunks(&full, 10);

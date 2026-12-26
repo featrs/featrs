@@ -206,9 +206,6 @@ class CountEncoder(_StringEncoder):
     _native_name = "CountEncoder"
     _preserves_dtype: ClassVar[list[str]] = []
 
-    def __init__(self) -> None:
-        pass
-
 
 class FrequencyEncoder(_StringEncoder):
     """Replace each category by its relative frequency during ``fit``.
@@ -225,9 +222,6 @@ class FrequencyEncoder(_StringEncoder):
     """
 
     _native_name = "FrequencyEncoder"
-
-    def __init__(self) -> None:
-        pass
 
 
 class BinaryEncoder(_StringEncoder):
@@ -248,9 +242,6 @@ class BinaryEncoder(_StringEncoder):
 
     _native_name = "BinaryEncoder"
     _preserves_dtype: ClassVar[list[str]] = []
-
-    def __init__(self) -> None:
-        pass
 
 
 class TargetEncoder(SupervisedMixin, _StringEncoder):

@@ -269,19 +269,13 @@ def test_auto_imputer_thresholds(auto_frame) -> None:
     assert featrs.AutoImputer(skew_threshold=1e9).fit(auto_frame).column_types_["skewed"] == "mean"
 
 
-def test_auto_imputer_all_columns_dropped() -> None:
-    df = pl.DataFrame({"a": [None, None]}, schema={"a": pl.Float64})
-    est = featrs.AutoImputer().fit(df)
-    assert est.transform(df).width == 0
-    assert list(est.get_feature_names_out()) == []
-
-
 def test_auto_imputer_all_columns_dropped_keeps_row_count() -> None:
     df = pl.DataFrame({"a": [None, None]}, schema={"a": pl.Float64})
     est = featrs.AutoImputer()
     # Polars 1 cannot represent a frame with rows but no columns.
     polars_rows = 2 if int(pl.__version__.split(".")[0]) >= 2 else 0
     assert est.fit_transform(df).shape == (polars_rows, 0)
+    assert list(est.get_feature_names_out()) == []
     assert est.transform(df).shape == (polars_rows, 0)
     assert est.transform(df.to_pandas()).shape == (2, 0)
     with pytest.warns(UserWarning, match="does not have valid feature names"):
