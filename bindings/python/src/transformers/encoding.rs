@@ -48,6 +48,22 @@ pub(crate) fn message(error: featrs::Error) -> String {
     }
 }
 
+/// `(column, categories)` pairs of a fitted encoder.
+type Categories = Vec<(String, Vec<String>)>;
+
+/// Own the strings of the pairs, for the fitted-attribute getters.
+fn owned(pairs: Option<Vec<(&str, Vec<&str>)>>) -> Option<Categories> {
+    pairs.map(|v| {
+        v.into_iter()
+            .map(|(n, cats)| (n.to_owned(), strings(&cats)))
+            .collect()
+    })
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|s| (*s).to_owned()).collect()
+}
+
 native_transformer! {
     /// Native `featrs::OneHotEncoder`.
     class OneHotEncoder(featrs::OneHotEncoder) {
@@ -68,6 +84,11 @@ native_transformer! {
             }
             Ok(enc)
         }
+
+        /// `(column, categories)` pairs, or `None` before fit.
+        fn categories(&self, py: Python<'_>) -> PyResult<Option<Categories>> {
+            crate::native::with(py, &self.inner, |t| owned(t.categories()))
+        }
     }
 }
 
@@ -81,6 +102,11 @@ native_transformer! {
         fn new(handle_unknown: String) -> PyResult<featrs::LabelEncoder> {
             Ok(featrs::LabelEncoder::new().handle_unknown(self::handle_unknown(&handle_unknown)?))
         }
+
+        /// The classes in code order, or `None` before fit.
+        fn classes(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.classes().map(<[String]>::to_vec))
+        }
     }
 }
 
@@ -93,6 +119,11 @@ native_transformer! {
         #[pyo3(signature = (handle_unknown = "error".to_owned()))]
         fn new(handle_unknown: String) -> PyResult<featrs::OrdinalEncoder> {
             Ok(featrs::OrdinalEncoder::new().handle_unknown(self::handle_unknown(&handle_unknown)?))
+        }
+
+        /// `(column, categories)` pairs, or `None` before fit.
+        fn categories(&self, py: Python<'_>) -> PyResult<Option<Categories>> {
+            crate::native::with(py, &self.inner, |t| owned(t.categories()))
         }
     }
 }

@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of each column) and `MissingIndicator::columns` (the columns marked). The
   Python classes expose them as `SimpleImputer.statistics_` and
   `MissingIndicator.features_` (part of #688).
+- Fitted categories of the encoders: `OneHotEncoder::categories`,
+  `OrdinalEncoder::categories` and `LabelEncoder::classes`, exposed in Python
+  as `categories_` and `classes_` (part of #688).
 - Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
   fitted state of every leaf transformer. The `Auto*` transformers, pipeline
   and automation types, and an in-progress `FitPartial` batch fit are not
