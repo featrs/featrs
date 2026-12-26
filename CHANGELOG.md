@@ -47,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- featrs now builds on polars 0.55, so Rust callers have to pass data frames
+  from polars 0.55 too. The minimum Rust version rises from 1.91 to 1.95,
+  which polars 0.55 needs. The Python bindings move to pyo3 0.29, which fixes
+  RUSTSEC-2026-0176 and RUSTSEC-2026-0177; featrs never called the affected
+  functions.
 - Python `LeaveOneOutEncoder.transform` encodes any frame with the
   full-sample smoothed category means (what `transform_unseen` did), so the
   encoder works in a scikit-learn `Pipeline` that predicts on new data.

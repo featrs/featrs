@@ -131,27 +131,27 @@ jobs:
         run: cargo doc --no-deps --all-features
 
   msrv:
-    name: MSRV (1.91)
+    name: MSRV (1.95)
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust (1.91.0)
+      - name: Install Rust (1.95.0)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.91.0
+          toolchain: 1.95.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: msrv-1.91
+          key: msrv-1.95
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Compiling the test targets on 1.91 is what proves the MSRV. Running
+      # Compiling the test targets on 1.95 is what proves the MSRV. Running
       # them again here only repeated the stable run.
       - name: Build tests on MSRV
-        run: cargo +1.91.0 test --no-run
+        run: cargo +1.95.0 test --no-run
 
   audit:
     name: Security audit

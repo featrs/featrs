@@ -35,7 +35,7 @@ pip install "featrs[all]"
 Wheels are abi3 wheels for CPython 3.11 and newer on Linux (manylinux_2_28
 x86_64 and aarch64), macOS (arm64 and x86_64) and Windows (x64). On other
 platforms pip builds from the source distribution, which needs a Rust
-toolchain (1.91 or newer) and a C compiler.
+toolchain (1.95 or newer) and a C compiler.
 
 ## Quick start
 
