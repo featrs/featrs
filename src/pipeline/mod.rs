@@ -379,6 +379,28 @@ pub(crate) fn ensure_step_output_for(
     Ok(())
 }
 
+/// Thread input names through every step, rejecting a step that returns
+/// no columns. Shared by [`Pipeline`] and `LazyPipeline` (with the `lazy`
+/// feature) so both report the same error, named for their own type.
+pub(crate) fn feature_names_out_steps<'a>(
+    owner: &str,
+    steps: impl IntoIterator<Item = (&'a str, &'a dyn FeatureNamesOut)>,
+    input_columns: &[String],
+) -> Result<Vec<String>> {
+    let mut names = input_columns.to_vec();
+    for (i, (name, transformer)) in steps.into_iter().enumerate() {
+        names = transformer
+            .feature_names_out(&names)
+            .map_err(|e| wrap_step_error_for(owner, e, i, name, "feature_names_out"))?;
+        if names.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "{owner}: step {i} ('{name}') failed during feature_names_out: returned 0 columns."
+            )));
+        }
+    }
+    Ok(names)
+}
+
 fn wrap_step_error(e: Error, i: usize, name: &str, phase: &str) -> Error {
     wrap_step_error_for("Pipeline", e, i, name, phase)
 }
@@ -456,18 +478,13 @@ impl FeatureNamesOut for Pipeline {
                     .into(),
             ));
         }
-        let mut names = input_columns.to_vec();
-        for (i, (name, transformer)) in self.steps.iter().enumerate() {
-            names = transformer
-                .feature_names_out(&names)
-                .map_err(|e| wrap_step_error(e, i, name, "feature_names_out"))?;
-            if names.is_empty() {
-                return Err(Error::InvalidInput(format!(
-                    "Pipeline: step {i} ('{name}') failed during feature_names_out: returned 0 columns."
-                )));
-            }
-        }
-        Ok(names)
+        feature_names_out_steps(
+            "Pipeline",
+            self.steps
+                .iter()
+                .map(|(name, step)| (name.as_str(), &**step as &dyn FeatureNamesOut)),
+            input_columns,
+        )
     }
 }
 
