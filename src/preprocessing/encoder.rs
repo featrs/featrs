@@ -735,6 +735,13 @@ impl Fit<DataFrame> for OrdinalEncoder {
                     .into(),
             ));
         }
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "OrdinalEncoder.fit received a DataFrame with 0 rows. \
+                 Provide at least 1 row."
+                    .into(),
+            ));
+        }
         let mut cats = Vec::new();
 
         for col in x.columns() {
@@ -1822,6 +1829,19 @@ mod tests {
         enc.fit(ok.clone()).unwrap();
         assert!(enc.fit(string_frame(&["a", "b"])).is_err());
         assert!(matches!(enc.transform(ok), Err(Error::NotFitted(_))));
+    }
+
+    #[test]
+    fn test_ordinal_encoder_rejects_zero_rows() {
+        let df =
+            DataFrame::new(2, vec![Column::from(Series::new("s".into(), ["a", "b"]))]).unwrap();
+        let mut enc = OrdinalEncoder::new();
+        enc.fit(df.clone()).unwrap();
+
+        let err = enc.fit(df.clear()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("0 rows"), "{err}");
+        assert!(matches!(enc.transform(df), Err(Error::NotFitted(_))));
     }
 
     #[test]
