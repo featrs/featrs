@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fitted categories of the encoders: `OneHotEncoder::categories`,
   `OrdinalEncoder::categories` and `LabelEncoder::classes`, exposed in Python
   as `categories_` and `classes_` (part of #688).
+- Fitted state of `PowerTransformer` (`lambdas`), `QuantileTransformer`
+  (`quantiles`) and the text vectorizers (`vocabulary`, and `idf` of
+  `TFIDFVectorizer`), exposed in Python as `lambdas_`, `quantiles_`,
+  `vocabulary_` and `idf_` (part of #688).
 - Optional `serde` feature: `Serialize`/`Deserialize` for the parameters and
   fitted state of every leaf transformer. The `Auto*` transformers, pipeline
   and automation types, and an in-progress `FitPartial` batch fit are not

@@ -10,6 +10,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, ClassVar, Literal
 
+import numpy as np
+import numpy.typing as npt
+
 from ._base import FeatrsTransformer
 from ._io import ArrayDtype
 
@@ -42,6 +45,12 @@ class _Vectorizer(FeatrsTransformer):
     def _ngram_range(self) -> tuple[int, int]:
         lo, hi = self.ngram_range
         return (int(lo), int(hi))
+
+    @property
+    def vocabulary_(self) -> dict[str, int]:
+        """The output-column index of each learned term."""
+        core: Any = self._check_fitted()
+        return {term: i for i, term in enumerate(core.vocabulary())}
 
 
 def _stop_words(stop_words: Sequence[str] | None) -> list[str] | None:
@@ -89,6 +98,11 @@ class CharacterNGramVectorizer(_Vectorizer):
         key bytes ``fit`` collects, and the most n-gram characters one
         document may enumerate. Exceeding one raises
         :class:`~featrs.exceptions.InvalidInputError`.
+
+    Attributes
+    ----------
+    vocabulary_ : dict of str to int
+        The output-column index of each learned term.
 
     Notes
     -----
@@ -185,6 +199,11 @@ class CountVectorizer(_Vectorizer):
         vocabulary. Exceeding the limit raises
         :class:`~featrs.exceptions.InvalidInputError`.
 
+    Attributes
+    ----------
+    vocabulary_ : dict of str to int
+        The output-column index of each learned term.
+
     Notes
     -----
     Differences from :class:`sklearn.feature_extraction.text.CountVectorizer`:
@@ -273,6 +292,13 @@ class TFIDFVectorizer(_Vectorizer):
         (``None`` uses 256 MiB). It applies separately to vocabulary learning
         and counting during ``fit``, and to counting during ``transform``.
 
+    Attributes
+    ----------
+    vocabulary_ : dict of str to int
+        The output-column index of each learned term.
+    idf_ : ndarray of shape (n_terms,)
+        The inverse document frequency of each term, in output-column order.
+
     Notes
     -----
     Differences from :class:`sklearn.feature_extraction.text.TfidfVectorizer`
@@ -335,3 +361,9 @@ class TFIDFVectorizer(_Vectorizer):
         params["ngram_range"] = self._ngram_range()
         params["stop_words"] = _stop_words(self.stop_words)
         return params
+
+    @property
+    def idf_(self) -> npt.NDArray[np.float64]:
+        """The inverse document frequency of each term, in output-column order."""
+        core: Any = self._check_fitted()
+        return np.array(core.idf(), dtype=np.float64)

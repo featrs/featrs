@@ -292,6 +292,17 @@ impl TFIDFVectorizer {
         self
     }
 
+    /// The learned terms in output-column order, or `None` before `fit`.
+    pub fn vocabulary(&self) -> Option<&[String]> {
+        self.count_vectorizer.as_ref()?.vocabulary()
+    }
+
+    /// The inverse document frequency of each term, in the order of
+    /// [`vocabulary`](Self::vocabulary), or `None` before `fit`.
+    pub fn idf(&self) -> Option<&[f64]> {
+        self.idf.as_deref()
+    }
+
     /// Discard the learned vocabulary and inverse document frequencies.
     ///
     /// Every configuration change invalidates what was learned from the old
@@ -603,6 +614,18 @@ impl FeatureNamesOut for TFIDFVectorizer {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn tfidf_vectorizer_reports_its_fitted_vocabulary_and_idf() {
+        let mut v = TFIDFVectorizer::new()
+            .column("text")
+            .idf_weighting(IDFWeighting::Unsmoothed);
+        assert!(v.vocabulary().is_none() && v.idf().is_none());
+        v.fit(make_df(&["b a", "b"])).unwrap();
+        assert_eq!(v.vocabulary().unwrap(), ["b", "a"]);
+        assert_relative_eq!(v.idf().unwrap()[0], 0.0);
+        assert_relative_eq!(v.idf().unwrap()[1], 2.0_f64.ln());
+    }
 
     fn make_df(docs: &[&str]) -> DataFrame {
         let col = Column::from(Series::new("text".into(), docs));

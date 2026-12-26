@@ -123,6 +123,18 @@ impl QuantileTransformer {
         self.output_distribution = d;
         self
     }
+
+    /// The fitted quantiles of each transformed column, in fit order, or
+    /// `None` before `fit`. Every column has `min(n_quantiles, n_samples)`
+    /// ascending values, at evenly spaced ranks.
+    pub fn quantiles(&self) -> Option<Vec<(&str, &[f64])>> {
+        let refs = self.references.as_ref()?;
+        Some(
+            refs.iter()
+                .map(|r| (r.name.as_str(), r.references.as_slice()))
+                .collect(),
+        )
+    }
 }
 
 impl Default for QuantileTransformer {
@@ -567,6 +579,15 @@ mod tests {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0, 4.0, 5.0]));
         let b = Column::from(Series::new("b".into(), &[10.0f64, 20.0, 30.0, 40.0, 50.0]));
         DataFrame::new(5, vec![a, b]).unwrap()
+    }
+
+    #[test]
+    fn quantile_transformer_reports_its_fitted_quantiles() {
+        let mut qt = QuantileTransformer::new().n_quantiles(3);
+        assert!(qt.quantiles().is_none());
+        qt.fit(make_test_df()).unwrap();
+        let expected: [(&str, &[f64]); 2] = [("a", &[1.0, 3.0, 5.0]), ("b", &[10.0, 30.0, 50.0])];
+        assert_eq!(qt.quantiles().unwrap(), expected);
     }
 
     #[test]

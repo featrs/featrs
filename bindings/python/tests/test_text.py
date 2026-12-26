@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pickle
+
 import numpy as np
 import polars as pl
 import pytest
@@ -10,7 +12,7 @@ from hypothesis import strategies as st
 from sklearn.feature_extraction import text as skt
 
 import featrs
-from featrs.exceptions import InvalidInputError, InvalidParameterError
+from featrs.exceptions import InvalidInputError, InvalidParameterError, NotFittedError
 
 DOCS = [
     "The quick brown fox jumps over the lazy dog",
@@ -36,6 +38,48 @@ def _aligned(ours: pl.DataFrame, names: np.ndarray, theirs: np.ndarray) -> np.nd
     assert set(ours.columns) == set(names)
     index = {n: i for i, n in enumerate(names)}
     return theirs[:, [index[c] for c in ours.columns]]
+
+
+@pytest.mark.parametrize(
+    ("ours", "theirs"),
+    [
+        (
+            featrs.CharacterNGramVectorizer(column="text", ngram_range=(1, 2)),
+            skt.CountVectorizer(analyzer="char", ngram_range=(1, 2)),
+        ),
+        (featrs.CountVectorizer(column="text"), skt.CountVectorizer(token_pattern=WS)),
+        (featrs.TFIDFVectorizer(column="text"), skt.TfidfVectorizer(token_pattern=WS)),
+    ],
+    ids=["char", "count", "tfidf"],
+)
+def test_vocabulary_has_sklearns_terms_at_their_output_index(ours, theirs, frame) -> None:
+    assert not hasattr(ours, "vocabulary_")
+    with pytest.raises(NotFittedError):
+        _ = ours.vocabulary_
+    ours.fit(frame)
+    theirs.fit(DOCS)
+    assert ours.vocabulary_.keys() == theirs.vocabulary_.keys()
+    names = ours.transform(frame).columns
+    assert ours.vocabulary_ == {name: i for i, name in enumerate(names)}
+    assert pickle.loads(pickle.dumps(ours)).vocabulary_ == ours.vocabulary_
+
+
+def test_idf_matches_sklearn(frame) -> None:
+    ours = featrs.TFIDFVectorizer(column="text")
+    assert not hasattr(ours, "idf_")
+    with pytest.raises(NotFittedError):
+        _ = ours.idf_
+    ours.fit(frame)
+    theirs = skt.TfidfVectorizer(token_pattern=WS).fit(DOCS)
+    expected = [theirs.idf_[theirs.vocabulary_[term]] for term in ours.vocabulary_]
+    np.testing.assert_allclose(ours.idf_, expected, rtol=1e-12)
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(ours)).idf_, ours.idf_)
+
+
+def test_vocabulary_and_idf_can_be_empty() -> None:
+    est = featrs.TFIDFVectorizer(min_df=5).fit(pl.DataFrame({"t": ["a b", "b"]}))
+    assert est.vocabulary_ == {}
+    assert est.idf_.shape == (0,)
 
 
 # ---------------------------------------------------------------------------

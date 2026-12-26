@@ -114,6 +114,13 @@ impl PowerTransformer {
         self.params = None;
         self
     }
+
+    /// The fitted `lambda` of each transformed column, in fit order, or `None`
+    /// before `fit`.
+    pub fn lambdas(&self) -> Option<Vec<(&str, f64)>> {
+        let params = self.params.as_ref()?;
+        Some(params.iter().map(|p| (p.name.as_str(), p.lambda)).collect())
+    }
 }
 
 impl Default for PowerTransformer {
@@ -545,6 +552,17 @@ mod tests {
         let vals: Vec<f64> = (1..=30).map(|i| (i as f64).powi(3)).collect();
         let col = Column::from(Series::new("x".into(), &vals));
         DataFrame::new(vals.len(), vec![col]).unwrap()
+    }
+
+    #[test]
+    fn power_transformer_reports_its_fitted_lambdas() {
+        let mut pt = PowerTransformer::new().method(PowerMethod::BoxCox);
+        assert!(pt.lambdas().is_none());
+        pt.fit(skewed_positive_df()).unwrap();
+        let lambdas = pt.lambdas().unwrap();
+        assert_eq!(lambdas.len(), 1);
+        assert_eq!(lambdas[0].0, "x");
+        assert!(lambdas[0].1 > 0.0 && lambdas[0].1 < 1.0, "{lambdas:?}");
     }
 
     #[test]
