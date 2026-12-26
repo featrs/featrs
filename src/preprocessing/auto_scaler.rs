@@ -72,12 +72,12 @@ pub enum ScalingStrategy {
 ///
 /// # Fallback
 ///
-/// The heuristic only ever picks a delegate that can accept the column, with
-/// one exception: a right-skewed column can select
-/// [`PowerTransformer`] and then be rejected by it when the power transform
-/// collapses the column to a constant. Those columns are re-delegated to
-/// [`RobustScaler`], and to [`StandardScaler`] if they have no usable IQR
-/// either, rather than failing the whole `fit`.
+/// A delegate the heuristic picked can still reject the column: a right-skewed
+/// column can select [`PowerTransformer`] when the power transform collapses it
+/// to a constant, and rounding can leave [`RobustScaler`] with a zero IQR.
+/// Such columns are re-delegated to [`RobustScaler`] (from Power), and to
+/// [`StandardScaler`] if it has no usable IQR either, rather than failing the
+/// whole `fit`.
 /// [`AutoScaler::chosen_name`] and [`AutoScaler::column_types`] report the
 /// scalers actually applied.
 ///
@@ -226,9 +226,10 @@ impl Fit<DataFrame> for AutoScaler {
         // columns therefore come out grouped by scaler, with the remainder
         // last.
         //
-        // A heuristic Power choice can fail when its transform cannot be
-        // standardized. Try Robust and then Standard for that column so
-        // healthy siblings can keep using Power.
+        // A heuristic choice can still be rejected by its scaler: a Power
+        // transform that cannot be standardized, or a Robust column whose IQR
+        // rounds to zero in `RobustScaler`'s own quantiles. Try Robust and
+        // then Standard for that column so healthy siblings keep theirs.
         //
         // A forced `ScalingStrategy` is left alone: the caller asked for that
         // scaler on every column, so the delegate's own rejection is reported
@@ -236,16 +237,16 @@ impl Fit<DataFrame> for AutoScaler {
         let mut applied = chosen_per_column;
         if self.strategy == ScalingStrategy::Auto {
             for (name, strat) in applied.iter_mut() {
-                if *strat != ScalingStrategy::Power
-                    || fits_alone(Box::new(PowerTransformer::new()), name, &x)
+                if *strat == ScalingStrategy::Power
+                    && !fits_alone(Box::new(PowerTransformer::new()), name, &x)
                 {
-                    continue;
+                    *strat = ScalingStrategy::Robust;
                 }
-                *strat = if fits_alone(Box::new(RobustScaler::new()), name, &x) {
-                    ScalingStrategy::Robust
-                } else {
-                    ScalingStrategy::Standard
-                };
+                if *strat == ScalingStrategy::Robust
+                    && !fits_alone(Box::new(RobustScaler::new()), name, &x)
+                {
+                    *strat = ScalingStrategy::Standard;
+                }
             }
         }
         let composite = fit_plan(&applied, &x)?;
@@ -282,8 +283,7 @@ impl Transform<DataFrame> for AutoScaler {
 /// Like the scalers themselves, the checks are exact rather than compared with a
 /// fixed threshold, so the units of the data do not change the choice: a column
 /// is constant when its minimum equals its maximum, and the outlier test is
-/// skipped only when the IQR is zero, where the IQR-based scaler would reject
-/// the column anyway. A column containing a `±Inf` never selects `MinMax`,
+/// skipped only when the IQR is zero. A column containing a `±Inf` never selects `MinMax`,
 /// whose fitted range collapses on it.
 fn choose_strategy(vals: &[f64], has_infinite: bool) -> ScalingStrategy {
     let n = vals.len() as f64;
@@ -489,6 +489,28 @@ mod tests {
         let out = s.transform(df).unwrap();
         // (100 - median 3.5) / IQR 2.5
         assert_relative_eq!(f64_vals(&out, "x")[5], 38.6);
+    }
+
+    #[test]
+    fn test_iqr_rounding_to_zero_falls_back_to_standard() {
+        // The IQR is one rounding step here, and zero in `RobustScaler`.
+        let df = one_col(
+            "x",
+            &[
+                0.29999999999999993,
+                0.29999999999999993,
+                0.3,
+                0.3,
+                0.3,
+                0.3,
+                0.3,
+                0.30000000000009996,
+            ],
+        );
+        let mut s = AutoScaler::new();
+        s.fit(df.clone()).unwrap();
+        assert_eq!(s.chosen_name(), Some("StandardScaler"));
+        s.transform(df).unwrap();
     }
 
     #[test]
