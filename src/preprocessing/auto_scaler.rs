@@ -74,7 +74,8 @@ pub enum ScalingStrategy {
 ///
 /// A delegate the heuristic picked can still reject the column: a right-skewed
 /// column can select [`PowerTransformer`] when the power transform collapses it
-/// to a constant, and rounding can leave [`RobustScaler`] with a zero IQR.
+/// to a constant, rounding can leave [`RobustScaler`] with a zero IQR, and
+/// dividing by a tiny IQR can overflow on far outliers.
 /// Such columns are re-delegated to [`RobustScaler`] (from Power), and to
 /// [`StandardScaler`] if it has no usable IQR either, rather than failing the
 /// whole `fit`.
@@ -228,8 +229,9 @@ impl Fit<DataFrame> for AutoScaler {
         //
         // A heuristic choice can still be rejected by its scaler: a Power
         // transform that cannot be standardized, or a Robust column whose IQR
-        // rounds to zero in `RobustScaler`'s own quantiles. Try Robust and
-        // then Standard for that column so healthy siblings keep theirs.
+        // rounds to zero in `RobustScaler`'s own quantiles or is so small that
+        // the outliers overflow. Try Robust and then Standard for that column
+        // so healthy siblings keep theirs.
         //
         // A forced `ScalingStrategy` is left alone: the caller asked for that
         // scaler on every column, so the delegate's own rejection is reported
@@ -374,14 +376,14 @@ fn make_scaler(s: ScalingStrategy) -> Option<Box<dyn DataFrameTransformer>> {
     }
 }
 
-/// Try `scaler` on a single column of `x`, reporting whether its `fit` accepts
-/// it. Used to resolve columns the heuristic handed to a delegate that can
-/// reject them, so the check stays attributable to one column.
+/// Try `scaler` on a single column of `x`, reporting whether it can fit the
+/// column and transform it. Used to resolve columns the heuristic handed to a
+/// delegate that can reject them, so the check stays attributable to one column.
 fn fits_alone(scaler: Box<dyn DataFrameTransformer>, name: &str, x: &DataFrame) -> bool {
     match x.select(std::slice::from_ref(&name.to_string())) {
         Ok(subset) => {
             let mut scaler = scaler;
-            scaler.fit(subset).is_ok()
+            scaler.fit(subset.clone()).is_ok() && scaler.transform(subset).is_ok()
         }
         Err(_) => false,
     }
@@ -505,6 +507,22 @@ mod tests {
                 0.3,
                 0.3,
                 0.30000000000009996,
+            ],
+        );
+        let mut s = AutoScaler::new();
+        s.fit(df.clone()).unwrap();
+        assert_eq!(s.chosen_name(), Some("StandardScaler"));
+        s.transform(df).unwrap();
+    }
+
+    #[test]
+    fn test_robust_overflow_falls_back_to_standard() {
+        // RobustScaler accepts the tiny IQR, but the outliers divided by it
+        // overflow.
+        let df = one_col(
+            "x",
+            &[
+                -1e150, -3e-200, -2e-200, -1e-200, 1e-200, 2e-200, 3e-200, 1e150,
             ],
         );
         let mut s = AutoScaler::new();
