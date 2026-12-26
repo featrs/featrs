@@ -23,7 +23,7 @@
 //!
 //! | Module | Description |
 //! |---|---|
-//! | [`automation`] | Data-quality diagnostics (`DataQualityReport`) and schema-driven `AutoPipeline` |
+//! | [`automation`] | Data-quality diagnostics (`DataQualityReport`), distribution drift (`DriftDetector`) and schema-driven `AutoPipeline` |
 //! | [`prelude`] | Convenient glob-import of the most common types |
 //! | [`preprocessing`] | Scaling, encoding, normalization, imputation, binarization, polynomial features, feature hashing, log transformation, auto-type detection |
 //! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) and `StreamingPipeline` (fitted on batches) |
@@ -89,6 +89,9 @@ pub mod prelude {
     pub use crate::automation::data_quality_report::{
         Cardinality, ColumnQualityReport, DataQualityReport, NumericStats, OutlierInfo,
         OverallQuality, Recommendation, StringStats,
+    };
+    pub use crate::automation::drift_detector::{
+        ColumnDriftInfo, DriftConfig, DriftDetector, DriftReport, DriftStatTest, DriftStatus,
     };
     pub use crate::feature_selection::CorrelationThreshold;
     pub use crate::feature_selection::MITask;

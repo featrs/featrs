@@ -9,7 +9,12 @@
 //! inspection into action: it assembles a fitted, inspectable preprocessing
 //! [`Pipeline`](crate::pipeline::Pipeline) from the columns it finds.
 //!
+//! [`DriftDetector`](drift_detector::DriftDetector) compares later frames with
+//! a reference frame and reports the columns whose distribution has shifted.
+//! It is experimental.
+//!
 //! [`DataQualityReport`]: data_quality_report::DataQualityReport
 
 pub mod auto_pipeline;
 pub mod data_quality_report;
+pub mod drift_detector;
