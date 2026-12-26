@@ -157,7 +157,9 @@ pub struct DriftConfig {
     /// [`WassDistance`](DriftStatTest::WassDistance), or `None` to keep all.
     /// A longer column is reduced to that many evenly spaced order
     /// statistics, and the Kolmogorov–Smirnov p-value then counts only the
-    /// values kept. Default: `None`.
+    /// values kept. The Wasserstein statistic can be off by up to about
+    /// `1 / sqrt(max_samples)`, most of all when a few rows lie far out, so a
+    /// cap under 100 can flag unchanged data. Default: `None`.
     pub max_samples: Option<usize>,
 }
 
@@ -392,7 +394,7 @@ impl DriftDetector {
             .collect();
         Ok(DriftReport {
             per_column,
-            overall_drift_score: tested.iter().sum::<f64>() / tested.len() as f64,
+            overall_drift_score: mean(&tested),
             drifted_columns,
             config: self.config.clone(),
         })
@@ -514,8 +516,8 @@ impl DriftDetector {
             let p = ks_p_value(statistic, values.len(), current.len());
             return Ok(self.significance(statistic, p));
         }
-        let distance = wasserstein(values, current);
-        let statistic = distance / std;
+        let distance = wasserstein(values, current, 1.0);
+        let statistic = wasserstein(values, current, std);
         Ok(Outcome {
             statistic,
             p_value: None,
@@ -725,13 +727,22 @@ fn category_counts(col: &Column) -> Result<BTreeMap<String, usize>> {
     Ok(counts.into_iter().map(|(k, n)| (k.to_owned(), n)).collect())
 }
 
-/// Reduce sorted `values` to `keep >= 2` evenly spaced order statistics, the
-/// minimum and the maximum included.
+/// Mean of `values`, or NaN without any. Dividing first keeps the sum of
+/// large values from overflowing.
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.iter().map(|v| v / values.len() as f64).sum()
+}
+
+/// Reduce sorted `values` to `keep` order statistics: the middle one of each
+/// of `keep` equal shares of the rows. Every value kept then stands for the
+/// same number of rows, so a single outlier isn't counted as a whole share.
 fn thin(values: &[f64], keep: usize) -> Vec<f64> {
-    let last = (values.len() - 1) as u128;
-    let steps = (keep - 1) as u128;
-    (0..=steps)
-        .map(|i| values[((i * last + steps / 2) / steps) as usize])
+    let (n, keep) = (values.len() as u128, keep as u128);
+    (0..keep)
+        .map(|i| values[((2 * i + 1) * n / (2 * keep)) as usize])
         .collect()
 }
 
@@ -848,9 +859,12 @@ fn ks_p_value(statistic: f64, n: usize, m: usize) -> f64 {
     p.clamp(0.0, 1.0)
 }
 
-/// First Wasserstein distance of two sorted samples: the area between their
-/// empirical CDFs.
-fn wasserstein(a: &[f64], b: &[f64]) -> f64 {
+/// First Wasserstein distance of two sorted samples, in units of `unit`: the
+/// area between their empirical CDFs.
+///
+/// Each step is divided by `unit` before it is added, because the plain
+/// distance can overflow where the scaled one doesn't.
+fn wasserstein(a: &[f64], b: &[f64], unit: f64) -> f64 {
     let mut area = 0.0;
     walk_cdfs(a, b, |value, next, x, y| {
         if let Some(next) = next
@@ -859,9 +873,9 @@ fn wasserstein(a: &[f64], b: &[f64]) -> f64 {
             let (share, gap) = ((x - y).abs(), next - value);
             // The gap alone can overflow where its share of the area doesn't.
             area += if gap.is_finite() {
-                share * gap
+                share * gap / unit
             } else {
-                share * next - share * value
+                share * next / unit - share * value / unit
             };
         }
     });
@@ -1413,11 +1427,38 @@ mod tests {
             panic!("expected sorted values");
         };
         assert_eq!(values.len(), 101);
-        assert_eq!((values[0], values[100]), (0.0, 0.9998));
+        // The middle rows of the first and the last of 101 equal shares.
+        assert_eq!((values[0], values[100]), (0.0048, 0.995));
         let same = detector.detect(&reference).unwrap();
         assert!(same.drifted_columns.is_empty() && same.overall_drift_score < 0.02);
         let moved = frame(vec![numbers("x", uniform(5000, 0.5))]);
         assert_eq!(detector.detect(&moved).unwrap().drifted_columns, ["x"]);
+    }
+
+    #[test]
+    fn a_rare_value_keeps_its_weight_under_max_samples() {
+        // One row in 5,000 lies far out, over a repeated or a spread-out bulk.
+        for bulk in [vec![0.0; 4999], uniform(4999, 0.0)] {
+            let mut values = bulk;
+            values.push(1000.0);
+            let capped = DriftConfig {
+                max_samples: Some(50),
+                ..config(DriftStatTest::WassDistance)
+            };
+            let c = run(capped, numbers("x", values.clone()), numbers("x", values));
+            assert!(!c.is_drifted && c.statistic < 0.02, "{}", c.statistic);
+        }
+    }
+
+    #[test]
+    fn the_overall_score_does_not_overflow() {
+        let two =
+            |values: Vec<f64>| frame(vec![numbers("a", values.clone()), numbers("b", values)]);
+        let mut detector = DriftDetector::new(config(DriftStatTest::WassDistance));
+        let reference = (0..60).map(|i| f64::from(i % 2) * 2.0 - 1.0).collect();
+        detector.fit(two(reference)).unwrap();
+        let report = detector.detect(&two(vec![1e308; 60])).unwrap();
+        assert_relative_eq!(report.overall_drift_score, 1e308, max_relative = 1e-9);
     }
 
     #[test]
@@ -1451,6 +1492,8 @@ mod tests {
         let low = numbers("x", wide(-1.0).iter().map(|v| v * 1e308 - 7e307).collect());
         let c = run(wass(), low, numbers("x", vec![1.7e308; 60]));
         assert_eq!(c.distribution_diff, Some(f64::INFINITY));
+        // In standard deviations it still fits.
+        assert_relative_eq!(c.statistic, 5.8, max_relative = 1e-9);
         assert!(c.is_drifted);
         // A spread too small for f64 counts as constant.
         let mut tiny = vec![0.0; 59];
