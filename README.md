@@ -102,13 +102,13 @@ null (in NumPy and pandas input it becomes null), and only the imputers
 fill it; and numeric transformers act on `Float64` columns, passing other
 columns through, but reject a frame that has no `Float64` column at all.
 
-**Benchmarks** (Ryzen 7 7700X, 10k-1M rows, full results in
-[`bindings/python/benchmarks/RESULTS.md`](bindings/python/benchmarks/RESULTS.md)):
-`fit` is usually faster than scikit-learn (scalers 1.0-5.3x,
-`QuantileTransformer` 1.8-4.1x), and `transform` is usually slower
-(scalers 0.3-0.8x). `QuantileTransformer` transforms faster (1.7-2.4x)
-and `PowerTransformer` is 0.8-2.0x, faster on most shapes measured. Hand-written Polars expressions are faster than
-featrs for the same computation.
+**[Python benchmarks](bindings/python/benchmarks/RESULTS.md)** (Ryzen 7 7700X,
+10k–1M rows, 1 and 16 threads). Across 216 numeric cases, featrs with Polars
+input beat scikit-learn with NumPy input in 175 fits and 170 transforms.
+With NumPy input for both, featrs was faster in 93 fits and 49 transforms.
+For example, on 1M rows × 64 columns of normal data with one thread,
+`StandardScaler.transform` took 107 ms in featrs with Polars input, 282 ms
+in featrs with NumPy input and 187 ms in scikit-learn.
 
 [`docs/python.md`](docs/python.md) is the full guide: data conversion and
 where copies happen, every difference from scikit-learn, pickling, threads,
