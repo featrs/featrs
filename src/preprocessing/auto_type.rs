@@ -334,11 +334,15 @@ impl AutoTypeDetector {
                     if looks_numeric(ca, self.numeric_string_threshold) {
                         ColumnType::Numeric
                     } else {
+                        // Only whether the count reaches the threshold matters,
+                        // so stop reading there.
+                        let mut seen = std::collections::HashSet::new();
                         let n_unique = ca
                             .iter()
                             .flatten()
-                            .collect::<std::collections::HashSet<_>>()
-                            .len();
+                            .filter(|value| seen.insert(*value))
+                            .take(self.cat_threshold)
+                            .count();
                         if n_unique < self.cat_threshold {
                             ColumnType::Categorical
                         } else {
@@ -550,6 +554,29 @@ mod tests {
         let cat = Column::from(Series::new("cat".into(), &["a", "b", "a"]));
         let high = Column::from(Series::new("high".into(), &["x1", "x2", "x3"]));
         DataFrame::new(3, vec![num, cat, high]).unwrap()
+    }
+
+    /// Counting stops at the threshold, so check every threshold around the
+    /// real count of three. Nulls do not count, and nothing is below zero.
+    #[test]
+    fn test_cat_threshold_compares_the_distinct_non_null_count() {
+        let some = [Some("a"), None, Some("b"), Some("a"), None, Some("c")];
+        let detect = |values: &[Option<&str>], threshold| {
+            let col = Column::from(Series::new("s".into(), values));
+            let mut atd = AutoTypeDetector::new().cat_threshold(threshold);
+            atd.fit(DataFrame::new(values.len(), vec![col]).unwrap())
+                .unwrap();
+            atd.column_types().unwrap()[0].1.clone()
+        };
+        for threshold in 0..=5 {
+            let expected = if 3 < threshold {
+                ColumnType::Categorical
+            } else {
+                ColumnType::HighCardinality
+            };
+            assert_eq!(detect(&some, threshold), expected, "{threshold}");
+        }
+        assert_eq!(detect(&[None, None], 0), ColumnType::HighCardinality);
     }
 
     /// #198: a fitted numeric column missing at transform is an error, not
