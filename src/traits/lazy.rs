@@ -1,8 +1,7 @@
 //! Lazy counterparts of [`Fit`](crate::traits::Fit) and [`Transform`](crate::traits::Transform) that operate on Polars
 //! [`LazyFrame`]s.
 //!
-//! Available with the `lazy` Cargo feature. That feature needs Rust 1.95 or
-//! newer, because the Polars lazy engine compiles `polars-stream`.
+//! Available with the `lazy` Cargo feature.
 //!
 //! [`TransformLazy`] lets a transformer add its work to a query plan without
 //! materialising data, so the plan can be composed with other lazy operations

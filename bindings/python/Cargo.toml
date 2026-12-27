@@ -4,7 +4,7 @@ name = "featrs-python"
 # independently of the `featrs` crate; see docs/python.md#versioning.
 version = "0.7.1"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.95"
 description = "Python bindings for featrs (PyO3 + Polars)"
 authors = ["Aditya Vikram Mahendru"]
 license = "MIT"
@@ -20,11 +20,11 @@ doctest = false
 
 [dependencies]
 featrs = { path = "../..", features = ["serde", "parallel"] }
-polars = { version = "0.54", default-features = false }
+polars = { version = "0.55", default-features = false }
 # abi3-py311: one wheel per platform covers every CPython >= 3.11.
-pyo3 = { version = "0.28", features = ["abi3-py311"] }
-# 0.27 is the pyo3-polars release built against polars 0.54 (and pyo3 0.28).
-pyo3-polars = "0.27"
+pyo3 = { version = "0.29", features = ["abi3-py311"] }
+# 0.28 is the pyo3-polars release built against polars 0.55 (and pyo3 0.29).
+pyo3-polars = "0.28"
 # MessagePack, already in the dependency tree through polars/serde.
 rmp-serde = "1"
 serde = "1"

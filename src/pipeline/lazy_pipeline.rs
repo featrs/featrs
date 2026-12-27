@@ -1,6 +1,6 @@
 //! Lazy pipeline composition over Polars [`LazyFrame`]s.
 //!
-//! Available with the `lazy` Cargo feature, which needs Rust 1.95 or newer.
+//! Available with the `lazy` Cargo feature.
 //!
 //! [`LazyPipeline`] chains steps that implement [`TransformLazy`]. Calling
 //! `transform_lazy` appends every step to one query plan, so the whole chain

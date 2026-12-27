@@ -3,7 +3,7 @@
 
 # Minimum Supported Rust Version — keeps MSRV-aware lints (e.g. `clippy::manual_*`)
 # accurate against the declared `rust-version` in Cargo.toml.
-msrv = "1.91"
+msrv = "1.95"
 
 # Flag functions whose cognitive complexity exceeds this threshold.
 # Transformers should stay readable; raise if a legitimate algorithm needs more.

@@ -52,7 +52,7 @@ pip install "featrs[all]"          # everything above
 Wheels are built for CPython 3.11 and newer (one abi3 wheel per platform) on
 Linux (x86_64 and aarch64, glibc 2.28 or newer), macOS (Apple silicon,
 Intel) and Windows (x64). Elsewhere, including Alpine and other musl-based
-Linux, pip builds from source, which needs Rust 1.91 or newer.
+Linux, pip builds from source, which needs Rust 1.95 or newer.
 
 - **Inputs and outputs:** Polars, pandas or NumPy in; the same container
   type out by default, or choose with `set_output`. Polars and pandas keep
@@ -195,7 +195,7 @@ let scaled = scaler.transform(data)?;
 
 | Feature | What it enables |
 |---|---|
-| `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). Needs Rust 1.95+. |
+| `lazy` | `LazyFrame` support (`FitLazy`, `TransformLazy`, `LazyPipeline`). |
 | `parallel` | Runs `Normalizer::transform` and `FeatureHasher::transform` on the rayon thread pool. Output is identical to the default build. |
 | `quantiles` | Approximate quantiles from a t-digest, for `OnlineStatistics::new_with_quantiles` and for fitting the quantile-based transformers (`RobustScaler`, `Winsorizer`, `OutlierClipper` IQR, `KBinsDiscretizer` quantile, `QuantileTransformer`, `SimpleImputer` median) in batches. Adds the `tdigest` dependency. |
 | `serde` | `Serialize`/`Deserialize` for every leaf transformer's parameters and finalized fitted state (pickling, saving fitted models); an in-progress `FitPartial` batch fit is not serialized, and the `Auto*` transformers and pipeline/automation types are excluded. Enables `polars/serde`. |
