@@ -255,6 +255,20 @@ impl LeaveOneOutEncoder {
         self.training_loo = None;
     }
 
+    /// Keep only what [`transform_unseen`](Self::transform_unseen) reads: drop
+    /// the training rows, their leave-one-out encodings and the statistics of
+    /// a batched fit. [`transform`](Transform::transform) then has no rows to
+    /// match and returns the error it returns after a batched fit.
+    ///
+    /// For the Python bindings, which never read the rows after fitting. Not
+    /// part of the public API.
+    #[doc(hidden)]
+    pub fn discard_training_state(&mut self) {
+        self.training_source = None;
+        self.training_loo = None;
+        self.partial = None;
+    }
+
     fn check_alpha(&self) -> Result<()> {
         if !self.alpha.is_finite() || self.alpha < 0.0 {
             return Err(Error::InvalidInput(format!(
@@ -853,7 +867,8 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             ));
         }
         if self.training_source.is_none() {
-            // Only a batched fit leaves a fitted encoder without its rows.
+            // Only a batched fit (or `discard_training_state`) leaves a fitted
+            // encoder without its rows.
             return Err(Error::InvalidInput(
                 "LeaveOneOutEncoder.transform: the encoder was fitted in batches, so the \
                  training rows were not kept and there are no leave-one-out encodings. \
