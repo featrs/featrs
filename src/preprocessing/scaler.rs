@@ -23,8 +23,9 @@ use crate::traits::{FitLazy, TransformLazy};
 #[cfg(feature = "lazy")]
 use crate::util::check_no_overflow;
 use crate::util::{
-    f64_column, finite_f64_values, not_finite_error, replace_f64_column, replace_f64_column_finite,
-    require_f64_columns, require_finite,
+    copy_sort_keys, f64_column, finite_f64_values, from_sort_key, map_columns, not_finite_error,
+    replace_f64_column, replace_f64_column_finite, require_f64_columns, require_finite,
+    select_with_next,
 };
 
 /// Standardize features by removing the mean and scaling to unit variance.
@@ -965,6 +966,9 @@ impl HasInverse for MinMaxScaler {}
 /// For each column `x`, computes `(x - median) / IQR` using the
 /// interquartile range, which is insensitive to outliers.
 ///
+/// With the `parallel` cargo feature, `fit` spreads the columns of a large
+/// frame over the rayon thread pool. The result is identical.
+///
 /// # Example
 ///
 /// ```rust
@@ -1175,6 +1179,58 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
+/// The median, first and third quartile of the finite values of `ca`, bit for
+/// bit as Polars' `median` and linear `quantile` give them, or `None` when it
+/// has no finite value. `keys` is scratch space.
+fn median_and_quartiles(
+    ca: &Float64Chunked,
+    keys: &mut Vec<i64>,
+) -> Result<Option<(f64, f64, f64)>> {
+    copy_sort_keys(ca, f64::is_finite, keys);
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let last = (keys.len() - 1) as f64;
+    let mut start = 0;
+    let [q1, mut median, q3] = [0.25, 0.5, 0.75].map(|q| {
+        let index = last * q;
+        let rank = index as usize;
+        let (lower, next) = select_with_next(&mut keys[start..], rank - start);
+        start = rank;
+        match next {
+            // The interpolation Polars uses. Another form rounds differently.
+            Some(upper) if index > rank as f64 && lower != upper => {
+                (index - rank as f64) * (upper - lower) + lower
+            }
+            _ => lower,
+        }
+    });
+    if !(median.is_finite() && q1.is_finite() && q3.is_finite()) {
+        // `upper - lower` overflows when the bounds have opposite signs near
+        // f64::MAX. The weighted form keeps the products in range.
+        keys.sort_unstable();
+        let sorted: Vec<f64> = keys.iter().map(|&key| from_sort_key(key)).collect();
+        return Ok(Some((
+            percentile_sorted(&sorted, 50.0),
+            percentile_sorted(&sorted, 25.0),
+            percentile_sorted(&sorted, 75.0),
+        )));
+    }
+    // Polars orders both zeros as equal, so when a column holds both, the sign
+    // of a zero median depends on its algorithm. The signs of the quartiles
+    // never matter: only their difference is used.
+    let other_zero = |&key: &i64| {
+        let v = from_sort_key(key);
+        v == 0.0 && v.is_sign_negative() != median.is_sign_negative()
+    };
+    if median == 0.0 && keys.iter().any(other_zero) {
+        median = finite_f64_values(ca, "RobustScaler")?
+            .median()
+            .unwrap_or(median);
+    }
+    Ok(Some((median, q1, q3)))
+}
+
 impl Fit<DataFrame> for RobustScaler {
     type Output = ();
 
@@ -1189,48 +1245,13 @@ impl Fit<DataFrame> for RobustScaler {
             ));
         }
         let col_names = require_f64_columns(&x, "RobustScaler")?;
-        let mut params = Vec::new();
-
+        let mut columns = Vec::with_capacity(col_names.len());
         for name in &col_names {
-            let ca = f64_column(&x, name, "RobustScaler", "fit")?;
-            let finite = finite_f64_values(ca, "RobustScaler")?;
-
-            let median = finite.median();
-            let q1 = finite.quantile(0.25, QuantileMethod::Linear).map_err(|e| {
-                Error::Computation(format!(
-                    "RobustScaler: column '{}' quantile failed. {}",
-                    name, e
-                ))
-            })?;
-            let q3 = finite.quantile(0.75, QuantileMethod::Linear).map_err(|e| {
-                Error::Computation(format!(
-                    "RobustScaler: column '{}' quantile failed. {}",
-                    name, e
-                ))
-            })?;
-
-            let quantiles = match (median, q1, q3) {
-                (Some(median), Some(q1), Some(q3))
-                    if median.is_finite() && q1.is_finite() && q3.is_finite() =>
-                {
-                    Some((median, q1, q3))
-                }
-                (Some(_), Some(_), Some(_)) => {
-                    // Polars interpolates as `lower + fraction * (upper - lower)`,
-                    // which overflows when the bounds have opposite signs near
-                    // f64::MAX. The weighted form keeps the products in range.
-                    let mut vals: Vec<f64> = finite.iter().flatten().collect();
-                    vals.sort_by(|a, b| a.total_cmp(b));
-                    Some((
-                        percentile_sorted(&vals, 50.0),
-                        percentile_sorted(&vals, 25.0),
-                        percentile_sorted(&vals, 75.0),
-                    ))
-                }
-                _ => None,
-            };
-            params.push(self.param_from_quartiles(name, quantiles)?);
+            columns.push(f64_column(&x, name, "RobustScaler", "fit")?);
         }
+        let params = map_columns(&columns, |ca, keys| {
+            self.param_from_quartiles(ca.name(), median_and_quartiles(ca, keys)?)
+        })?;
 
         self.params = Some(params);
         self.fitted = true;
@@ -1482,6 +1503,44 @@ mod tests {
             for v in scaled.column("x").unwrap().f64().unwrap().iter().flatten() {
                 proptest::prop_assert!(v >= low - 1e-9 && v <= high + 1e-9);
             }
+        }
+
+        /// The robust statistics are the ones Polars selects one by one, bit
+        /// for bit, or the weighted percentiles when those overflow. The few
+        /// distinct values bring ties, mixed zeros and overflowing bounds.
+        #[test]
+        fn prop_median_and_quartiles_match_polars(
+            picks in proptest::collection::vec((0usize..12, -1e3f64..1e3), 1..80),
+            split in 0usize..80,
+        ) {
+            let special = [f64::NAN, f64::INFINITY, -0.0, 0.0, -0.0, 0.0, 1.0, f64::MAX, f64::MIN];
+            let cells = picks.iter().map(|&(i, v)| match i {
+                0 => None,
+                i => Some(special.get(i - 1).copied().unwrap_or(v)),
+            });
+            let cells: Vec<Option<f64>> = cells.collect();
+            let (head, tail) = cells.split_at(split.min(cells.len()));
+            let mut ca: Float64Chunked = head.iter().copied().collect();
+            ca.append(&tail.iter().copied().collect()).unwrap();
+
+            let finite = finite_f64_values(&ca, "test").unwrap();
+            let quantile = |q| finite.quantile(q, QuantileMethod::Linear).unwrap();
+            let expected = finite.median().map(|median| {
+                let all = (median, quantile(0.25).unwrap(), quantile(0.75).unwrap());
+                if all.0.is_finite() && all.1.is_finite() && all.2.is_finite() {
+                    return all;
+                }
+                let mut sorted: Vec<f64> = finite.iter().flatten().collect();
+                sorted.sort_by(f64::total_cmp);
+                let at = |p| percentile_sorted(&sorted, p);
+                (at(50.0), at(25.0), at(75.0))
+            });
+            // The sign of a zero quartile is free: only the range is used.
+            let bits = |s: Option<(f64, f64, f64)>| {
+                s.map(|(median, q1, q3)| [median, q1 + 0.0, q3 + 0.0].map(f64::to_bits))
+            };
+            let found = median_and_quartiles(&ca, &mut Vec::new()).unwrap();
+            proptest::prop_assert_eq!(bits(found), bits(expected));
         }
     }
 
