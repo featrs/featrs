@@ -7,12 +7,14 @@
 //! occurring in many documents (and therefore discriminating little) contribute
 //! less than terms specific to a few.
 
-use crate::preprocessing::text::count_vectorizer::{CountVectorizer, Tokenizer};
+use crate::preprocessing::text::count_vectorizer::{CountVectorizer, TermReader, Tokenizer};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS};
+use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// How a term's raw count is turned into its term frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,10 +106,14 @@ pub enum NormMethod {
 /// `max_df` or `stop_words` — transforms to a frame with no columns but one
 /// row per document, mirroring [`CountVectorizer`].
 ///
-/// `fit` and `transform` both build the dense count matrix of their input, so
-/// both reject one larger than [`max_output_cells`](Self::max_output_cells)
-/// with [`Error::InvalidInput`] before allocating it.
+/// The output is dense, so `transform` rejects one larger than
+/// [`max_output_cells`](Self::max_output_cells) with [`Error::InvalidInput`]
+/// before allocating it. `fit` builds no matrix, but applies the same limit to
+/// its training frame.
 /// Candidate enumeration is also bounded by [`max_ngram_work`](Self::max_ngram_work).
+///
+/// With the `parallel` feature, `transform` weighs the documents and fills the
+/// output columns on the rayon thread pool. The output is identical.
 ///
 /// # Example
 ///
@@ -262,11 +268,11 @@ impl TFIDFVectorizer {
         self
     }
 
-    /// The largest count matrix, in rows times vocabulary terms, that `fit` or
-    /// `transform` will build (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    /// The largest matrix, in rows times vocabulary terms, that `fit` or
+    /// `transform` will accept (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
     ///
-    /// A larger one is rejected with [`Error::InvalidInput`] before it is
-    /// allocated. Raise the budget when the memory is available, or cap the
+    /// A larger one is rejected with [`Error::InvalidInput`] before `transform`
+    /// allocates it. Raise the budget when the memory is available, or cap the
     /// vocabulary with `max_features`. The budget does not change what `fit`
     /// learns, so setting it keeps a fitted vocabulary.
     pub fn max_output_cells(mut self, n: usize) -> Self {
@@ -278,12 +284,9 @@ impl TFIDFVectorizer {
         self
     }
 
-    /// Limit the UTF-8 bytes of candidate terms per document in each pass
-    /// (default [`DEFAULT_MAX_NGRAM_WORK`]).
-    ///
-    /// Fit runs a vocabulary pass and a count pass, each with this limit.
-    /// Transform runs only the count pass. See [`CountVectorizer::max_ngram_work`]
-    /// for what is counted.
+    /// Limit the UTF-8 bytes of candidate terms per document during `fit` or
+    /// `transform` (default [`DEFAULT_MAX_NGRAM_WORK`]). See
+    /// [`CountVectorizer::max_ngram_work`] for what is counted.
     ///
     /// Calling this after `fit` discards the fitted vocabulary and weights.
     pub fn max_ngram_work(mut self, n: usize) -> Self {
@@ -452,6 +455,14 @@ fn term_frequency(count: f64, total_terms: f64, weighting: TfWeighting) -> f64 {
     }
 }
 
+/// The L1 or L2 norm of a row, given its `values` in column order.
+fn row_norm(values: impl Iterator<Item = f64>, norm: NormMethod) -> f64 {
+    match norm {
+        NormMethod::L1 => values.map(f64::abs).sum(),
+        _ => values.map(|value| value * value).sum::<f64>().sqrt(),
+    }
+}
+
 /// Divide every row of the column-major `columns` by its L1 or L2 norm.
 ///
 /// All-zero rows are left untouched rather than divided by zero, so a document
@@ -462,18 +473,7 @@ fn normalize_rows(columns: &mut [Vec<f64>], norm: NormMethod) {
     }
     let n_rows = columns.first().map_or(0, Vec::len);
     for row in 0..n_rows {
-        let length: f64 = columns
-            .iter()
-            .map(|values| match norm {
-                NormMethod::L1 => values[row].abs(),
-                _ => values[row] * values[row],
-            })
-            .sum();
-        let length = if norm == NormMethod::L2 {
-            length.sqrt()
-        } else {
-            length
-        };
+        let length = row_norm(columns.iter().map(|values| values[row]), norm);
         if length > 0.0 {
             for values in columns.iter_mut() {
                 values[row] /= length;
@@ -482,72 +482,106 @@ fn normalize_rows(columns: &mut [Vec<f64>], norm: NormMethod) {
     }
 }
 
-impl Fit<DataFrame> for TFIDFVectorizer {
-    type Output = ();
+/// The least work, in text bytes to read or cells to fill, worth sending to
+/// the rayon pool.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_WORK: usize = 64 * 1024;
 
-    fn fit(&mut self, x: DataFrame) -> Result<()> {
-        // Reset state first so a failed re-fit cannot leave stale state.
-        self.reset();
-
-        if x.width() == 0 || x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "TFIDFVectorizer.fit received an empty DataFrame. \
-                 Provide at least one row and one column."
-                    .into(),
-            ));
-        }
-
-        let mut vectorizer = self.build_count_vectorizer();
-        vectorizer.fit(x.clone()).map_err(relabel)?;
-        // Counting the training documents with the same vectorizer keeps the
-        // document frequencies in step with the vocabulary it just learned.
-        let counts = vectorizer.transform(x).map_err(relabel)?;
-
-        let n_docs = counts.height() as f64;
-        let mut idf = Vec::with_capacity(counts.width());
-        for column in counts.columns() {
-            let ca = column
-                .as_materialized_series()
-                .f64()
-                .map_err(|e| Error::Computation(format!("TFIDFVectorizer.fit: {}", e)))?;
-            let document_frequency = ca
-                .iter()
-                .filter(|count| count.is_some_and(|count| count != 0.0))
-                .count() as f64;
-            idf.push(inverse_document_frequency(
-                self.idf_weighting,
-                n_docs,
-                document_frequency,
-            ));
-        }
-
-        self.count_vectorizer = Some(vectorizer);
-        self.idf = Some(idf);
-        self.fitted = true;
-        Ok(())
-    }
+/// The weights of the terms that occur in a run of consecutive documents.
+#[derive(Default)]
+struct WeightedDocuments {
+    /// Where each document's cells end in `terms` and `weights`.
+    ends: Vec<usize>,
+    /// The vocabulary index of each cell, ascending within a document.
+    terms: Vec<u32>,
+    weights: Vec<f64>,
 }
 
-impl Transform<DataFrame> for TFIDFVectorizer {
-    type Output = DataFrame;
-
-    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let not_fitted = || {
-            Error::NotFitted(
-                "TFIDFVectorizer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        };
-        if !self.fitted {
-            return Err(not_fitted());
+impl TFIDFVectorizer {
+    /// Weigh the terms of every document, skipping the terms it lacks.
+    fn weigh_documents(&self, reader: &TermReader, idf: &[f64]) -> Result<Vec<WeightedDocuments>> {
+        let documents: Vec<Option<&str>> = reader.documents.iter().collect();
+        #[cfg(feature = "parallel")]
+        if documents.iter().flatten().map(|d| d.len()).sum::<usize>() >= MIN_PARALLEL_WORK {
+            let block = documents
+                .len()
+                .div_ceil(rayon::current_num_threads() * 4)
+                .max(1);
+            // Finish every block first: collecting into a `Result` directly
+            // could report a later document's error than the first.
+            let blocks: Vec<Result<WeightedDocuments>> = documents
+                .par_chunks(block)
+                .map(|block| self.weigh_block(reader, block, idf))
+                .collect();
+            return blocks.into_iter().collect();
         }
-        let vectorizer = self.count_vectorizer.as_ref().ok_or_else(not_fitted)?;
-        let idf = self.idf.as_ref().ok_or_else(not_fitted)?;
+        Ok(vec![self.weigh_block(reader, &documents, idf)?])
+    }
 
-        // One Float64 count column per learned term, in vocabulary-index
-        // order, one row per document.
-        let counts = vectorizer.transform(x).map_err(relabel)?;
+    fn weigh_block(
+        &self,
+        reader: &TermReader,
+        documents: &[Option<&str>],
+        idf: &[f64],
+    ) -> Result<WeightedDocuments> {
+        let mut out = WeightedDocuments::default();
+        // The current document's count per vocabulary term; all zero between
+        // documents.
+        let mut counts = vec![0.0f64; idf.len()];
+        for document in documents {
+            let start = out.terms.len();
+            if let Some(document) = document {
+                reader.for_each_index(document, |term| {
+                    if counts[term] == 0.0 {
+                        out.terms.push(term as u32);
+                    }
+                    counts[term] += 1.0;
+                })?;
+                // The total and the norm add the cells in column order.
+                let terms = &mut out.terms[start..];
+                terms.sort_unstable();
+                out.weights.extend(
+                    terms
+                        .iter()
+                        .map(|&term| std::mem::take(&mut counts[term as usize])),
+                );
+                self.weigh_row(terms, &mut out.weights[start..], idf);
+            }
+            out.ends.push(out.terms.len());
+        }
+        Ok(out)
+    }
+
+    /// Turn one document's counts into weights, in place.
+    ///
+    /// The terms it lacks are left out: their cells are zeros, which change
+    /// neither the total nor the norm.
+    fn weigh_row(&self, terms: &[u32], values: &mut [f64], idf: &[f64]) {
+        let mut total = 0.0;
+        for value in values.iter_mut() {
+            *value = sublinear(*value, self.sublinear_tf);
+            total += *value;
+        }
+        for (value, &term) in values.iter_mut().zip(terms) {
+            *value = term_frequency(*value, total, self.tf_weighting) * idf[term as usize];
+        }
+        if self.norm == NormMethod::None {
+            return;
+        }
+        let length = row_norm(values.iter().copied(), self.norm);
+        if length > 0.0 {
+            for value in values {
+                *value /= length;
+            }
+        }
+    }
+
+    /// Weigh a dense count frame cell by cell.
+    ///
+    /// `transform` needs this only for fitted state that `fit` cannot produce,
+    /// such as a loaded infinite weight: it makes the cells of absent terms
+    /// `NaN`, so they no longer drop out of the totals and norms.
+    fn weigh_counts(&self, counts: DataFrame, idf: &[f64]) -> Result<DataFrame> {
         if counts.width() == 0 {
             // Empty vocabulary: `counts` already has no columns and one row per
             // document.
@@ -583,17 +617,132 @@ impl Transform<DataFrame> for TFIDFVectorizer {
         }
         normalize_rows(&mut columns, self.norm);
 
-        // The count frame's columns are the vocabulary's terms in index order,
-        // so its names line up with the weight columns; the terms are unique,
-        // so the emitted names cannot collide.
-        let out_cols: Vec<Column> = counts
-            .get_column_names()
-            .iter()
-            .zip(columns)
-            .map(|(name, values)| Column::from(Series::new(name.as_str().into(), &values)))
+        let names = counts.get_column_names();
+        weight_frame(names.into_iter().map(|name| name.as_str()), columns, n_rows)
+    }
+}
+
+/// One dense output column per term of `idf`, holding the cells of `blocks`.
+fn weight_columns(blocks: &[WeightedDocuments], idf: &[f64], n_rows: usize) -> Vec<Vec<f64>> {
+    // The columns of the terms from `first` on, one per value of `idf`.
+    let fill = |first: usize, idf: &[f64]| {
+        // An absent term weighs `0.0 * idf`, which is `-0.0` for a negative idf.
+        let mut columns: Vec<Vec<f64>> = idf.iter().map(|idf| vec![0.0 * idf; n_rows]).collect();
+        let mut row = 0;
+        for block in blocks {
+            let mut start = 0;
+            for &end in &block.ends {
+                let terms = &block.terms[start..end];
+                let skipped = terms.partition_point(|&term| (term as usize) < first);
+                let weights = &block.weights[start + skipped..end];
+                for (&term, &weight) in terms[skipped..].iter().zip(weights) {
+                    let Some(column) = columns.get_mut(term as usize - first) else {
+                        break;
+                    };
+                    column[row] = weight;
+                }
+                start = end;
+                row += 1;
+            }
+        }
+        columns
+    };
+    #[cfg(feature = "parallel")]
+    if n_rows.saturating_mul(idf.len()) >= MIN_PARALLEL_WORK {
+        let width = idf.len().div_ceil(rayon::current_num_threads() * 2);
+        return idf
+            .par_chunks(width)
+            .enumerate()
+            .flat_map_iter(|(chunk, idf)| fill(chunk * width, idf))
+            .collect();
+    }
+    fill(0, idf)
+}
+
+/// One `Float64` column per name.
+fn weight_frame<'a>(
+    names: impl Iterator<Item = &'a str>,
+    columns: Vec<Vec<f64>>,
+    n_rows: usize,
+) -> Result<DataFrame> {
+    let columns = names
+        .zip(columns)
+        .map(|(name, values)| Float64Chunked::from_vec(name.into(), values).into_column())
+        .collect();
+    DataFrame::new(n_rows, columns).map_err(|e| Error::Computation(e.to_string()))
+}
+
+impl Fit<DataFrame> for TFIDFVectorizer {
+    type Output = ();
+
+    fn fit(&mut self, x: DataFrame) -> Result<()> {
+        // Reset state first so a failed re-fit cannot leave stale state.
+        self.reset();
+
+        if x.width() == 0 || x.height() == 0 {
+            return Err(Error::InvalidInput(
+                "TFIDFVectorizer.fit received an empty DataFrame. \
+                 Provide at least one row and one column."
+                    .into(),
+            ));
+        }
+
+        let mut vectorizer = self.build_count_vectorizer();
+        let document_frequencies = vectorizer.learn(&x).map_err(relabel)?;
+        // `fit` builds no matrix, but a frame it accepts must also pass
+        // `transform`.
+        check_output_cells(
+            "TFIDFVectorizer",
+            x.height(),
+            document_frequencies.len(),
+            self.max_output_cells,
+        )?;
+
+        let n_docs = x.height() as f64;
+        let idf = document_frequencies
+            .into_iter()
+            .map(|df| inverse_document_frequency(self.idf_weighting, n_docs, df as f64))
             .collect();
 
-        DataFrame::new(n_rows, out_cols).map_err(|e| Error::Computation(e.to_string()))
+        self.count_vectorizer = Some(vectorizer);
+        self.idf = Some(idf);
+        self.fitted = true;
+        Ok(())
+    }
+}
+
+impl Transform<DataFrame> for TFIDFVectorizer {
+    type Output = DataFrame;
+
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        let not_fitted = || {
+            Error::NotFitted(
+                "TFIDFVectorizer has not been fitted. \
+                 Call .fit(dataframe) before .transform()."
+                    .into(),
+            )
+        };
+        if !self.fitted {
+            return Err(not_fitted());
+        }
+        let vectorizer = self.count_vectorizer.as_ref().ok_or_else(not_fitted)?;
+        let idf = self.idf.as_ref().ok_or_else(not_fitted)?;
+
+        let terms = vectorizer.vocabulary().unwrap_or_default();
+        if terms.len() != idf.len() || !idf.iter().all(|idf| idf.is_finite()) {
+            let counts = vectorizer.transform(x).map_err(relabel)?;
+            return self.weigh_counts(counts, idf);
+        }
+
+        let n_rows = x.height();
+        let Some(reader) = vectorizer.term_reader(&x).map_err(relabel)? else {
+            // Empty vocabulary: no columns, but one row per document.
+            return Ok(DataFrame::empty_with_height(n_rows));
+        };
+        let blocks = self.weigh_documents(&reader, idf).map_err(relabel)?;
+        let columns = weight_columns(&blocks, idf, n_rows);
+        // The terms are unique, so the emitted names cannot collide.
+        weight_frame(terms.iter().map(String::as_str), columns, n_rows)
     }
 }
 
@@ -1412,5 +1561,105 @@ mod tests {
         assert!(lowered.fitted, "the budget must not discard the vocabulary");
         let err = lowered.transform(train).unwrap_err();
         assert!(err.to_string().contains("18 cells"), "{err}");
+    }
+
+    /// `transform` weighs only the terms a document holds. `weigh_counts`
+    /// weighs every cell of the count matrix, so the two must agree bit for
+    /// bit, down to the sign of a zero. With `--features parallel` the frame is
+    /// large enough for rayon to split.
+    #[test]
+    fn test_transform_matches_weighing_every_cell() {
+        let mut docs: Vec<Option<String>> = (0..6_000usize)
+            .map(|i| {
+                let words = (0..i % 13).map(|j| format!("w{}", (i * i + j * j * 7) % (3 + j * 9)));
+                (i % 11 != 0).then(|| words.collect::<Vec<_>>().join(" "))
+            })
+            .collect();
+        // A term of most documents, for a negative probabilistic weight.
+        for doc in docs.iter_mut().flatten().step_by(3) {
+            doc.push_str(" most most");
+        }
+        for doc in docs.iter_mut().flatten().skip(1).step_by(2) {
+            doc.push_str(" most");
+        }
+        let docs: Vec<Option<&str>> = docs.iter().map(Option::as_deref).collect();
+        let df = make_opt_df(&docs);
+
+        let mut negative_zeros = 0;
+        for tf in [
+            TfWeighting::RawCount,
+            TfWeighting::TermFrequency,
+            TfWeighting::Binary,
+            TfWeighting::LogTf,
+        ] {
+            for idf in [IDFWeighting::Smoothed, IDFWeighting::Probabilistic] {
+                for norm in [NormMethod::None, NormMethod::L1, NormMethod::L2] {
+                    for sublinear_tf in [false, true] {
+                        let mut v = TFIDFVectorizer::new()
+                            .column("text")
+                            .tf_weighting(tf)
+                            .idf_weighting(idf)
+                            .norm(norm)
+                            .sublinear_tf(sublinear_tf);
+                        v.fit(df.clone()).unwrap();
+                        let counts = v.count_vectorizer.as_ref().unwrap();
+                        let counts = counts.transform(df.clone()).unwrap();
+                        let expected = v.weigh_counts(counts, v.idf().unwrap()).unwrap();
+                        let actual = v.transform(df.clone()).unwrap();
+
+                        assert_eq!(names(&actual), names(&expected));
+                        for name in names(&expected) {
+                            let bits = |df| -> Vec<u64> {
+                                values(df, name).into_iter().map(f64::to_bits).collect()
+                            };
+                            let (actual, expected) = (bits(&actual), bits(&expected));
+                            assert!(
+                                actual == expected,
+                                "{name}: {tf:?} {idf:?} {norm:?} {sublinear_tf}"
+                            );
+                            let negative_zero = (-0.0f64).to_bits();
+                            negative_zeros += expected
+                                .iter()
+                                .filter(|&&bits| bits == negative_zero)
+                                .count();
+                        }
+                    }
+                }
+            }
+        }
+        assert!(negative_zeros > 0, "no weight was negative");
+    }
+
+    /// The error is the one of the first document that fails, also with
+    /// `--features parallel`, where the text is long enough for later documents to
+    /// be weighed at the same time.
+    #[test]
+    fn test_transform_reports_the_first_failing_document() {
+        let mut v = TFIDFVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex("[^,]+".into()))
+            .ngram_range(1, 2);
+        v.fit(make_df(&["a,b"])).unwrap();
+        let docs: Vec<String> = (0..20_000)
+            .map(|i| match i {
+                0..700 => format!("a,b,filler{i},filler{i}"),
+                _ => format!("a,bad {i}"),
+            })
+            .collect();
+        let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let err = v.transform(make_df(&docs)).unwrap_err().to_string();
+        assert!(err.contains("token \"bad 700\""), "{err}");
+    }
+
+    /// A weight no `fit` produces, as a loaded model may hold, makes the cells
+    /// of absent terms `NaN`. They must reach the norm: a row with a `NaN` norm
+    /// is not divided by it.
+    #[test]
+    fn test_non_finite_weight_reaches_absent_terms() {
+        let (mut v, df) = fit_on(&["a", "b"], TFIDFVectorizer::new().column("text"));
+        v.idf = Some(vec![f64::INFINITY, 2.0]);
+        let out = v.transform(df).unwrap();
+        assert!(values(&out, "a")[1].is_nan());
+        assert_eq!(values(&out, "b"), vec![0.0, 2.0]);
     }
 }
