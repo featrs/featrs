@@ -9,15 +9,41 @@ use crate::traits::output_names::{ensure_required_present, fitted_state};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
     DEFAULT_MAX_TERMS, check_generated_name_bytes, check_term_count, check_term_finite,
-    require_f64_columns, series_mul, series_pow,
+    require_f64_columns, series_pow,
 };
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 const BIAS_NAME: &str = "bias";
 const NAME_SEP: &str = "_";
 const INTERACTION_SUFFIX: &str = "_inter";
 const POWER_SEP: &str = "^";
+
+/// The most terms `transform` computes before it looks at their errors, so an
+/// overflow in an early term does not wait for the whole output.
+const TERM_BATCH: usize = 256;
+
+/// The fewest output cells one parallel `transform` task computes.
+#[cfg(feature = "parallel")]
+const MIN_CELLS_PER_TASK: usize = 16_384;
+
+/// A term `transform` has planned but not computed yet.
+struct PendingTerm {
+    /// (column index, exponent) pairs in ascending column order.
+    factors: Vec<(usize, usize)>,
+    /// For a term with several factors, the output positions of the two terms
+    /// it is the product of: all factors but the last, and the last factor.
+    operands: Option<(usize, usize)>,
+}
+
+impl PendingTerm {
+    /// Whether the term is an input column as it is, with nothing to compute.
+    fn is_linear(&self) -> bool {
+        matches!(self.factors[..], [(_, 1)])
+    }
+}
 
 /// Generate polynomial and interaction features.
 ///
@@ -46,6 +72,10 @@ const POWER_SEP: &str = "^";
 /// must also fit within 256 MiB of UTF-8 text before any names are formatted.
 /// Intermediate copies and collection overhead can raise peak memory use
 /// above this limit.
+///
+/// With the `parallel` cargo feature, `transform` computes the terms of a large
+/// output on the rayon thread pool. The output and any error are the same as in
+/// the sequential build.
 ///
 /// # Example
 ///
@@ -346,6 +376,38 @@ impl PolynomialFeatures {
         Ok(())
     }
 
+    /// Compute one term from the input `sources` and the output `columns` of
+    /// lower total degree.
+    fn compute_term(
+        term: &PendingTerm,
+        input_columns: &[String],
+        sources: &[&Series],
+        columns: &[Column],
+    ) -> Result<Column> {
+        let factors = &term.factors;
+        let (index, exponent) = factors[0];
+        let mut series = match term.operands {
+            Some((prefix, power)) => {
+                let operand = |position: usize| {
+                    columns[position]
+                        .f64()
+                        .map_err(|e| Error::Computation(format!("PolynomialFeatures: {e}")))
+                };
+                product(operand(prefix)?, operand(power)?).into_series()
+            }
+            None if exponent > 1 => series_pow(sources[index], exponent, "PolynomialFeatures")?,
+            None => sources[index].clone(),
+        };
+        let name = Self::term_name(factors, input_columns);
+        // Only computed terms can overflow. A linear term reuses its input.
+        if !term.is_linear() {
+            let used: Vec<&Series> = factors.iter().map(|&(j, _)| sources[j]).collect();
+            check_term_finite(&series, &used, "PolynomialFeatures", &name)?;
+        }
+        series.rename(name.into());
+        Ok(Column::from(series))
+    }
+
     /// Every power vector `for_each_term` visits, collected.
     #[cfg(test)]
     fn generate_powers(
@@ -365,6 +427,75 @@ impl PolynomialFeatures {
         .expect("collecting powers cannot fail");
         result
     }
+}
+
+/// Element-wise product of two equally long columns, in one chunk. A row is
+/// null when either input is null.
+///
+/// Where both values are NaN the result is the first one, quieted, as x86
+/// returns for `a * b`. A plain `a * b` leaves the choice to the compiler,
+/// which may swap the operands when it vectorizes the loop.
+fn product(a: &Float64Chunked, b: &Float64Chunked) -> Float64Chunked {
+    const QUIET: u64 = 1 << 51;
+    let mut values: Vec<f64> = Vec::with_capacity(a.len());
+    let mut a_chunks = a.downcast_iter().map(|c| c.values().as_slice());
+    let mut b_chunks = b.downcast_iter().map(|c| c.values().as_slice());
+    let (mut xs, mut ys): (&[f64], &[f64]) = (&[], &[]);
+    // Multiply up to the nearest chunk boundary, then refill the side that ran
+    // out. Values under nulls are multiplied too, and stay masked.
+    loop {
+        if xs.is_empty() {
+            let Some(chunk) = a_chunks.next() else { break };
+            xs = chunk;
+        }
+        if ys.is_empty() {
+            let Some(chunk) = b_chunks.next() else { break };
+            ys = chunk;
+        }
+        let (x, x_rest) = xs.split_at(xs.len().min(ys.len()));
+        let (y, y_rest) = ys.split_at(x.len());
+        values.extend(x.iter().zip(y).map(|(&x, &y)| {
+            if x.is_nan() {
+                f64::from_bits(x.to_bits() | QUIET)
+            } else {
+                x * y
+            }
+        }));
+        (xs, ys) = (x_rest, y_rest);
+    }
+    let validity = match (a.rechunk_validity(), b.rechunk_validity()) {
+        (Some(p), Some(q)) => Some(&p & &q),
+        (p, q) => p.or(q),
+    };
+    Float64Chunked::from_vec_validity(PlSmallStr::EMPTY, values, validity)
+}
+
+/// Compute each term of `batch`, in order, and return the error of the first
+/// term that fails.
+fn compute_batch(
+    batch: &[PendingTerm],
+    rows: usize,
+    compute: impl Fn(&PendingTerm) -> Result<Column> + Sync,
+) -> Result<Vec<Column>> {
+    #[cfg(feature = "parallel")]
+    {
+        let terms_per_task = MIN_CELLS_PER_TASK.div_ceil(rows.max(1));
+        // Linear terms share their input's buffer, so they cost no cells.
+        let linear = batch.iter().all(PendingTerm::is_linear);
+        if batch.len() > terms_per_task && !linear {
+            // rayon collects into a `Result` with whichever error it meets
+            // first, so keep every result and pick the first error in order.
+            let results: Vec<Result<Column>> = batch
+                .par_iter()
+                .with_min_len(terms_per_task)
+                .map(&compute)
+                .collect();
+            return results.into_iter().collect();
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = rows;
+    batch.iter().map(compute).collect()
 }
 
 /// Builder for [`PolynomialFeatures`].
@@ -535,26 +666,30 @@ impl Transform<DataFrame> for PolynomialFeatures {
         // Check every fitted column up front. A degree-1 term reuses the
         // column as is, so without this an `Int64` or `String` column would
         // pass through at degree 1 while higher degrees reject it.
+        let mut fitted = Vec::with_capacity(input_columns.len());
         for name in input_columns {
-            let dtype = x
-                .column(name)
-                .map_err(|e| {
-                    Error::InvalidInput(format!(
-                        "PolynomialFeatures.transform: column '{}' not found. \
-                         The transformer was fitted on columns: {:?}. {}",
-                        name, input_columns, e
-                    ))
-                })?
-                .dtype();
+            let column = x.column(name).map_err(|e| {
+                Error::InvalidInput(format!(
+                    "PolynomialFeatures.transform: column '{}' not found. \
+                     The transformer was fitted on columns: {:?}. {}",
+                    name, input_columns, e
+                ))
+            })?;
+            let dtype = column.dtype();
             if *dtype != DataType::Float64 {
                 return Err(Error::InvalidInput(format!(
                     "PolynomialFeatures.transform: column '{name}' was Float64 at fit \
                      but is {dtype}. Cast it to Float64 before transform."
                 )));
             }
+            fitted.push(column);
         }
 
         self.check_name_budget(input_columns)?;
+        let sources: Vec<&Series> = fitted
+            .into_iter()
+            .map(Column::as_materialized_series)
+            .collect();
         let mut columns: Vec<Column> = Vec::new();
         let n_rows = x.height();
 
@@ -562,48 +697,52 @@ impl Transform<DataFrame> for PolynomialFeatures {
             let bias = Column::from(Series::new(BIAS_NAME.into(), vec![1.0f64; n_rows]));
             columns.push(bias);
         }
+        let mut next_position = columns.len();
 
-        let emit = |factors: &[(usize, usize)]| {
-            let mut series_vec = None;
-            let mut sources = Vec::with_capacity(factors.len());
-
-            for &(j, p) in factors {
-                let name = &input_columns[j];
-                let orig_series = x
-                    .column(name)
-                    .map_err(|e| {
-                        Error::InvalidInput(format!(
-                            "PolynomialFeatures.transform: column '{}' not found. \
-                             The transformer was fitted on columns: {:?}. {}",
-                            name, input_columns, e
-                        ))
-                    })?
-                    .as_materialized_series();
-                sources.push(orig_series);
-
-                let powered = if p > 1 {
-                    series_pow(orig_series, p, "PolynomialFeatures")?
-                } else {
-                    orig_series.clone()
-                };
-                series_vec = Some(match series_vec {
-                    Some(prev) => series_mul(&prev, &powered, "PolynomialFeatures")?,
-                    None => powered,
-                });
-            }
-
-            if let Some(mut series) = series_vec {
-                let col_name = Self::term_name(factors, input_columns);
-                // Only computed terms can overflow. A linear term reuses its input.
-                if factors.len() > 1 || factors[0].1 > 1 {
-                    check_term_finite(&series, &sources, "PolynomialFeatures", &col_name)?;
-                }
-                series.rename(col_name.into());
-                columns.push(Column::from(series));
-            }
+        // A term with several factors is the product of two terms of lower
+        // total degree: its factors but the last, and its last factor. Both
+        // are already in `columns`, and multiplying them in this order is the
+        // last step of multiplying all factors from left to right, so reusing
+        // them does not change a bit. Terms of one total degree do not depend
+        // on each other and are computed in batches.
+        let last_index = input_columns.len() - 1;
+        let mut positions: PlHashMap<Vec<(usize, usize)>, usize> = PlHashMap::new();
+        let mut batch: Vec<PendingTerm> = Vec::new();
+        let mut batch_total = 1;
+        let mut flush = |batch: &mut Vec<PendingTerm>| -> Result<()> {
+            let computed = compute_batch(batch, n_rows, |term| {
+                Self::compute_term(term, input_columns, &sources, &columns)
+            })?;
+            columns.extend(computed);
+            batch.clear();
             Ok(())
         };
-        self.for_each_planned_term(input_columns.len(), emit)?;
+        self.for_each_planned_term(input_columns.len(), |factors| {
+            let total: usize = factors.iter().map(|&(_, exponent)| exponent).sum();
+            if total != batch_total || batch.len() == TERM_BATCH {
+                flush(&mut batch)?;
+                batch_total = total;
+            }
+            let operands = match factors.split_last() {
+                Some((last, prefix)) if !prefix.is_empty() => {
+                    Some((positions[prefix], positions[std::slice::from_ref(last)]))
+                }
+                _ => None,
+            };
+            // Remember only what a later term can use: a power, or a product
+            // that still has a column to its right.
+            let extendable = factors.len() == 1 || factors[factors.len() - 1].0 < last_index;
+            if total < self.degree && extendable {
+                positions.insert(factors.to_vec(), next_position);
+            }
+            next_position += 1;
+            batch.push(PendingTerm {
+                factors: factors.to_vec(),
+                operands,
+            });
+            Ok(())
+        })?;
+        flush(&mut batch)?;
 
         // Columns that were not expanded (other dtypes) are carried through
         // unchanged, in input order, after the generated features.
@@ -698,9 +837,185 @@ mod tests {
             let expected = (1..=degree).fold(1usize, |acc, i| acc * (n + i) / i);
             proptest::prop_assert_eq!(out.width(), expected);
         }
+
+        /// Reusing earlier terms gives the same bits, nulls and first error
+        /// as multiplying each term's powers from left to right.
+        #[test]
+        fn prop_matches_terms_computed_from_scratch(
+            values in proptest::prop_oneof![
+                3 => proptest::collection::vec(proptest::collection::vec(tame_value(), 24), 1..5),
+                1 => proptest::collection::vec(
+                    proptest::collection::vec(crate::property_test_support::wild_value(), 24),
+                    1..5,
+                ),
+            ],
+            cut in 0usize..20,
+            repeat in proptest::sample::select(vec![1usize, 100]),
+            degree in 1usize..5,
+            interaction_only: bool,
+            include_bias: bool,
+        ) {
+            // `repeat` grows the frame past the size where the `parallel`
+            // build splits the terms. Every other column has a chunk boundary
+            // of its own, so the operands of a product need not line up.
+            let rows = 24 * repeat;
+            let columns = values.iter().enumerate().map(|(j, v)| {
+                let s = Series::new(format!("x{j}").into(), v.repeat(repeat));
+                if j % 2 == 0 {
+                    return Column::from(s);
+                }
+                let mut head = s.slice(0, cut + j);
+                head.append(&s.slice((cut + j) as i64, rows)).unwrap();
+                Column::from(head)
+            });
+            let df = DataFrame::new(rows, columns.collect()).unwrap();
+            let mut poly = PolynomialFeatures::new(degree)
+                .unwrap()
+                .interaction_only(interaction_only)
+                .include_bias(include_bias);
+            poly.fit(df.clone()).unwrap();
+            match (poly.transform(df.clone()), terms_from_scratch(&poly, &df)) {
+                (Ok(got), Ok(want)) => {
+                    proptest::prop_assert_eq!(got.get_column_names(), want.get_column_names());
+                    for (g, w) in got.columns().iter().zip(want.columns()) {
+                        proptest::prop_assert_eq!(cell_bits(g), cell_bits(w), "{}", g.name());
+                    }
+                }
+                (Err(got), Err(want)) => {
+                    proptest::prop_assert_eq!(got.to_string(), want.to_string())
+                }
+                (got, want) => proptest::prop_assert!(false, "{got:?} instead of {want:?}"),
+            }
+        }
     }
 
     use super::*;
+
+    /// Nulls, NaN, infinities, signed zeros, and finite values whose products
+    /// of low degree do not overflow.
+    fn tame_value() -> impl proptest::strategy::Strategy<Value = Option<f64>> + Clone {
+        use proptest::strategy::Just;
+        proptest::option::weighted(
+            0.85,
+            proptest::prop_oneof![
+                8 => crate::property_test_support::scaled(-6..7),
+                1 => Just(f64::NAN),
+                1 => Just(f64::INFINITY),
+                1 => Just(f64::NEG_INFINITY),
+                1 => Just(0.0),
+                1 => Just(-0.0),
+            ],
+        )
+    }
+
+    /// The reference: every term as the left-to-right product of its powers.
+    fn terms_from_scratch(poly: &PolynomialFeatures, df: &DataFrame) -> Result<DataFrame> {
+        let who = "PolynomialFeatures";
+        let names = poly.input_columns.as_ref().unwrap();
+        let mut columns = Vec::new();
+        if poly.include_bias {
+            columns.push(Column::new(BIAS_NAME.into(), vec![1.0f64; df.height()]));
+        }
+        poly.for_each_planned_term(names.len(), |factors| {
+            let used: Vec<&Series> = factors
+                .iter()
+                .map(|&(j, _)| df.column(&names[j]).unwrap().as_materialized_series())
+                .collect();
+            let mut term: Option<Series> = None;
+            for (s, &(_, exponent)) in used.iter().zip(factors) {
+                let power = if exponent > 1 {
+                    series_pow(s, exponent, who)?
+                } else {
+                    (*s).clone()
+                };
+                term = Some(match term {
+                    Some(t) => crate::util::series_mul(&t, &power, who)?,
+                    None => power,
+                });
+            }
+            let mut term = term.unwrap();
+            let name = PolynomialFeatures::term_name(factors, names);
+            if factors.len() > 1 || factors[0].1 > 1 {
+                check_term_finite(&term, &used, who, &name)?;
+            }
+            term.rename(name.into());
+            columns.push(term.into());
+            Ok(())
+        })?;
+        Ok(DataFrame::new(df.height(), columns).unwrap())
+    }
+
+    /// Each cell as bits, with one bit pattern for every NaN: which NaN the
+    /// reference's plain `a * b` returns is up to the compiler.
+    fn cell_bits(column: &Column) -> Vec<Option<u64>> {
+        let canonical = |v: f64| if v.is_nan() { f64::NAN } else { v }.to_bits();
+        column
+            .f64()
+            .unwrap()
+            .iter()
+            .map(|v| v.map(canonical))
+            .collect()
+    }
+
+    /// A product of two NaNs is the left one, whatever the loop compiles to,
+    /// and a signaling NaN comes out quiet.
+    #[test]
+    fn product_keeps_the_first_nan() {
+        const LEFT: u64 = 0xfff8_0000_0000_0001;
+        const RIGHT: u64 = 0x7ff8_0000_0000_0002;
+        const SIGNALING: u64 = 0x7ff0_0000_0000_0003;
+        let repeated =
+            |bits: u64| Float64Chunked::from_vec("x".into(), vec![f64::from_bits(bits); 9]);
+        let one = 1.0f64.to_bits();
+        for (a, b, want) in [
+            (LEFT, RIGHT, LEFT),
+            (RIGHT, LEFT, RIGHT),
+            (one, RIGHT, RIGHT),
+            (LEFT, one, LEFT),
+            (SIGNALING, LEFT, SIGNALING | 1 << 51),
+        ] {
+            let got = product(&repeated(a), &repeated(b));
+            assert!(got.iter().all(|v| v.unwrap().to_bits() == want), "{got:?}");
+        }
+
+        // So a term carries the NaN of its first column.
+        let nans = [LEFT, RIGHT, 0x7ff8_0000_0000_0004];
+        let columns = nans.iter().zip(["a", "b", "c"]);
+        let columns = columns.map(|(&bits, n)| repeated(bits).with_name(n.into()).into_column());
+        let df = DataFrame::new(9, columns.collect()).unwrap();
+        let mut poly = PolynomialFeatures::new(3).unwrap().interaction_only(true);
+        poly.fit(df.clone()).unwrap();
+        let out = poly.transform(df).unwrap();
+        for (name, want) in [
+            ("a_b_inter", LEFT),
+            ("a_c_inter", LEFT),
+            ("b_c_inter", RIGHT),
+            ("a_b_c_inter", LEFT),
+        ] {
+            let got = out.column(name).unwrap().f64().unwrap();
+            assert!(got.iter().all(|v| v.unwrap().to_bits() == want), "{name}");
+        }
+    }
+
+    /// The first overflowing term in output order is reported, although the
+    /// `parallel` build may meet a later one first.
+    #[test]
+    fn the_first_overflowing_term_is_reported() {
+        let names: Vec<String> = (0..12).map(|j| format!("x{j}")).collect();
+        let frame = |value: f64| {
+            let columns = names
+                .iter()
+                .map(|n| Column::from(Series::new(n.as_str().into(), vec![value; 20_000])));
+            DataFrame::new(20_000, columns.collect()).unwrap()
+        };
+        let mut poly = PolynomialFeatures::new(3).unwrap();
+        poly.fit(frame(1.0)).unwrap();
+        for _ in 0..20 {
+            let msg = overflow_message(poly.transform(frame(1e200)));
+            assert!(msg.contains("term 'x11^2' overflows at row 0"), "{msg}");
+        }
+        assert!(poly.transform(frame(2.0)).is_ok());
+    }
 
     #[test]
     fn rejects_excessive_generated_name_bytes() {
