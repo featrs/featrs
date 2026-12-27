@@ -96,9 +96,9 @@ pub(crate) mod score_fn_serde {
 /// is the within-group sum of squares. Higher F-values indicate stronger
 /// class separation. With positive residual degrees of freedom, a feature
 /// with zero within-class variance and non-zero between-class variance scores
-/// positive infinity. A constant feature scores zero. Rows with a null feature
-/// value or null target are excluded per column, and the degrees of freedom are
-/// computed from the remaining observations. A feature with no usable values,
+/// positive infinity. A constant feature scores zero. Rows with a null, `NaN` or
+/// infinite feature value, or a null target, are excluded per column, and the
+/// degrees of freedom are computed from the remaining observations. A feature with no usable values,
 /// or with fewer than two observed target classes, is rejected. If each
 /// observed class has just one row, the F-statistic is undefined and the
 /// feature scores zero. Deviations outside the finite `f64` range are rejected
@@ -182,13 +182,13 @@ impl ScoreFunction for FClassif {
                 .iter()
                 .zip(&y_vals)
                 .filter_map(|(&xv, &yv)| match (xv, yv) {
-                    (Some(value), Some(target)) => Some((value, target)),
+                    (Some(value), Some(target)) if value.is_finite() => Some((value, target)),
                     _ => None,
                 })
                 .collect();
             if observed.is_empty() {
                 return Err(Error::InvalidInput(format!(
-                    "FClassif: column '{name}' has no non-null values. Impute or drop it first."
+                    "FClassif: column '{name}' has no finite values. Impute or drop it first."
                 )));
             }
 
@@ -198,7 +198,8 @@ impl ScoreFunction for FClassif {
             observed_classes.dedup();
             if observed_classes.len() < 2 {
                 return Err(Error::InvalidInput(format!(
-                    "FClassif: column '{name}' has only one target class after excluding nulls. \
+                    "FClassif: column '{name}' has only one target class after excluding \
+                     rows with a null, NaN or infinite value. \
                      Impute or drop it first."
                 )));
             }
@@ -1239,7 +1240,7 @@ mod tests {
 
         let error = FClassif::new().score(&features, &target).unwrap_err();
 
-        assert!(error.to_string().contains("no non-null values"));
+        assert!(error.to_string().contains("no finite values"));
     }
 
     #[test]

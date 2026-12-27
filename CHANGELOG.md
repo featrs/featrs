@@ -132,6 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `FClassif` leaves out rows with a `NaN` or infinite feature value, as it does
+  nulls and as `FRegression` does. A single `NaN` used to rank the column last,
+  and an infinity was an error (#740).
 - `AutoScaler` no longer chooses a different scaler when the same data is in
   smaller units. It compared the standard deviation and the IQR with a fixed
   `1e-12`; a column now counts as constant when its minimum equals its
