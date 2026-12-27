@@ -132,17 +132,23 @@ impl<'a> BlockBudget<'a> {
 
     /// Take the recorded growth out of the shared budget.
     fn settle(&mut self) -> Result<()> {
-        let growth = self.unsettled;
-        let before = self
-            .shared
-            .remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(growth)
-            })
-            .map_err(|_| self.shared.exceed())?;
-        self.remaining = before - growth;
-        self.unsettled = 0;
-        Ok(())
+        let shared = &self.shared.remaining;
+        let mut before = shared.load(Ordering::Relaxed);
+        loop {
+            let after = before
+                .checked_sub(self.unsettled)
+                .ok_or_else(|| self.shared.exceed())?;
+            match shared.compare_exchange_weak(before, after, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    self.remaining = after;
+                    self.unsettled = 0;
+                    return Ok(());
+                }
+                // Another block settled in between.
+                Err(current) => before = current,
+            }
+        }
     }
 }
 
