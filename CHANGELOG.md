@@ -132,6 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SelectPercentile` no longer keeps one column too many for a percentile that
+  an `f32` rounds up, such as `0.8` of 125 columns (#741).
 - `AutoScaler` no longer chooses a different scaler when the same data is in
   smaller units. It compared the standard deviation and the IQR with a fixed
   `1e-12`; a column now counts as constant when its minimum equals its
