@@ -459,6 +459,8 @@ mod tests {
         let special = proptest::sample::select(vec![
             f64::NAN,
             f64::from_bits(0xFFF8_0000_0000_00AB),
+            // A signalling NaN, which any arithmetic turns into a quiet one.
+            f64::from_bits(0xFFF0_0000_0000_0001),
             f64::INFINITY,
             f64::NEG_INFINITY,
             huge,

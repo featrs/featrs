@@ -285,7 +285,10 @@ pub(super) fn rolling_windows(
                     Some((_, last, statistic)) if last.to_bits() == v.to_bits() => statistic,
                     last => {
                         last_other = last.map(|(row, ..)| row);
-                        whole(&[value])
+                        // Twice, so that an addition always quiets a signalling
+                        // NaN, as in a real window: the compiler may fold away
+                        // the arithmetic on a single value.
+                        whole(&[value, value])
                     }
                 };
                 last_non_finite = Some((i, v, statistic));
