@@ -167,10 +167,3 @@ residuals that #419 protects. Exact options:
 Rolling min over data where both signed zeros tie as the extreme still uses the
 O(w) fold (116 ms on the worst case). Keeping the deque's choice of zero in line
 with `f64::min` on each target would remove that fallback.
-
-### `replace_f64_column_opt`
-
-This helper still collects an `Option` iterator. Its one production caller is
-`Binarizer`, whose mapping can emit a null. Build the values and a
-`BitmapBuilder` in one pass, then combine with the input validity, for the same
-kind of win as #628.

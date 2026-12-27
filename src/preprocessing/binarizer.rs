@@ -20,10 +20,13 @@ use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
 use crate::traits::{FitLazy, TransformLazy};
-use crate::util::{replace_f64_column_opt, require_f64_columns};
+use crate::util::{f64_column, map_columns, replace_column, require_f64_columns};
 use polars::prelude::*;
 
 /// Binarize data according to a threshold.
+///
+/// With the `parallel` cargo feature, `transform` spreads the columns of a
+/// large frame over the rayon thread pool. The result is identical.
 ///
 /// Values `> threshold` become `1.0`; all other finite values become `0.0`.
 /// Missing data is preserved through transform: nulls stay null, and `NaN`
@@ -114,6 +117,25 @@ impl Fit<DataFrame> for Binarizer {
     }
 }
 
+/// `1.0` where `ca` is above `threshold`, else `0.0`; null where it is null or
+/// `NaN`.
+fn binarize(ca: &Float64Chunked, threshold: f64) -> Float64Chunked {
+    let mut values = Vec::with_capacity(ca.len());
+    let mut has_nan = false;
+    for arr in ca.downcast_iter() {
+        let input = arr.values().as_slice();
+        values.extend(input.iter().map(|&v| f64::from(v > threshold)));
+        has_nan |= input.iter().fold(false, |any, v| any | v.is_nan());
+    }
+    let validity = if has_nan {
+        let known = ca.iter().map(|v| v.is_some_and(|v| !v.is_nan()));
+        Some(known.collect())
+    } else {
+        ca.rechunk_validity()
+    };
+    Float64Chunked::from_vec_validity(ca.name().clone(), values, validity)
+}
+
 impl Transform<DataFrame> for Binarizer {
     type Output = DataFrame;
 
@@ -136,21 +158,16 @@ impl Transform<DataFrame> for Binarizer {
 
         let col_names = require_f64_columns(&x, "Binarizer")?;
 
+        let columns = col_names
+            .iter()
+            .map(|name| f64_column(&x, name, "Binarizer", "transform"))
+            .collect::<Result<Vec<_>>>()?;
+        let binarized = map_columns(&columns, |ca, _| Ok(binarize(ca, self.threshold)))?;
+
         let mut out = x;
-        let threshold = self.threshold;
-
-        for name in &col_names {
-            replace_f64_column_opt(&mut out, name.as_str(), "Binarizer", "transform", |v| {
-                if v.is_nan() {
-                    None
-                } else if v > threshold {
-                    Some(1.0)
-                } else {
-                    Some(0.0)
-                }
-            })?;
+        for (name, column) in col_names.iter().zip(binarized) {
+            replace_column(&mut out, name, "Binarizer", "transform", column)?;
         }
-
         Ok(out)
     }
 }
@@ -259,6 +276,30 @@ mod tests {
                     proptest::prop_assert!(v == 0.0 || v == 1.0);
                 }
             }
+        }
+
+        /// The value buffers give what mapping each cell on its own does.
+        #[test]
+        fn prop_binarize_matches_a_cell_by_cell_map(
+            picks in proptest::collection::vec((0usize..9, -2.0f64..2.0), 0..80),
+            nan in proptest::bool::ANY,
+            split in 0usize..80,
+        ) {
+            let special = [f64::INFINITY, f64::NEG_INFINITY, 0.5, if nan { -f64::NAN } else { 1.0 }];
+            let cells: Vec<Option<f64>> = picks.iter().map(|&(i, v)| match i {
+                0 => None,
+                i => Some(special.get(i - 1).copied().unwrap_or(v)),
+            }).collect();
+            let (head, tail) = cells.split_at(split.min(cells.len()));
+            let mut ca: Float64Chunked = head.iter().copied().collect();
+            ca.append(&tail.iter().copied().collect()).unwrap();
+            let expected: Vec<Option<f64>> = cells.iter().map(|cell| match cell {
+                Some(v) if !v.is_nan() => Some(if *v > 0.5 { 1.0 } else { 0.0 }),
+                _ => None,
+            }).collect();
+            let found = binarize(&ca, 0.5);
+            proptest::prop_assert_eq!(found.iter().collect::<Vec<_>>(), expected);
+            proptest::prop_assert_eq!(found.chunk_lengths().count(), 1);
         }
     }
 
