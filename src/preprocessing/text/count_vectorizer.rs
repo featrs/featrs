@@ -528,7 +528,10 @@ impl Fit<DataFrame> for CountVectorizer {
                 let tokens = tokenize(&text, regex.as_ref(), &stop_words, hi)?;
                 let lengths = (lo..=hi).take_while(|&n| n <= tokens.len());
                 check_ngram_work(&tokens, lengths, self.max_ngram_work)?;
-                block.push(row, &tokens, hi > 1);
+                // A document too short for any n-gram has no tokens to keep.
+                if tokens.len() >= lo {
+                    block.push(row, &tokens, hi > 1);
+                }
                 Ok(())
             },
         )?;

@@ -361,57 +361,43 @@ fn try_for_each_ngram<G: Gram + ?Sized>(
     (lo..=hi).try_for_each(|n| G::try_for_each(chars, n, |gram| f(gram, n)))
 }
 
-/// The runs of characters that the n-grams of one document are cut from: the
-/// document itself, or each of its padded words.
-#[derive(Default)]
-struct CharRuns {
-    chars: Vec<char>,
-    /// Where each run ends in `chars`.
-    ends: Vec<usize>,
-}
-
-impl CharRuns {
-    fn new(text: &str, analyzer: Analyzer) -> Self {
-        let mut runs = Self::default();
-        match analyzer {
-            Analyzer::CharOnly => {
-                runs.chars.extend(collapse_whitespace_runs(text).chars());
-                runs.ends.push(runs.chars.len());
-            }
-            Analyzer::CharWb => {
-                for word in text.split_whitespace() {
-                    runs.chars.push(' ');
-                    runs.chars.extend(word.chars());
-                    runs.chars.push(' ');
-                    runs.ends.push(runs.chars.len());
-                }
-            }
+/// Call `f` with every run of characters that the n-grams of `text` are cut
+/// from: the text itself, or each of its padded words.
+///
+/// The work for the whole document is checked first, so that a short first word
+/// cannot let the vocabulary check run early. `run_work` is the work for a run
+/// of the given length. Padded words are summed from their lengths and then
+/// built one at a time, because together they can take ten times the memory of
+/// the text.
+fn for_each_run(
+    text: &str,
+    analyzer: Analyzer,
+    row: usize,
+    max_work: usize,
+    run_work: impl Fn(usize) -> u128,
+    mut f: impl FnMut(&[char]) -> Result<()>,
+) -> Result<()> {
+    match analyzer {
+        Analyzer::CharOnly => {
+            let chars: Vec<char> = collapse_whitespace_runs(text).chars().collect();
+            check_ngram_work(row, run_work(chars.len()), max_work)?;
+            f(&chars)
         }
-        runs
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &[char]> {
-        let mut start = 0;
-        self.ends.iter().map(move |&end| {
-            let run = &self.chars[start..end];
-            start = end;
-            run
-        })
-    }
-
-    /// Check the work for a whole document before visiting any candidate, so
-    /// that a short first word cannot let the vocabulary check run early.
-    /// `run_work` is the work for a run of the given length.
-    fn check_work(
-        &self,
-        row: usize,
-        max_work: usize,
-        run_work: impl Fn(usize) -> u128,
-    ) -> Result<()> {
-        let work = self
-            .iter()
-            .fold(0u128, |work, run| work.saturating_add(run_work(run.len())));
-        check_ngram_work(row, work, max_work)
+        Analyzer::CharWb => {
+            let work = text.split_whitespace().fold(0u128, |work, word| {
+                work.saturating_add(run_work(word.chars().count() + 2))
+            });
+            check_ngram_work(row, work, max_work)?;
+            let mut padded = Vec::new();
+            for word in text.split_whitespace() {
+                padded.clear();
+                padded.push(' ');
+                padded.extend(word.chars());
+                padded.push(' ');
+                f(&padded)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -560,10 +546,6 @@ impl CharacterNGramVectorizer {
         // Bytes charged for the distinct keys of all blocks.
         let key_bytes = AtomicUsize::new(0);
         fold_documents(documents, blocks, PlHashMap::default, |stats, row, doc| {
-            let runs = CharRuns::new(&normalize_case(doc, self.lowercase), self.analyzer);
-            runs.check_work(row, self.max_ngram_work, |len| {
-                ngram_char_count(len, lo, hi)
-            })?;
             // One n-gram at a time, straight into `stats`. A key that is
             // already known costs no allocation; a new key is checked against
             // both budgets *before* it is allocated, so the row cannot collect
@@ -596,8 +578,14 @@ impl CharacterNGramVectorizer {
                 stats.insert(gram.to_owned(), TermStats::new(row));
                 Ok(())
             };
-            runs.iter()
-                .try_for_each(|run| try_for_each_ngram(run, lo, hi, &mut push))
+            for_each_run(
+                &normalize_case(doc, self.lowercase),
+                self.analyzer,
+                row,
+                self.max_ngram_work,
+                |len| ngram_char_count(len, lo, hi),
+                |run| try_for_each_ngram(run, lo, hi, &mut push),
+            )
         })
     }
 
@@ -654,23 +642,28 @@ impl CharacterNGramVectorizer {
             })?;
         }
         count_columns(documents, self.terms.len(), |row, doc, found| {
-            let runs = CharRuns::new(&normalize_case(doc, self.lowercase), self.analyzer);
-            runs.check_work(row, self.max_ngram_work, |len| {
+            let run_work = |len: usize| {
                 lengths.range(..=len).fold(0u128, |work, &n| {
                     work.saturating_add((len - n + 1) as u128 * n as u128)
                 })
-            })?;
-            for run in runs.iter() {
-                for &n in lengths.range(..=run.len()) {
-                    G::try_for_each(run, n, |gram| {
-                        if let Some(&idx) = lookup.get(gram) {
-                            found(idx);
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
-            Ok(())
+            };
+            for_each_run(
+                &normalize_case(doc, self.lowercase),
+                self.analyzer,
+                row,
+                self.max_ngram_work,
+                run_work,
+                |run| {
+                    lengths.range(..=run.len()).try_for_each(|&n| {
+                        G::try_for_each(run, n, |gram| {
+                            if let Some(&idx) = lookup.get(gram) {
+                                found(idx);
+                            }
+                            Ok(())
+                        })
+                    })
+                },
+            )
         })
     }
 }
