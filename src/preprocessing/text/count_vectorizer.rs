@@ -9,7 +9,7 @@
 //! The vocabulary is learned by `fit` from the training column and reused by
 //! `transform`; terms that were never seen during `fit` are silently dropped.
 
-use super::{FitOptions, count_frame, normalize_case, term_names, text_column};
+use super::{FitOptions, check_vocabulary, count_frame, normalize_case, term_names, text_column};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -489,6 +489,7 @@ impl Transform<DataFrame> for CountVectorizer {
         let state = self.vocabulary.as_ref().zip(self.column.as_ref());
         let (vocabulary, column) =
             fitted_state(self.fitted, state, "CountVectorizer", "transform")?;
+        check_vocabulary(vocabulary, &self.terms, "CountVectorizer")?;
         let ca = text_column(&x, column, "CountVectorizer", "transform")?;
 
         if vocabulary.is_empty() {

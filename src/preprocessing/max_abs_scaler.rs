@@ -4,7 +4,9 @@
 //! mapping values into `[-1, 1]` without centering, so sparsity is preserved
 //! (zeros remain zeros). Analogous to `sklearn.preprocessing.MaxAbsScaler`.
 
-use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
+use crate::traits::output_names::{
+    ensure_consistent, ensure_required_present, fitted_state, identity_names,
+};
 use crate::util::{
     f64_column, replace_f64_column, replace_f64_column_finite, require_f64_columns, require_finite,
 };
@@ -214,6 +216,8 @@ impl Transform<DataFrame> for MaxAbsScaler {
             "transform",
         )?;
 
+        ensure_consistent(names.len() == max_abs.len(), "MaxAbsScaler")?;
+
         let mut out = x;
         for (name, scale) in names.iter().zip(max_abs) {
             replace_f64_column_finite(&mut out, name, "MaxAbsScaler", "transform", |v| {
@@ -249,6 +253,8 @@ impl InverseTransform<DataFrame> for MaxAbsScaler {
         };
         let names = self.column_names.as_ref().ok_or_else(not_fitted)?;
         let max_abs = self.max_abs.as_ref().ok_or_else(not_fitted)?;
+
+        ensure_consistent(names.len() == max_abs.len(), "MaxAbsScaler")?;
 
         let mut out = x;
         for (name, scale) in names.iter().zip(max_abs) {

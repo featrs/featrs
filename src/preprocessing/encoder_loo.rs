@@ -10,7 +10,7 @@
 
 use crate::streaming::string_columns::{StringColumns, target_values};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::output_names::{ensure_consistent, ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use polars::prelude::*;
@@ -384,6 +384,8 @@ impl LeaveOneOutEncoder {
         // Full-sample per-category means: leave-one-out is impossible for rows
         // that were not present during fit. Include each row's own category
         // contribution (this is the explicit opt-in path for new data).
+        ensure_consistent(names.len() == encodings.len(), "LeaveOneOutEncoder")?;
+
         let mut out = x;
         for (name, mapping) in names.iter().zip(encodings.iter()) {
             let s = out.column(name.as_str()).map_err(|e| {

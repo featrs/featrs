@@ -10,7 +10,8 @@
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
-    ensure_fitted, ensure_required_present, ensure_unique_names, fitted_state, subset_names,
+    ensure_consistent, ensure_fitted, ensure_required_present, ensure_unique_names, fitted_state,
+    subset_names,
 };
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -1132,6 +1133,7 @@ impl Transform<DataFrame> for FrequencyEncoder {
             "FrequencyEncoder",
             "transform",
         )?;
+        ensure_consistent(names.len() == mappings.len(), "FrequencyEncoder")?;
 
         for (name, mapping) in names.iter().zip(mappings.iter()) {
             let ca = fitted_strings(&x, name, names, "FrequencyEncoder")?;
@@ -1220,6 +1222,12 @@ impl Default for BinaryEncoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether every fitted column has a bit count, and none is wider than the
+/// `u32` category IDs.
+fn valid_bits(names: &[String], bits: &[usize]) -> bool {
+    names.len() == bits.len() && bits.iter().all(|&b| b <= u32::BITS as usize)
 }
 
 /// Reject a frame whose binary-encoded output would repeat a column name.
@@ -1370,6 +1378,10 @@ impl Transform<DataFrame> for BinaryEncoder {
             self.n_bits.as_ref(),
             "BinaryEncoder",
             "transform",
+        )?;
+        ensure_consistent(
+            ids.len() == names.len() && valid_bits(names, bits),
+            "BinaryEncoder",
         )?;
 
         // Every fitted column must exist in the transform input and still be
@@ -1549,6 +1561,7 @@ impl FeatureNamesOut for BinaryEncoder {
             "BinaryEncoder",
             "feature_names_out",
         )?;
+        ensure_consistent(valid_bits(names, bits), "BinaryEncoder")?;
         let mut out = Vec::with_capacity(input_columns.len());
         ensure_required_present(input_columns, names, "BinaryEncoder")?;
         for name in input_columns {

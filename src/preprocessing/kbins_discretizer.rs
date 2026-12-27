@@ -18,7 +18,7 @@
 use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
 use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_required_present, fitted_state};
+use crate::traits::output_names::{ensure_consistent, ensure_required_present, fitted_state};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
@@ -406,7 +406,7 @@ impl KBinsDiscretizer {
             .as_ref()?
             .iter()
             .find(|b| b.column == column)
-            .map(|b| b.edges.len() - 1)
+            .and_then(|b| b.edges.len().checked_sub(1))
     }
 }
 
@@ -945,6 +945,7 @@ impl Transform<DataFrame> for KBinsDiscretizer {
             "KBinsDiscretizer",
             "transform",
         )?;
+        ensure_consistent(bins.iter().all(|b| b.edges.len() >= 2), "KBinsDiscretizer")?;
         // The one-hot modes walk the input columns, so a fitted column that is
         // absent would never be visited and would vanish from the output.
         // Reject it up front in every mode, as Ordinal already did.
@@ -1045,6 +1046,7 @@ impl FeatureNamesOut for KBinsDiscretizer {
             "KBinsDiscretizer",
             "feature_names_out",
         )?;
+        ensure_consistent(bins.iter().all(|b| b.edges.len() >= 2), "KBinsDiscretizer")?;
         // `transform` errors in every mode when a fitted column is missing.
         let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
         ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;

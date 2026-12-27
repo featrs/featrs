@@ -132,6 +132,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Loading saved state whose parts do not match, such as an edited file, no
+  longer makes `transform` panic or skip columns without an error. It now
+  returns `Error::Computation` in `BinaryEncoder`, `FrequencyEncoder`,
+  `TargetEncoder`, `LeaveOneOutEncoder`, `MaxAbsScaler`, `KBinsDiscretizer`,
+  `CountVectorizer`, `TFIDFVectorizer` and `CharacterNGramVectorizer` (#747).
 - `AutoScaler` no longer chooses a different scaler when the same data is in
   smaller units. It compared the standard deviation and the IQR with a fixed
   `1e-12`; a column now counts as constant when its minimum equals its

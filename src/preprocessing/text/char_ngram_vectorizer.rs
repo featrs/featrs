@@ -5,7 +5,7 @@
 //! word boundaries (unless `Analyzer::CharWb` is selected), so the features
 //! capture morphology, typo tolerance, and sub-word structure.
 
-use super::{FitOptions, count_frame, normalize_case, term_names, text_column};
+use super::{FitOptions, check_vocabulary, count_frame, normalize_case, term_names, text_column};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -622,6 +622,7 @@ impl Transform<DataFrame> for CharacterNGramVectorizer {
         let state = self.vocabulary.as_ref().zip(self.column.as_ref());
         let (vocabulary, column) =
             fitted_state(self.fitted, state, "CharacterNGramVectorizer", "transform")?;
+        check_vocabulary(vocabulary, &self.terms, "CharacterNGramVectorizer")?;
         let ca = text_column(&x, column, "CharacterNGramVectorizer", "transform")?;
 
         if vocabulary.is_empty() {

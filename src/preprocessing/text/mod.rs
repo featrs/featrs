@@ -14,10 +14,11 @@
 //! document frequency so that terms occurring in many documents contribute
 //! less.
 
-use crate::traits::output_names::{ensure_required_present, fitted_state};
+use crate::traits::output_names::{ensure_consistent, ensure_required_present, fitted_state};
 use crate::traits::{Error, Result};
 use polars::prelude::*;
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 pub mod char_ngram_vectorizer;
 pub mod count_vectorizer;
@@ -118,6 +119,17 @@ fn count_frame(terms: &[String], counts: &[Vec<f64>], n_rows: usize) -> Result<D
         .map(|(term, counts)| Column::from(Series::new(term.as_str().into(), counts)))
         .collect();
     DataFrame::new(n_rows, columns).map_err(|e| Error::Computation(e.to_string()))
+}
+
+/// Check that `terms` and `vocabulary` describe the same columns.
+fn check_vocabulary(vocabulary: &HashMap<String, u32>, terms: &[String], who: &str) -> Result<()> {
+    let matching = vocabulary.len() == terms.len()
+        && terms.iter().enumerate().all(|(i, term)| {
+            vocabulary
+                .get(term)
+                .is_some_and(|&index| index as usize == i)
+        });
+    ensure_consistent(matching, who)
 }
 
 /// The learned terms, once the text column is among `input_columns`.

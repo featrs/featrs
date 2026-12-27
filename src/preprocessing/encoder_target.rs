@@ -7,7 +7,7 @@
 
 use crate::streaming::string_columns::{StringColumns, target_values};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_required_present, identity_names};
+use crate::traits::output_names::{ensure_consistent, ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use polars::prelude::*;
@@ -515,6 +515,8 @@ impl Transform<DataFrame> for TargetEncoder {
                     ));
                 }
             };
+
+        ensure_consistent(names.len() == encodings.len(), "TargetEncoder")?;
 
         let mut out = x;
         for (name, mapping) in names.iter().zip(encodings.iter()) {
