@@ -52,6 +52,29 @@ pub(crate) fn literal_column(name: &str) -> Expr {
     Expr::Column(name.into())
 }
 
+/// Most plan nodes that [`replace_lazy_columns`] adds for one step.
+const MAX_STEP_NODES: usize = 16;
+
+/// Append one transformer step to the plan: each expression in `exprs`
+/// replaces the column it reads, so none depends on another.
+///
+/// A node per column makes planning quadratic in the number of columns, and
+/// Polars walks the plan recursively, so wide frames overflowed the stack. The
+/// step is therefore split into at most [`MAX_STEP_NODES`] nodes. It is not a
+/// single node because Polars pushes a caller's later filter below every node
+/// that does not write the filtered column: with several nodes, most columns
+/// are still computed on the surviving rows only.
+///
+/// The nodes evaluate their expressions sequentially, even for a step that
+/// cannot fail, because Polars may merge a later step into them. When several
+/// columns fail, the first in `exprs` is then the one reported.
+pub(crate) fn replace_lazy_columns(x: LazyFrame, exprs: Vec<Expr>) -> LazyFrame {
+    let per_node = exprs.len().div_ceil(MAX_STEP_NODES).max(1);
+    exprs
+        .chunks(per_node)
+        .fold(x, |plan, batch| plan.with_columns_seq(batch))
+}
+
 /// Collect a plan for fitting, naming the transformer that asked.
 pub(crate) fn collect_fit_frame(x: LazyFrame, who: &str) -> Result<DataFrame> {
     x.collect().map_err(|e: PolarsError| {

@@ -462,3 +462,103 @@ fn lazy_scalers_reject_overflow_like_eager() {
         .unwrap();
     assert_frames_close(&lazy, &standard.transform(with_null).unwrap(), 0.0);
 }
+
+#[test]
+fn wide_lazy_steps_add_a_bounded_number_of_plan_nodes() {
+    // A step must not add a plan node per column. Polars walks the plan
+    // recursively, so 1000 columns x 5 steps used to overflow the main thread
+    // of a Windows process and abort it.
+    let columns = (0..100)
+        .map(|c| {
+            let values: Vec<f64> = (0..7).map(|r| f64::from((r * 3 + c) % 11)).collect();
+            Column::from(Series::new(format!("c{c}").into(), values))
+        })
+        .collect();
+    let df = frame(columns);
+    let mut lazy = LazyPipeline::new(vec![
+        ("std".into(), Box::new(StandardScaler::new()) as _),
+        ("min_max".into(), Box::new(MinMaxScaler::new()) as _),
+        ("log".into(), Box::new(LogTransformer::new()) as _),
+        ("binary".into(), Box::new(Binarizer::new(0.2)) as _),
+    ])
+    .unwrap();
+    lazy.fit(df.clone()).unwrap();
+    let mut eager = Pipeline::new(vec![
+        ("std".into(), Box::new(StandardScaler::new()) as _),
+        ("min_max".into(), Box::new(MinMaxScaler::new()) as _),
+        ("log".into(), Box::new(LogTransformer::new()) as _),
+        ("binary".into(), Box::new(Binarizer::new(0.2)) as _),
+    ])
+    .unwrap();
+    eager.fit(df.clone()).unwrap();
+
+    let plan = lazy.transform_lazy(df.clone().lazy()).unwrap();
+    let nodes = plan
+        .describe_plan()
+        .unwrap()
+        .matches("WITH_COLUMNS")
+        .count();
+    assert!(nodes <= 4 * 16, "{nodes} plan nodes for 4 steps");
+    let expected = eager.transform(df).unwrap();
+    assert_frames_close(&plan.collect().unwrap(), &expected, 0.0);
+}
+
+#[test]
+fn filter_moves_below_unrelated_lazy_columns() {
+    // The step stays split into several plan nodes, so Polars can apply a later
+    // filter on `a` before it scales `b`.
+    let df = sample_frame();
+    let mut scaler = StandardScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let plan = scaler
+        .transform_lazy(df.lazy())
+        .unwrap()
+        .filter(col("a").gt(lit(0.0)))
+        .describe_optimized_plan()
+        .unwrap();
+    let (above, below) = plan.split_once("FILTER").unwrap();
+    assert!(above.contains("WITH_COLUMNS"), "{plan}");
+    assert!(below.contains("WITH_COLUMNS"), "{plan}");
+}
+
+#[test]
+fn lazy_scalers_report_the_first_overflowing_column() {
+    // Every column overflows, the first one only in its last row, so a plan
+    // that evaluated the columns in parallel would report a later one.
+    let wide = |values: &dyn Fn(usize) -> Vec<f64>| {
+        frame(
+            (0..64)
+                .map(|c| Column::from(Series::new(format!("c{c}").into(), values(c))))
+                .collect(),
+        )
+    };
+    let train = wide(&|_| vec![0.0, 1e-150]);
+    let bad = wide(&|c| {
+        let mut values = vec![if c == 0 { 0.0 } else { 1e300 }; 2000];
+        values[1999] = 1e300;
+        values
+    });
+    let mut standard = StandardScaler::new();
+    standard.fit(train.clone()).unwrap();
+    let mut min_max = MinMaxScaler::new();
+    min_max.fit(train.clone()).unwrap();
+    // Polars merges the scaler's other columns into the log step's plan node.
+    let log = LogTransformer::new().columns(&["c5"]);
+    let steps: Vec<(String, Box<dyn LazyTransformer>)> = vec![
+        ("log".into(), Box::new(log)),
+        ("scale".into(), Box::new(MinMaxScaler::new())),
+    ];
+    let mut pipeline = LazyPipeline::new(steps).unwrap();
+    pipeline.fit(train).unwrap();
+    for _ in 0..20 {
+        let plans = [
+            standard.transform_lazy(bad.clone().lazy()).unwrap(),
+            min_max.transform_lazy(bad.clone().lazy()).unwrap(),
+            pipeline.transform_lazy(bad.clone().lazy()).unwrap(),
+        ];
+        for plan in plans {
+            let err = plan.collect().unwrap_err().to_string();
+            assert!(err.contains("column 'c0'"), "{err}");
+        }
+    }
+}

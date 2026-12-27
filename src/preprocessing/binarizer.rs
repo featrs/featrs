@@ -14,7 +14,7 @@
 
 use crate::traits::FeatureNamesOut;
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, literal_column};
+use crate::traits::lazy::{collect_fit_frame, literal_column, replace_lazy_columns};
 use crate::traits::output_names::identity_names;
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -213,6 +213,7 @@ impl TransformLazy for Binarizer {
         }
 
         let threshold = self.threshold;
+        let mut exprs = Vec::with_capacity(col_names.len());
         for name in &col_names {
             let value = literal_column(name);
             let binarized = when(value.clone().is_null())
@@ -226,9 +227,9 @@ impl TransformLazy for Binarizer {
                 )
                 .cast(DataType::Float64)
                 .alias(name.as_str());
-            out = out.with_column(binarized);
+            exprs.push(binarized);
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, exprs))
     }
 }
 

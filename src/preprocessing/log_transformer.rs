@@ -28,7 +28,9 @@ use polars::prelude::*;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
+use crate::traits::lazy::{
+    collect_fit_frame, literal_column, replace_lazy_columns, require_lazy_f64_columns,
+};
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
@@ -380,6 +382,7 @@ impl TransformLazy for LogTransformer {
         // `transform` bit for bit: polars' `log(base)` computes `ln(x) / ln(b)`,
         // which differs from `log2` and `log10` in the last place.
         let method = self.method;
+        let mut exprs = Vec::with_capacity(self.fitted_columns.len());
         for name in &self.fitted_columns {
             let logged = literal_column(name).map(
                 move |c: Column| {
@@ -388,9 +391,9 @@ impl TransformLazy for LogTransformer {
                 },
                 |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
             );
-            out = out.with_column(logged.alias(name.as_str()));
+            exprs.push(logged.alias(name.as_str()));
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, exprs))
     }
 }
 

@@ -13,7 +13,9 @@ use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
+use crate::traits::lazy::{
+    collect_fit_frame, literal_column, replace_lazy_columns, require_lazy_f64_columns,
+};
 use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::streaming::FitPartial;
@@ -396,12 +398,13 @@ impl TransformLazy for StandardScaler {
             params.iter().map(|p| p.name.as_str()),
             "StandardScaler",
         )?;
+        let mut exprs = Vec::with_capacity(params.len());
         for p in params {
             let (mean, std) = (p.mean, p.std);
             let scaled = finite_map(&p.name, "StandardScaler", move |v| (v - mean) / std);
-            out = out.with_column(scaled.alias(p.name.as_str()));
+            exprs.push(scaled.alias(p.name.as_str()));
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, exprs))
     }
 }
 
@@ -910,6 +913,7 @@ impl TransformLazy for MinMaxScaler {
             params.iter().map(|p| p.name.as_str()),
             "MinMaxScaler",
         )?;
+        let mut exprs = Vec::with_capacity(params.len());
         for p in params {
             let (min, span) = (p.min, p.span());
             let scaled = with_lerp!(p.to_range(), lerp => finite_map(
@@ -917,9 +921,9 @@ impl TransformLazy for MinMaxScaler {
                 "MinMaxScaler",
                 move |v| lerp((v - min) / span),
             ));
-            out = out.with_column(scaled.alias(p.name.as_str()));
+            exprs.push(scaled.alias(p.name.as_str()));
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, exprs))
     }
 }
 
