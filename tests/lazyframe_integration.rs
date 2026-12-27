@@ -465,9 +465,10 @@ fn lazy_scalers_reject_overflow_like_eager() {
 
 #[test]
 fn wide_lazy_steps_add_a_bounded_number_of_plan_nodes() {
-    // A step must not add a plan node per column. Polars walks the plan
-    // recursively, so 1000 columns x 5 steps used to overflow the main thread
-    // of a Windows process and abort it.
+    // A step must not add a plan node per column: Polars plans a deep chain in
+    // quadratic time and walks it recursively. Each step gets its own plan
+    // here, because a debug build of Polars needs about 57 KiB of stack per
+    // node and can overflow a 2 MiB test thread from 32 nodes.
     let columns = (0..100)
         .map(|c| {
             let values: Vec<f64> = (0..7).map(|r| f64::from((r * 3 + c) % 11)).collect();
@@ -475,32 +476,24 @@ fn wide_lazy_steps_add_a_bounded_number_of_plan_nodes() {
         })
         .collect();
     let df = frame(columns);
-    let mut lazy = LazyPipeline::new(vec![
-        ("std".into(), Box::new(StandardScaler::new()) as _),
-        ("min_max".into(), Box::new(MinMaxScaler::new()) as _),
-        ("log".into(), Box::new(LogTransformer::new()) as _),
-        ("binary".into(), Box::new(Binarizer::new(0.2)) as _),
-    ])
-    .unwrap();
-    lazy.fit(df.clone()).unwrap();
-    let mut eager = Pipeline::new(vec![
-        ("std".into(), Box::new(StandardScaler::new()) as _),
-        ("min_max".into(), Box::new(MinMaxScaler::new()) as _),
-        ("log".into(), Box::new(LogTransformer::new()) as _),
-        ("binary".into(), Box::new(Binarizer::new(0.2)) as _),
-    ])
-    .unwrap();
-    eager.fit(df.clone()).unwrap();
-
-    let plan = lazy.transform_lazy(df.clone().lazy()).unwrap();
-    let nodes = plan
-        .describe_plan()
-        .unwrap()
-        .matches("WITH_COLUMNS")
-        .count();
-    assert!(nodes <= 4 * 16, "{nodes} plan nodes for 4 steps");
-    let expected = eager.transform(df).unwrap();
-    assert_frames_close(&plan.collect().unwrap(), &expected, 0.0);
+    let steps: [(&str, Box<dyn LazyTransformer>); 4] = [
+        ("standard", Box::new(StandardScaler::new())),
+        ("min_max", Box::new(MinMaxScaler::new())),
+        ("log", Box::new(LogTransformer::new())),
+        ("binary", Box::new(Binarizer::new(0.2))),
+    ];
+    for (name, mut step) in steps {
+        step.fit(df.clone()).unwrap();
+        let plan = step.transform_lazy(df.clone().lazy()).unwrap();
+        let nodes = plan
+            .describe_plan()
+            .unwrap()
+            .matches("WITH_COLUMNS")
+            .count();
+        assert!((1..=16).contains(&nodes), "{name}: {nodes} plan nodes");
+        let expected = step.transform(df.clone()).unwrap();
+        assert_frames_close(&plan.collect().unwrap(), &expected, 0.0);
+    }
 }
 
 #[test]
