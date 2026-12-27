@@ -523,8 +523,6 @@ def test_feature_hasher_field_aware_and_column_selection() -> None:
         featrs.FeatureHasher(n_features=0).fit(df)
     with pytest.raises(InvalidParameterError):
         featrs.FeatureHasher(n_features=-3).fit(df)
-    with pytest.raises(InvalidParameterError, match="sequence"):
-        featrs.FeatureHasher(columns="a").fit(df)  # type: ignore[arg-type]
 
 
 def test_feature_hasher_nulls_contribute_nothing() -> None:

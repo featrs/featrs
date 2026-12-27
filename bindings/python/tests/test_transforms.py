@@ -607,7 +607,6 @@ def test_named_columns_must_exist_and_be_float(cls) -> None:
         featrs.LogTransformer(base=1.0, method="log"),
         featrs.LogTransformer(base=-2.0, method="log"),
         featrs.LogTransformer(columns=[]),
-        featrs.LogTransformer(columns="a"),
         featrs.PowerTransformer(method="boxcox"),
         featrs.QuantileTransformer(n_quantiles=0),
         featrs.QuantileTransformer(n_quantiles=-3),

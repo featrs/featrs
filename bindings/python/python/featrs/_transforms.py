@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from ._base import FeatrsTransformer, InverseTransformMixin
+from ._base import FeatrsTransformer, InverseTransformMixin, column_list
 from ._scaling import _by_input
 
 __all__ = [
@@ -26,17 +26,6 @@ __all__ = [
     "QuantileTransformer",
     "Winsorizer",
 ]
-
-
-def _columns(columns: Sequence[str] | None) -> object:
-    """A column subset for the native constructor.
-
-    A bare string is passed through so the native constructor rejects it
-    instead of splitting it into characters.
-    """
-    if columns is None or isinstance(columns, str):
-        return columns
-    return list(columns)
 
 
 class LogTransformer(InverseTransformMixin, FeatrsTransformer):
@@ -60,7 +49,7 @@ class LogTransformer(InverseTransformMixin, FeatrsTransformer):
         Reject training data outside the logarithm's domain (``x <= 0``, or
         ``x <= -1`` for ``"log1p"``) at ``fit``. When ``False`` such values
         become ``NaN`` or ``-inf`` at ``transform``, as in NumPy.
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to transform. ``None`` uses every ``Float64`` column. Each
         named column must be ``Float64``.
 
@@ -92,7 +81,7 @@ class LogTransformer(InverseTransformMixin, FeatrsTransformer):
             "method": self.method,
             "base": None if self.base is None else float(self.base),
             "check_positive": self.check_positive,
-            "columns": _columns(self.columns),
+            "columns": column_list(self.columns),
         }
 
 
@@ -325,7 +314,7 @@ class Winsorizer(FeatrsTransformer):
     ----------
     quantiles : tuple of (float, float), default=(0.05, 0.95)
         Lower and upper quantile, with ``0 <= lower < upper <= 1``.
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to clip. ``None`` uses every ``Float64`` column; columns of
         other dtypes pass through unchanged.
 
@@ -348,7 +337,7 @@ class Winsorizer(FeatrsTransformer):
 
     def _native_params(self) -> dict[str, Any]:
         lo, hi = self.quantiles
-        return {"quantiles": (float(lo), float(hi)), "columns": _columns(self.columns)}
+        return {"quantiles": (float(lo), float(hi)), "columns": column_list(self.columns)}
 
 
 class OutlierClipper(FeatrsTransformer):
@@ -363,7 +352,7 @@ class OutlierClipper(FeatrsTransformer):
     k : float or None, default=None
         Multiplier of the fences; finite and positive. ``None`` uses 1.5 for
         ``"iqr"`` and 3.0 for ``"zscore"`` and ``"mad"``.
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to clip. ``None`` uses every ``Float64`` column; columns of
         other dtypes pass through unchanged.
 
@@ -393,7 +382,7 @@ class OutlierClipper(FeatrsTransformer):
         return {
             "method": self.method,
             "k": None if self.k is None else float(self.k),
-            "columns": _columns(self.columns),
+            "columns": column_list(self.columns),
         }
 
 

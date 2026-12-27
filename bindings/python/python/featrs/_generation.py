@@ -69,7 +69,7 @@ class InteractionFeatures(FeatrsTransformer):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to combine, in the order pairs are generated. ``None`` uses
         every ``Float64`` column seen in ``fit``. Each named column must be
         ``Float64``.
@@ -108,7 +108,7 @@ class RatioFeatures(FeatrsTransformer):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to combine. ``None`` uses every ``Float64`` column seen in
         ``fit``. Each named column must be ``Float64``.
     include_reciprocal : bool, default=False

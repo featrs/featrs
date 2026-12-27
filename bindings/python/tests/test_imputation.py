@@ -362,7 +362,6 @@ def test_no_float_column_is_rejected(cls) -> None:
         featrs.AutoImputer(skew_threshold=float("inf")),
         featrs.AutoImputer(null_column_behavior="ignore"),
         featrs.MissingIndicator(columns=[]),
-        featrs.MissingIndicator(columns="a"),
     ],
     ids=repr,
 )
