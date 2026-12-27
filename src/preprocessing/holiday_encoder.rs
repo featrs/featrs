@@ -56,7 +56,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{is_datetime_dtype, resolve_datetime_columns};
+use crate::util::{ColumnMap, is_datetime_dtype, resolve_datetime_columns};
 use polars::prelude::*;
 
 /// A country whose statutory holiday calendar is supported.
@@ -648,7 +648,7 @@ impl Transform<DataFrame> for HolidayEncoder {
             ));
         }
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         // The transform input may contain columns absent at fit time; guard
         // against silently overwriting them, mirroring the fit-time check.
@@ -720,7 +720,7 @@ impl Transform<DataFrame> for HolidayEncoder {
             .map_err(|e| Error::Computation(format!("HolidayEncoder.transform: {e}")))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 

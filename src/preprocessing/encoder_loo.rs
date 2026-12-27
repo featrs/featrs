@@ -13,6 +13,7 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 use std::collections::HashMap;
 
@@ -384,7 +385,7 @@ impl LeaveOneOutEncoder {
         // Full-sample per-category means: leave-one-out is impossible for rows
         // that were not present during fit. Include each row's own category
         // contribution (this is the explicit opt-in path for new data).
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
         for (name, mapping) in names.iter().zip(encodings.iter()) {
             let s = out.column(name.as_str()).map_err(|e| {
                 Error::InvalidInput(format!(
@@ -419,7 +420,7 @@ impl LeaveOneOutEncoder {
                 })?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
@@ -709,7 +710,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
 
         // Stash the leave-one-out-encoded training frame (the training data
         // with each fitted column replaced by its Float64 LOO encodings).
-        let mut training_loo = x.clone();
+        let mut training_loo = ColumnMap::new(x.clone());
         for (name, loo_col) in names.iter().zip(loo_columns.iter()) {
             training_loo
                 .replace(name.as_str(), loo_col.clone())
@@ -725,7 +726,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
         self.encodings = Some(encodings);
         self.global_mean = Some(global_mean);
         self.training_source = Some(x);
-        self.training_loo = Some(training_loo);
+        self.training_loo = Some(training_loo.finish()?);
         self.fitted = true;
         Ok(())
     }
@@ -908,7 +909,7 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             )));
         }
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
         for name in names {
             let loo_col = training_loo.column(name.as_str()).map_err(|e| {
                 Error::Computation(format!(
@@ -923,7 +924,7 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
                 ))
             })?;
         }
-        Ok(out)
+        out.finish()
     }
 }
 

@@ -610,8 +610,10 @@ impl Transform<DataFrame> for StringCleaner {
                         .transpose()?,
                 );
             }
+            // The dtype is unchanged, so `replace` keeps the frame's cached name
+            // index, which `with_column` would drop.
             output
-                .with_column(Column::from(cleaned.finish().into_series()))
+                .replace(name, Column::from(cleaned.finish().into_series()))
                 .map_err(|error| {
                     Error::Computation(format!(
                         "StringCleaner.transform: could not replace column '{name}'. {error}"
@@ -1311,5 +1313,17 @@ mod tests {
         .unwrap();
         assert!(matches!(cleaner.fit(invalid), Err(Error::InvalidInput(_))));
         assert!(matches!(cleaner.transform(df), Err(Error::NotFitted(_))));
+    }
+
+    #[test]
+    fn transform_keeps_the_frame_name_index() {
+        let columns = ["a", "b", "c", "d", "e", "f"]
+            .map(|name| Column::new(name.into(), [" x", "y"]))
+            .to_vec();
+        let df = DataFrame::new(2, columns).unwrap();
+        let mut model = StringCleaner::new().columns(&["a", "f"]).trim();
+        model.fit(df.clone()).unwrap();
+        // Rebuilding the index once per column is quadratic in the width.
+        assert!(model.transform(df).unwrap().cached_schema().is_some());
     }
 }

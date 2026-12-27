@@ -12,7 +12,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{dedup_preserve_order, is_datetime_dtype, resolve_datetime_columns};
+use crate::util::{ColumnMap, dedup_preserve_order, is_datetime_dtype, resolve_datetime_columns};
 use polars::prelude::*;
 use std::collections::HashSet;
 use std::ops::Not;
@@ -264,7 +264,7 @@ impl Transform<DataFrame> for DatetimeFeatures {
             ));
         }
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         // The transform input may contain columns absent at fit time; guard
         // against silently overwriting them, mirroring the fit-time check.
@@ -307,7 +307,7 @@ impl Transform<DataFrame> for DatetimeFeatures {
             }
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
