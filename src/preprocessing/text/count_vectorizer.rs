@@ -9,6 +9,9 @@
 //! The vocabulary is learned by `fit` from the training column and reused by
 //! `transform`; terms that were never seen during `fit` are silently dropped.
 
+use super::term_counts::{
+    TermStats, block_count, count_columns, fold_documents, map_blocks, merge_blocks, rank_terms,
+};
 use super::{FitOptions, count_frame, normalize_case, term_names, text_column};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::fitted_state;
@@ -75,6 +78,10 @@ pub enum Tokenizer {
 /// "z"]` and `["x", "y z"]` would both become the term `"x y z"`.
 /// Both operations reject a document whose candidate terms exceed the
 /// [n-gram work budget](Self::max_ngram_work).
+///
+/// With the `parallel` feature, `fit` and `transform` read a long text column
+/// in blocks on the rayon thread pool. The vocabulary, the counts and any error
+/// are identical.
 ///
 /// # Pipelines
 ///
@@ -292,6 +299,86 @@ fn compile_tokenizer(tokenizer: &Tokenizer) -> Result<Option<Regex>> {
     }
 }
 
+/// The documents of one block, read as token ids.
+#[derive(Default)]
+struct TokenBlock {
+    /// The id of every distinct token, numbered from zero.
+    ids: PlHashMap<String, u32>,
+    /// The counts of every token, by id.
+    stats: Vec<TermStats>,
+    /// The tokens of all documents, if n-grams are to be formed from them.
+    tokens: Vec<u32>,
+    /// Where each document ends in `tokens`.
+    ends: Vec<usize>,
+}
+
+impl TokenBlock {
+    fn push(&mut self, row: usize, tokens: &[&str], keep_order: bool) {
+        for &token in tokens {
+            let id = match self.ids.get(token) {
+                Some(&id) => {
+                    self.stats[id as usize].add(row);
+                    id
+                }
+                None => {
+                    let id = self.stats.len() as u32;
+                    self.ids.insert(token.to_owned(), id);
+                    self.stats.push(TermStats::new(row));
+                    id
+                }
+            };
+            if keep_order {
+                self.tokens.push(id);
+            }
+        }
+        if keep_order {
+            self.ends.push(self.tokens.len());
+        }
+    }
+
+    /// Give the tokens of all `blocks` one numbering, that of the first block.
+    fn unify(blocks: &mut [Self]) {
+        let Some((first, others)) = blocks.split_first_mut() else {
+            return;
+        };
+        for block in others {
+            let mut renumbered = vec![0; block.stats.len()];
+            for (token, id) in block.ids.drain() {
+                let stats = block.stats[id as usize];
+                let next = first.stats.len() as u32;
+                let id_in_first = *first.ids.entry(token).or_insert(next);
+                match first.stats.get_mut(id_in_first as usize) {
+                    Some(total) => total.merge(stats),
+                    None => first.stats.push(stats),
+                }
+                renumbered[id as usize] = id_in_first;
+            }
+            for id in &mut block.tokens {
+                *id = renumbered[*id as usize];
+            }
+        }
+    }
+
+    /// Count the n-grams of `lo..=hi` tokens, each one a slice of token ids.
+    fn count_ngrams(&self, lo: usize, hi: usize) -> PlHashMap<&[u32], TermStats> {
+        let mut ngrams = PlHashMap::default();
+        let mut start = 0;
+        for (row, &end) in self.ends.iter().enumerate() {
+            let tokens = &self.tokens[start..end];
+            for n in lo..=hi.min(tokens.len()) {
+                for ngram in tokens.windows(n) {
+                    ngrams
+                        .entry(ngram)
+                        .and_modify(|stats: &mut TermStats| stats.add(row))
+                        .or_insert_with(|| TermStats::new(row));
+                }
+            }
+            start = end;
+        }
+        ngrams
+    }
+}
+
 /// Check one document's exact joined byte count in O(tokens) time without
 /// visiting candidate windows. Lengths must be increasing and fit the document.
 fn check_ngram_work(
@@ -332,27 +419,22 @@ fn check_ngram_work(
     Ok(())
 }
 
-/// Call `f` with every term generated from `text`.
+/// Split `text` into tokens and remove the `stop_words`.
 ///
 /// `text` is tokenized with `regex` when one is given and on whitespace
-/// otherwise, the `stop_words` are removed, and the remaining tokens are
-/// expanded into n-grams of the requested lengths — each one the `n` adjacent
-/// tokens joined with a single space. The join buffer is reused across terms.
+/// otherwise.
 ///
 /// When `hi >= 2`, a token that contains a space is an `InvalidInput` error:
 /// joined with spaces, it would make different token sequences (`["x y", "z"]`
 /// and `["x", "y z"]`) produce the same term, and a unigram the same term as a
 /// bigram, so their counts would be merged into one column. Only a
 /// [`Tokenizer::WordRegex`] pattern can produce such a token.
-fn for_each_term(
-    text: &str,
+fn tokenize<'t>(
+    text: &'t str,
     regex: Option<&Regex>,
     stop_words: &HashSet<&str>,
     hi: usize,
-    lengths: impl Iterator<Item = usize> + Clone,
-    max_ngram_work: usize,
-    mut f: impl FnMut(&str),
-) -> Result<()> {
+) -> Result<Vec<&'t str>> {
     let tokens: Vec<&str> = match regex {
         None => text
             .split_whitespace()
@@ -377,7 +459,22 @@ fn for_each_term(
                  ngram_range(1, 1)."
         )));
     }
+    Ok(tokens)
+}
 
+/// Call `f` with every term generated from `text`: its [tokens](tokenize)
+/// expanded into n-grams of the requested lengths, each one the `n` adjacent
+/// tokens joined with a single space. The join buffer is reused across terms.
+fn for_each_term(
+    text: &str,
+    regex: Option<&Regex>,
+    stop_words: &HashSet<&str>,
+    hi: usize,
+    lengths: impl Iterator<Item = usize> + Clone,
+    max_ngram_work: usize,
+    mut f: impl FnMut(&str),
+) -> Result<()> {
+    let tokens = tokenize(text, regex, stop_words, hi)?;
     let lengths = lengths.take_while(|&n| n <= tokens.len());
     check_ngram_work(&tokens, lengths.clone(), max_ngram_work)?;
     let mut term = String::new();
@@ -422,49 +519,50 @@ impl Fit<DataFrame> for CountVectorizer {
             .map(String::as_str)
             .collect();
 
-        let n_docs = x.height() as f64;
-        // One entry per distinct term: (document frequency, total occurrences).
-        let mut stats: HashMap<String, (u64, u64)> = HashMap::new();
-        for doc in ca.iter() {
-            let Some(doc) = doc else { continue };
-            let text = normalize_case(doc, self.lowercase);
-            let mut counts: HashMap<String, u64> = HashMap::new();
-            for_each_term(
-                &text,
-                regex.as_ref(),
-                &stop_words,
-                hi,
-                lo..=hi,
-                self.max_ngram_work,
-                |term| match counts.get_mut(term) {
-                    Some(count) => *count += 1,
-                    None => {
-                        counts.insert(term.to_owned(), 1);
-                    }
-                },
-            )?;
-            for (term, count) in counts {
-                let entry = stats.entry(term).or_insert((0, 0));
-                entry.0 += 1;
-                entry.1 += count;
-            }
-        }
+        let mut blocks = fold_documents(
+            ca,
+            block_count(ca, 1),
+            TokenBlock::default,
+            |block: &mut TokenBlock, row, doc| {
+                let text = normalize_case(doc, self.lowercase);
+                let tokens = tokenize(&text, regex.as_ref(), &stop_words, hi)?;
+                let lengths = (lo..=hi).take_while(|&n| n <= tokens.len());
+                check_ngram_work(&tokens, lengths, self.max_ngram_work)?;
+                block.push(row, &tokens, hi > 1);
+                Ok(())
+            },
+        )?;
+        TokenBlock::unify(&mut blocks);
 
-        let mut kept: Vec<(String, u64)> = stats
-            .into_iter()
-            .filter(|(_, (doc_freq, _))| {
-                // Divide rather than multiply: `df / n_docs` is correctly
-                // rounded, so a term in exactly `max_df` of the documents
-                // compares equal, where `max_df * n_docs` can round below it.
-                *doc_freq >= self.min_df as u64 && *doc_freq as f64 / n_docs <= self.max_df
-            })
-            .map(|(term, (_, total_freq))| (term, total_freq))
-            .collect();
-        // Deterministic ranking: most frequent first, alphabetically on ties.
-        kept.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        if let Some(max) = self.max_features {
-            kept.truncate(max);
+        let n_docs = x.height() as f64;
+        let in_range = |stats: &TermStats| {
+            // Divide rather than multiply: `df / n_docs` is correctly
+            // rounded, so a term in exactly `max_df` of the documents
+            // compares equal, where `max_df * n_docs` can round below it.
+            stats.documents >= self.min_df as u64 && stats.documents as f64 / n_docs <= self.max_df
+        };
+        let mut token_of = vec![""; blocks[0].stats.len()];
+        for (token, &id) in &blocks[0].ids {
+            token_of[id as usize] = token;
         }
+        let ids: Vec<u32> = (0..token_of.len() as u32).collect();
+        // A term is a slice of token ids until it is known to be frequent.
+        let mut terms: Vec<(&[u32], TermStats)> = Vec::new();
+        if lo == 1 {
+            let unigrams = ids.chunks(1).zip(blocks[0].stats.iter().copied());
+            terms.extend(unigrams.filter(|(_, stats)| in_range(stats)));
+        }
+        if hi > 1 {
+            let ngrams = map_blocks(blocks.iter().collect(), |block: &TokenBlock| {
+                block.count_ngrams(lo.max(2), hi)
+            });
+            let ngrams = merge_blocks(ngrams).into_iter().flatten();
+            terms.extend(ngrams.filter(|(_, stats)| in_range(stats)));
+        }
+        let kept = rank_terms(terms, self.max_features, |term| {
+            let tokens: Vec<&str> = term.iter().map(|&id| token_of[id as usize]).collect();
+            tokens.join(" ")
+        });
 
         let mut vocabulary = HashMap::with_capacity(kept.len());
         for (idx, (term, _)) in kept.into_iter().enumerate() {
@@ -525,9 +623,7 @@ impl Transform<DataFrame> for CountVectorizer {
                 lengths.insert(term.matches(' ').count() + 1);
             }
         }
-        let mut counts = vec![vec![0.0f64; n_rows]; self.terms.len()];
-        for (row, doc) in ca.iter().enumerate() {
-            let Some(doc) = doc else { continue };
+        let counts = count_columns(ca, self.terms.len(), |_, doc, found| {
             let text = normalize_case(doc, self.lowercase);
             for_each_term(
                 &text,
@@ -537,14 +633,14 @@ impl Transform<DataFrame> for CountVectorizer {
                 lengths.iter().copied(),
                 self.max_ngram_work,
                 |term| {
-                    if let Some(idx) = vocabulary.get(term) {
-                        counts[*idx as usize][row] += 1.0;
+                    if let Some(&idx) = vocabulary.get(term) {
+                        found(idx);
                     }
                 },
-            )?;
-        }
+            )
+        })?;
 
-        count_frame(&self.terms, &counts, n_rows)
+        count_frame(&self.terms, counts, n_rows)
     }
 }
 
@@ -1221,5 +1317,96 @@ mod tests {
             exact.transform(df.clone()).unwrap(),
             default.transform(df).unwrap()
         );
+    }
+
+    /// Documents of up to eight words, with nulls and frequent ties. The text is
+    /// long enough for `--features parallel` to read it in blocks.
+    fn varied_docs() -> Vec<Option<String>> {
+        let words = ["a", "B", "b", "ab", "É", "界", "x-y"];
+        (0..6_000usize)
+            .map(|i| {
+                let mut state = i * 7_919 + 13;
+                let doc = (0..i % 9).map(|_| {
+                    state = state * 31 % 1_000_003;
+                    match state % 3 {
+                        0 => format!("w{}", state % 400),
+                        _ => words[state % words.len()].to_string(),
+                    }
+                });
+                (i % 11 != 0).then(|| doc.collect::<Vec<_>>().join(" "))
+            })
+            .collect()
+    }
+
+    /// `fit` counts slices of token ids and `transform` counts in blocks. Both
+    /// must agree with spelling out every term, whatever its length.
+    #[test]
+    fn test_counts_match_spelling_out_every_term() {
+        let docs = varied_docs();
+        let df = DataFrame::new(docs.len(), vec![Column::new("text".into(), &docs)]).unwrap();
+        for (lo, hi, min_df, max_features) in
+            [(1, 1, 1, 90), (1, 3, 2, 250), (2, 2, 1, 40), (3, 7, 1, 300)]
+        {
+            let mut stats: HashMap<String, (usize, u64)> = HashMap::new();
+            let mut cells: HashMap<(String, usize), f64> = HashMap::new();
+            for (row, doc) in docs.iter().enumerate() {
+                let text = doc.as_deref().unwrap_or_default().to_lowercase();
+                let count = |term: &str| {
+                    let cell = cells.entry((term.to_string(), row)).or_default();
+                    let entry = stats.entry(term.to_string()).or_default();
+                    entry.0 += usize::from(*cell == 0.0);
+                    entry.1 += 1;
+                    *cell += 1.0;
+                };
+                let none = HashSet::new();
+                for_each_term(&text, None, &none, hi, lo..=hi, usize::MAX, count).unwrap();
+            }
+            stats.retain(|_, (documents, _)| *documents >= min_df);
+            let mut expected: Vec<(String, (usize, u64))> = stats.into_iter().collect();
+            expected.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+            assert!(expected.len() > max_features);
+            expected.truncate(max_features);
+
+            let mut v = CountVectorizer::new()
+                .column("text")
+                .ngram_range(lo, hi)
+                .min_df(min_df)
+                .max_features(max_features);
+            v.fit(df.clone()).unwrap();
+            let expected: Vec<String> = expected.into_iter().map(|(term, _)| term).collect();
+            assert_eq!(v.vocabulary().unwrap(), expected);
+            let out = v.transform(df.clone()).unwrap();
+            for term in expected {
+                let actual = values(&out, &term);
+                for (row, count) in actual.into_iter().enumerate() {
+                    let expected = cells.get(&(term.clone(), row)).copied();
+                    assert_eq!(count, expected.unwrap_or(0.0), "{term:?} in row {row}");
+                }
+            }
+        }
+    }
+
+    /// The error is the one of the first document that fails, also when
+    /// `--features parallel` reads later documents at the same time.
+    #[test]
+    fn test_reports_the_first_failing_document() {
+        let docs: Vec<String> = (0..20_000)
+            .map(|i| match i {
+                0..700 => format!("a,b,filler{i},filler{i}"),
+                _ => format!("a,bad {i}"),
+            })
+            .collect();
+        let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let mut v = CountVectorizer::new()
+            .column("text")
+            .tokenizer(Tokenizer::WordRegex("[^,]+".into()))
+            .ngram_range(1, 2);
+        v.fit(make_df(&["a,b"])).unwrap();
+        for err in [
+            v.transform(make_df(&docs)).unwrap_err(),
+            v.fit(make_df(&docs)).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("token \"bad 700\""), "{err}");
+        }
     }
 }
