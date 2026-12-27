@@ -190,6 +190,7 @@ let scaled = scaler.transform(data)?;
 | | `OnlineStatistics` | Running count, mean, variance, min and max in O(1) memory, mergeable across batches; approximate quantiles with the `quantiles` feature |
 | | `PerColumnOnlineStatistics` | One `OnlineStatistics` per `Float64` column of a stream of `DataFrame` batches |
 | **Diagnostics** | `DataQualityReport` | Summarise nulls, per-column stats and outliers, cardinality, duplicate rows/columns, constant columns, and the preprocessing it recommends |
+| | `DriftDetector` (experimental) | Compare later data with a reference frame, column by column: Kolmogorov–Smirnov, chi-squared, PSI, Jensen-Shannon or Wasserstein |
 
 ## Cargo features
 
@@ -611,6 +612,28 @@ for rec in &report.recommendations {
 report.print_summary();      // to_markdown() written to stdout
 let md = report.to_markdown();  // GitHub-friendly tables
 ```
+
+### Drift Detection (experimental)
+
+```rust
+use featrs::prelude::*;
+
+let mut detector = DriftDetector::default(); // or DriftDetector::new(DriftConfig { .. })
+detector.fit(training_df)?;
+
+let report = detector.detect(&production_df)?;
+for name in &report.drifted_columns {
+    println!("{name} has drifted");
+}
+for c in &report.per_column {
+    // `status` says why a column was not tested.
+    println!("{}: {:?} {:?} {:.3} p={:?}", c.column, c.status, c.test, c.statistic, c.p_value);
+}
+```
+
+By default numeric columns get a Kolmogorov–Smirnov test and categorical ones a
+chi-squared test. Set `DriftConfig::test` for PSI, Jensen-Shannon or
+Wasserstein.
 
 ## Roadmap
 
