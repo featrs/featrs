@@ -33,15 +33,15 @@ def render(path: Path) -> str:
     data = json.loads(path.read_text())
     env = data["environment"]
     lines = [
-        f"### {env['threads']} thread(s) per library",
+        f"### {env['threads']} {'thread' if env['threads'] == 1 else 'threads'} per library",
         "",
         f"featrs {env['featrs']}, polars {env['polars']}, numpy {env['numpy']}, "
-        f"scikit-learn {env['scikit-learn']}, CPython {env['python']}; "
+        f"scikit-learn {env['scikit-learn']}, CPython {env['python']}. "
         f"{env['cpu']} ({env['logical_cpus']} logical CPUs), {env['platform']}.",
         "",
         "Times are the best of several runs, in milliseconds. featrs and Polars take a "
-        "Polars frame; scikit-learn takes the same data as a NumPy array. *featrs (NumPy)* "
-        "is featrs given that NumPy array, so it includes the conversion in and out. "
+        "Polars frame. Scikit-learn takes the same data as a NumPy array. *featrs (NumPy)* "
+        "includes input conversion for both phases and output conversion for transform. "
         "Speed-up columns are *other / featrs* on Polars input (above 1 means featrs is "
         "faster). Peak memory is the growth of peak RSS (peak working set on Windows) "
         "during one fit + transform, in MiB.",
@@ -67,10 +67,6 @@ def render(path: Path) -> str:
         data_desc = r["distribution"] + (
             f", {int(r['missing'] * 100)}% null" if r["missing"] else ""
         )
-        if r["workload"].startswith("SimpleImputer") and not r["missing"]:
-            # featrs plans imputation at fit: no nulls at fit means an empty
-            # plan, and transform returns its input. Not a speed result.
-            data_desc += " (no nulls: featrs transform is a no-op)"
         lines.append(
             f"| {r['workload']} | {r['rows']:,} | {r['features']} | {data_desc} "
             f"| {_ms(f, 'fit')} | {_ms(s, 'fit')} | {_ms(p, 'fit')} "
@@ -88,8 +84,8 @@ def render(path: Path) -> str:
             "",
             "#### Conversion overhead (featrs Python layer)",
             "",
-            "Best time in milliseconds for the input sizes above (one row per shape; "
-            "the conversions do not depend on the workload).",
+            "Best time in milliseconds for the first workload with normal data at each "
+            "shape. Output conversion costs can vary with the number of output columns.",
             "",
             "| rows | features | Polars↔Rust round trip | NumPy→Polars | pandas→Polars "
             "| Polars→NumPy | Polars→pandas |",
