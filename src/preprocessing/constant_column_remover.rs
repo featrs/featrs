@@ -5,6 +5,7 @@
 //! Unlike [`VarianceThreshold`](crate::feature_selection::VarianceThreshold),
 //! it operates on **all** dtypes, not just `Float64`.
 
+use super::duplicate_column_remover::is_flat;
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{fitted_state, subset_names};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -84,6 +85,40 @@ impl Default for ConstantColumnRemover {
     }
 }
 
+/// Rows in the first block [`has_one_value`] compares. Each later block is
+/// [`BLOCK_GROWTH`] times longer, up to [`MAX_BLOCK_ROWS`].
+const FIRST_BLOCK_ROWS: usize = 256;
+const BLOCK_GROWTH: usize = 8;
+const MAX_BLOCK_ROWS: usize = 1 << 16;
+
+/// Whether `col` has at most one distinct non-null value.
+///
+/// Flat columns are compared block by block with their first non-null value,
+/// so a varying column stops at the first block that differs. Equality is the
+/// one polars counts unique values with: `NaN` equals `NaN`, and `-0.0` equals
+/// `0.0`.
+fn has_one_value(col: &Column) -> PolarsResult<bool> {
+    let Some(s) = col.as_series().filter(|s| is_flat(s.dtype())) else {
+        // `n_unique` counts null as one distinct value; subtract it when the
+        // column has any nulls to get the distinct non-null count.
+        let n_unique = col.n_unique()?;
+        return Ok(n_unique.saturating_sub(usize::from(col.has_nulls())) <= 1);
+    };
+    let Some(mut start) = col.first_non_null() else {
+        return Ok(true);
+    };
+    let first = s.slice(start as i64, 1);
+    let mut rows = FIRST_BLOCK_ROWS;
+    while start < s.len() {
+        if s.slice(start as i64, rows).not_equal(&first)?.any() {
+            return Ok(false);
+        }
+        start += rows;
+        rows = (rows * BLOCK_GROWTH).min(MAX_BLOCK_ROWS);
+    }
+    Ok(true)
+}
+
 impl Fit<DataFrame> for ConstantColumnRemover {
     type Output = ();
 
@@ -111,26 +146,13 @@ impl Fit<DataFrame> for ConstantColumnRemover {
         let mut selected = Vec::new();
         for col in x.columns() {
             let name = col.name().to_string();
-            let n_unique = col.n_unique().map_err(|e| {
+            let one_value = has_one_value(col).map_err(|e| {
                 Error::Computation(format!(
                     "ConstantColumnRemover.fit: could not count unique values \
                      for column '{name}'. {e}"
                 ))
             })?;
-            let null_count = col.null_count();
-
-            let constant = if self.ignore_nulls {
-                // `n_unique` counts null as one distinct value; subtract it
-                // when the column has any nulls to get distinct non-null count.
-                let distinct_non_null = if null_count > 0 {
-                    n_unique.saturating_sub(1)
-                } else {
-                    n_unique
-                };
-                distinct_non_null <= 1
-            } else {
-                null_count == 0 && n_unique <= 1
-            };
+            let constant = one_value && (self.ignore_nulls || !col.has_nulls());
 
             if !constant {
                 selected.push(name);
@@ -188,6 +210,40 @@ impl FeatureNamesOut for ConstantColumnRemover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        /// The early exit must agree with counting unique values, also when
+        /// the only difference is in the last row. Blocks start at rows 256
+        /// and 2304, so 257 and 2305 rows put that row in a block of its own.
+        #[test]
+        fn prop_matches_n_unique(
+            fill in proptest::sample::select(vec![0.0, -0.0, f64::NAN, 1.0]),
+            rows in proptest::sample::select(vec![1usize, 255, 256, 257, 2304, 2305, 3000]),
+            leading_nulls in proptest::sample::select(vec![0usize, 1, 300]),
+            edits in proptest::collection::vec(
+                (0usize..3000, proptest::sample::select(vec![
+                    None, Some(0.0), Some(-0.0), Some(f64::NAN), Some(-f64::NAN), Some(1.0),
+                ])),
+                0..3,
+            ),
+            last: bool,
+        ) {
+            let mut values = vec![Some(fill); rows];
+            values.iter_mut().take(leading_nulls).for_each(|v| *v = None);
+            for (row, value) in edits {
+                values[row % rows] = value;
+            }
+            if last {
+                values[rows - 1] = Some(1.0);
+            }
+            let floats = Series::new("floats".into(), &values);
+            let strings = floats.cast(&DataType::String).unwrap();
+            for col in [Column::from(floats), Column::from(strings)] {
+                let expected = col.n_unique().unwrap() - usize::from(col.has_nulls()) <= 1;
+                proptest::prop_assert_eq!(has_one_value(&col).unwrap(), expected);
+            }
+        }
+    }
 
     fn make_df() -> DataFrame {
         let const_col = Column::from(Series::new("const".into(), &[1.0f64, 1.0, 1.0]));
