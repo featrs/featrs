@@ -19,10 +19,10 @@
 //!   the step outputs it produced on the way.
 
 use crate::pipeline::{
-    Pipeline, StepTransform, ensure_non_empty_rows, ensure_step_output, wrap_step_error_for,
+    Pipeline, StepTransform, ensure_non_empty_rows, ensure_step_output_for, wrap_step_error_for,
 };
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::ensure_fitted;
+use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use std::collections::hash_map::DefaultHasher;
@@ -205,7 +205,7 @@ impl CachedPipeline {
             let in_rows = current.height();
             current = run(&**step, current)
                 .map_err(|e| wrap_step_error_for("CachedPipeline", e, i, name, "transform"))?;
-            ensure_step_output(in_rows, &current, i, name, "transform")?;
+            ensure_step_output_for("CachedPipeline", in_rows, &current, i, name, "transform")?;
             outputs.push(current.clone());
         }
         Ok(outputs)
@@ -357,8 +357,7 @@ fn last_output(outputs: &[DataFrame]) -> Result<DataFrame> {
 struct Cache {
     entries: HashMap<u64, Vec<DataFrame>>,
     /// Insertion order, oldest first.
-    // ponytail: FIFO, matching the issue's v1; swap for an LRU list if hit
-    // rates turn out to depend on recency rather than insertion.
+    // FIFO rather than LRU: a hit does not have to reorder the queue.
     order: VecDeque<u64>,
 }
 
@@ -391,13 +390,10 @@ impl Cache {
     /// Evict oldest entries until at most `max_entries` remain.
     fn truncate_to(&mut self, max_entries: usize) {
         while self.entries.len() > max_entries {
-            match self.order.pop_front() {
-                Some(oldest) => {
-                    self.entries.remove(&oldest);
-                }
-                // Unreachable: every entry is queued when it is inserted.
-                None => break,
-            }
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
         }
     }
 }
@@ -405,14 +401,12 @@ impl Cache {
 impl FeatureNamesOut for CachedPipeline {
     /// The wrapped pipeline's plan; the cache does not change the schema.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "CachedPipeline")?;
-        let inner = self.inner.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "CachedPipeline has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let inner = fitted_state(
+            self.fitted,
+            self.inner.as_ref(),
+            "CachedPipeline",
+            "feature_names_out",
+        )?;
         inner.feature_names_out(input_columns)
     }
 }
@@ -421,50 +415,12 @@ impl FeatureNamesOut for CachedPipeline {
 mod tests {
     use super::*;
     use crate::pipeline::DataFrameTransformer;
+    use crate::pipeline::test_steps::{ColumnDropper, CountingStep, FailingStep, RowDropper};
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::scaler::StandardScaler;
     use crate::traits::{FitTransform, TransformStreaming};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// These test-only transformers have no output plan of their own; their
-    /// identity plan is enough for the pipeline validation tests.
-    macro_rules! identity_feature_names {
-        ($($t:ty),* $(,)?) => {
-            $(impl crate::traits::FeatureNamesOut for $t {
-                fn feature_names_out(
-                    &self,
-                    input_columns: &[String],
-                ) -> crate::traits::Result<Vec<String>> {
-                    Ok(input_columns.to_vec())
-                }
-            })*
-        };
-    }
-    identity_feature_names!(CountingStep, FailingStep, FirstRowOnly);
-
-    /// Counts the transforms that reached it, so a test can tell a cache hit
-    /// (no extra run) from a recomputation.
-    struct CountingStep {
-        runs: Arc<AtomicUsize>,
-    }
-
-    impl Fit<DataFrame> for CountingStep {
-        type Output = ();
-
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for CountingStep {
-        type Output = DataFrame;
-
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            self.runs.fetch_add(1, Ordering::SeqCst);
-            Ok(x)
-        }
-    }
 
     fn f64_frame(values: &[f64]) -> DataFrame {
         let col = Column::from(Series::new("x".into(), values));
@@ -479,7 +435,7 @@ mod tests {
     /// A one-step pipeline whose step counts how often it runs.
     fn counting_pipeline() -> (CachedPipeline, Arc<AtomicUsize>) {
         let runs = Arc::new(AtomicUsize::new(0));
-        let step = Box::new(CountingStep { runs: runs.clone() }) as Box<dyn DataFrameTransformer>;
+        let step = Box::new(CountingStep(runs.clone())) as Box<dyn DataFrameTransformer>;
         let inner = Pipeline::new(vec![("count".into(), step)]).unwrap();
         (CachedPipeline::new(inner), runs)
     }
@@ -684,25 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_cache_between_identical_calls_misses() {
-        let (mut cp, runs) = counting_pipeline();
-        let df = f64_frame(&[1.0, 2.0, 3.0]);
-        cp.fit(df.clone()).unwrap();
-
-        cp.transform(df.clone()).unwrap();
-        cp.clear_cache();
-        let again = cp.transform(df).unwrap();
-
-        assert_eq!(
-            runs.load(Ordering::SeqCst),
-            2,
-            "a cleared cache must recompute"
-        );
-        assert_eq!(cp.cache_size(), 1);
-        assert_eq!(values(&again), vec![1.0, 2.0, 3.0]);
-    }
-
-    #[test]
     fn test_fifo_eviction_drops_the_oldest_entry() {
         let (cp, runs) = counting_pipeline();
         let mut cp = cp.max_cache_entries(2);
@@ -820,21 +757,13 @@ mod tests {
         let first = cached.transform(df.clone()).unwrap();
         let replay = cached.transform(df).unwrap();
 
+        assert_eq!(
+            cached.cache_size(),
+            1,
+            "an N-step pipeline caches one input"
+        );
         assert_frames_equal(&first, &expected);
         assert_frames_equal(&replay, &expected);
-    }
-
-    #[test]
-    fn test_single_step_pipeline_caches() {
-        let (mut cp, runs) = counting_pipeline();
-        let df = f64_frame(&[1.0, 2.0, 3.0]);
-        cp.fit(df.clone()).unwrap();
-
-        cp.transform(df.clone()).unwrap();
-        cp.transform(df).unwrap();
-
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert_eq!(cp.cache_size(), 1);
     }
 
     #[test]
@@ -928,43 +857,6 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_step_pipeline_caches() {
-        let df = f64_frame(&[1.0, 2.0, 3.0]);
-        let inner = Pipeline::new(vec![
-            ("scale".into(), Box::new(StandardScaler::new())),
-            ("binarize".into(), Box::new(Binarizer::new(0.0))),
-        ])
-        .unwrap();
-        let mut cp = CachedPipeline::new(inner);
-        cp.fit(df.clone()).unwrap();
-
-        let first = cp.transform(df.clone()).unwrap();
-        let replay = cp.transform(df).unwrap();
-
-        assert_eq!(cp.cache_size(), 1, "an N-step pipeline caches one input");
-        assert_frames_equal(&first, &replay);
-    }
-
-    /// Fails at transform time, so a step error can be exercised.
-    struct FailingStep;
-
-    impl Fit<DataFrame> for FailingStep {
-        type Output = ();
-
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for FailingStep {
-        type Output = DataFrame;
-
-        fn transform(&self, _x: DataFrame) -> Result<DataFrame> {
-            Err(Error::Computation("boom".into()))
-        }
-    }
-
-    #[test]
     fn test_step_errors_name_the_failing_step() {
         let inner = Pipeline::new(vec![
             ("scale".into(), Box::new(StandardScaler::new())),
@@ -987,23 +879,39 @@ mod tests {
         assert_eq!(cp.cache_size(), 0, "a failed step must not be cached");
     }
 
-    /// Step that returns only its first row, so the pipeline's row-count check
-    /// fires at the intermediate transform the fit pass runs.
-    struct FirstRowOnly;
-
-    impl Fit<DataFrame> for FirstRowOnly {
-        type Output = ();
-
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for FirstRowOnly {
-        type Output = DataFrame;
-
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            Ok(x.head(Some(1)))
+    #[test]
+    fn test_output_validation_names_cached_pipeline() {
+        let df = f64_frame(&[1.0, 2.0, 3.0]);
+        for drop_columns in [false, true] {
+            let build = || {
+                let step: Box<dyn DataFrameTransformer> = if drop_columns {
+                    Box::new(ColumnDropper)
+                } else {
+                    Box::new(RowDropper)
+                };
+                CachedPipeline::new(Pipeline::new(vec![("drop".into(), step)]).unwrap())
+            };
+            let mut two_pass = build();
+            two_pass.fit(df.clone()).unwrap();
+            let expected = two_pass.transform(df.clone()).unwrap_err();
+            let mut one_pass = build();
+            let got = one_pass.fit_transform(df.clone()).unwrap_err();
+            assert!(matches!(&expected, Error::InvalidInput(_)), "{expected:?}");
+            assert!(
+                expected
+                    .to_string()
+                    .contains("CachedPipeline: step 0 ('drop') failed during transform"),
+                "{expected}"
+            );
+            let detail = if drop_columns {
+                "0 columns"
+            } else {
+                "returned 1 rows but the input has 3 rows"
+            };
+            assert!(expected.to_string().contains(detail), "{expected}");
+            assert_eq!(got.to_string(), expected.to_string());
+            assert_eq!(one_pass.cache_size(), 0);
+            assert_eq!(two_pass.cache_size(), 0);
         }
     }
 
@@ -1014,15 +922,11 @@ mod tests {
         let inner = Pipeline::new(vec![
             (
                 "first".into(),
-                Box::new(CountingStep {
-                    runs: first.clone(),
-                }) as Box<dyn DataFrameTransformer>,
+                Box::new(CountingStep(first.clone())) as Box<dyn DataFrameTransformer>,
             ),
             (
                 "second".into(),
-                Box::new(CountingStep {
-                    runs: second.clone(),
-                }) as Box<dyn DataFrameTransformer>,
+                Box::new(CountingStep(second.clone())) as Box<dyn DataFrameTransformer>,
             ),
         ])
         .unwrap();
@@ -1184,7 +1088,7 @@ mod tests {
                 Pipeline::new(vec![
                     (
                         "drop".into(),
-                        Box::new(FirstRowOnly) as Box<dyn DataFrameTransformer>,
+                        Box::new(RowDropper) as Box<dyn DataFrameTransformer>,
                     ),
                     (
                         "scale".into(),

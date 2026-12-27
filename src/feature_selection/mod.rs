@@ -17,6 +17,54 @@ pub use select_kbest::SelectKBest;
 pub use select_percentile::SelectPercentile;
 pub use variance_threshold::VarianceThreshold;
 
+use crate::traits::{Error, Result};
+use polars::prelude::DataFrame;
+
+/// Reject a fit frame with no columns or no rows.
+fn require_non_empty(x: &DataFrame, who: &str) -> Result<()> {
+    if x.width() == 0 {
+        return Err(Error::InvalidInput(format!(
+            "{who}.fit received a DataFrame with 0 columns. Provide at least one column."
+        )));
+    }
+    if x.height() == 0 {
+        return Err(Error::InvalidInput(format!(
+            "{who}.fit received a DataFrame with 0 rows. Provide at least one row."
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a target frame that is not exactly one column.
+fn require_single_target(y: &DataFrame, who: &str) -> Result<()> {
+    if y.width() != 1 {
+        return Err(Error::InvalidInput(format!(
+            "{who}.fit: target must have exactly 1 column but got {} columns. \
+             Select a single target column.",
+            y.width()
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a target whose row count differs from the features'.
+fn require_matching_rows(x: &DataFrame, y: &DataFrame, who: &str) -> Result<()> {
+    if y.height() != x.height() {
+        return Err(Error::InvalidInput(format!(
+            "{who}.fit: feature rows ({}) and target rows ({}) don't match.",
+            x.height(),
+            y.height()
+        )));
+    }
+    Ok(())
+}
+
+/// The `selected` columns of `x`.
+fn take_columns(x: &DataFrame, selected: &[String]) -> Result<DataFrame> {
+    x.select(selected.iter().map(String::as_str))
+        .map_err(|e| Error::Computation(e.to_string()))
+}
+
 /// The `selected` column names in the order they appear in `x`.
 ///
 /// Score-based selectors choose by score but emit their columns in input

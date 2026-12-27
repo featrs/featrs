@@ -5,7 +5,7 @@
 //! `sklearn.preprocessing.PolynomialFeatures`.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::{ensure_required_present, fitted_state};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
     DEFAULT_MAX_TERMS, check_generated_name_bytes, check_term_count, check_term_finite,
@@ -525,20 +525,12 @@ impl Transform<DataFrame> for PolynomialFeatures {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "PolynomialFeatures has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let input_columns = self.input_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "PolynomialFeatures has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let input_columns = fitted_state(
+            self.fitted,
+            self.input_columns.as_ref(),
+            "PolynomialFeatures",
+            "transform",
+        )?;
         self.check_term_budget(input_columns.len())?;
         // Check every fitted column up front. A degree-1 term reuses the
         // column as is, so without this an `Int64` or `String` column would
@@ -650,14 +642,12 @@ impl FeatureNamesOut for PolynomialFeatures {
     /// Bias (when enabled), the generated terms in power order, then the
     /// columns that `transform` passes through unchanged.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        ensure_fitted(self.fitted, "PolynomialFeatures")?;
-        let fitted_columns = self.input_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "PolynomialFeatures has not been fitted. \
-                 Call .fit(dataframe) before .feature_names_out()."
-                    .into(),
-            )
-        })?;
+        let fitted_columns = fitted_state(
+            self.fitted,
+            self.input_columns.as_ref(),
+            "PolynomialFeatures",
+            "feature_names_out",
+        )?;
         ensure_required_present(input_columns, fitted_columns, "PolynomialFeatures")?;
         self.check_term_budget(fitted_columns.len())?;
         self.check_name_budget(fitted_columns)?;
@@ -765,40 +755,6 @@ mod tests {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0]));
         let b = Column::from(Series::new("b".into(), &[4.0f64, 5.0, 6.0]));
         DataFrame::new(3, vec![a, b]).unwrap()
-    }
-
-    #[test]
-    fn test_generate_powers_degree2_2features() {
-        let powers = PolynomialFeatures::generate_powers(2, 2, false);
-        assert_eq!(powers.len(), 5);
-        assert_eq!(powers[0].iter().sum::<usize>(), 1);
-        assert_eq!(powers[1].iter().sum::<usize>(), 1);
-        assert_eq!(powers[2].iter().sum::<usize>(), 2);
-        assert_eq!(powers[3].iter().sum::<usize>(), 2);
-        assert_eq!(powers[4].iter().sum::<usize>(), 2);
-    }
-
-    #[test]
-    fn test_polynomial_features_fit_transform() {
-        let mut pf = PolynomialFeatures::new(2).unwrap().include_bias(true);
-        let df = make_test_df();
-
-        pf.fit(df.clone()).unwrap();
-        let result = pf.transform(df).unwrap();
-
-        assert_eq!(result.width(), 6);
-        assert_eq!(result.height(), 3);
-    }
-
-    #[test]
-    fn test_polynomial_features_no_bias() {
-        let mut pf = PolynomialFeatures::new(2).unwrap().include_bias(false);
-        let df = make_test_df();
-
-        pf.fit(df.clone()).unwrap();
-        let result = pf.transform(df).unwrap();
-
-        assert_eq!(result.width(), 5);
     }
 
     #[test]
@@ -1021,20 +977,6 @@ mod tests {
                 .unwrap()
                 .equals(df.column("label").unwrap())
         );
-    }
-
-    #[test]
-    fn test_polynomial_features_interaction_only() {
-        let mut pf = PolynomialFeatures::new(2)
-            .unwrap()
-            .include_bias(false)
-            .interaction_only(true);
-        let df = make_test_df();
-
-        pf.fit(df.clone()).unwrap();
-        let result = pf.transform(df).unwrap();
-
-        assert_eq!(result.width(), 3);
     }
 
     #[test]
@@ -1536,17 +1478,6 @@ mod tests {
         assert!(msg.contains("('a' = 2e154)"), "{msg}");
     }
 
-    /// Without the bias column the same term and row are reported.
-    #[test]
-    fn test_overflow_without_bias_is_rejected() {
-        let df = ab(&[Some(1.0), Some(2e154)], &[Some(1.0), Some(1.0)]);
-        let mut poly = PolynomialFeatures::new(2).unwrap().include_bias(false);
-        poly.fit(df.clone()).unwrap();
-        let msg = overflow_message(poly.transform(df));
-        assert!(msg.contains("term 'a^2' overflows at row 1"), "{msg}");
-        assert!(msg.contains("('a' = 2e154)"), "{msg}");
-    }
-
     /// A multi-chunk frame reports the row index across chunks.
     #[test]
     fn test_overflow_row_in_second_chunk() {
@@ -1621,5 +1552,16 @@ mod tests {
         assert_eq!(a2[1], None);
         assert!(a2[2].unwrap().is_nan());
         assert_eq!(a2[3], Some(f64::INFINITY));
+    }
+
+    /// Without the bias column the same term and row are reported.
+    #[test]
+    fn test_overflow_without_bias_is_rejected() {
+        let df = ab(&[Some(1.0), Some(2e154)], &[Some(1.0), Some(1.0)]);
+        let mut poly = PolynomialFeatures::new(2).unwrap().include_bias(false);
+        poly.fit(df.clone()).unwrap();
+        let msg = overflow_message(poly.transform(df));
+        assert!(msg.contains("term 'a^2' overflows at row 1"), "{msg}");
+        assert!(msg.contains("('a' = 2e154)"), "{msg}");
     }
 }

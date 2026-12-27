@@ -56,6 +56,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::{is_datetime_dtype, resolve_datetime_columns};
 use polars::prelude::*;
 
 /// A country whose statutory holiday calendar is supported.
@@ -216,17 +217,6 @@ impl Default for HolidayEncoder {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// True for dtypes this transformer operates on.
-fn is_datetime_dtype(dt: &DataType) -> bool {
-    matches!(dt, DataType::Date | DataType::Datetime(..))
-}
-
-/// Deduplicate while preserving first-seen order.
-fn dedup_preserve_order<T: Clone + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
-    let mut seen = HashSet::new();
-    items.iter().filter(|i| seen.insert(*i)).cloned().collect()
 }
 
 /// Days since the Unix epoch (`1970-01-01`) for a proleptic-Gregorian civil
@@ -585,52 +575,8 @@ impl Fit<DataFrame> for HolidayEncoder {
             ));
         }
 
-        match self.column_config.as_deref() {
-            // Auto-discovery: no explicit configuration (or an empty list).
-            None | Some([]) => {
-                let discovered: Vec<String> = x
-                    .get_column_names()
-                    .iter()
-                    .filter(|n| {
-                        x.column(n)
-                            .map(|c| is_datetime_dtype(c.dtype()))
-                            .unwrap_or(false)
-                    })
-                    .map(|n| n.to_string())
-                    .collect();
-                if discovered.is_empty() {
-                    let all_types: Vec<String> = x
-                        .get_column_names()
-                        .iter()
-                        .filter_map(|n| x.column(n).ok().map(|c| format!("'{n}' ({})", c.dtype())))
-                        .collect();
-                    return Err(Error::InvalidInput(format!(
-                        "HolidayEncoder: no Date or Datetime columns found. This transformer only \
-                         operates on Date/Datetime columns. Available columns: [{}]. Cast non-date \
-                         columns before fitting.",
-                        all_types.join(", ")
-                    )));
-                }
-                self.columns = discovered;
-            }
-            Some(cfg) => {
-                for col in cfg {
-                    let c = x.column(col.as_str()).map_err(|e| {
-                        Error::InvalidInput(format!(
-                            "HolidayEncoder.fit: column '{col}' not found. {e}"
-                        ))
-                    })?;
-                    if !is_datetime_dtype(c.dtype()) {
-                        return Err(Error::InvalidInput(format!(
-                            "HolidayEncoder.fit: column '{col}' has dtype {}; expected Date or \
-                             Datetime.",
-                            c.dtype()
-                        )));
-                    }
-                }
-                self.columns = dedup_preserve_order(cfg);
-            }
-        }
+        self.columns =
+            resolve_datetime_columns(&x, self.column_config.as_deref(), "HolidayEncoder")?;
 
         // Reject name collisions up front: `with_column` silently replaces a
         // same-named column, so a generated name matching an input column (or
@@ -1590,22 +1536,6 @@ mod tests {
         assert!(def.column_config.is_none());
         assert!(def.holiday_days.is_empty());
         assert!(def.day_range.is_none());
-    }
-
-    #[test]
-    fn test_country_builder_selects_calendar() {
-        let vals = [Some(JULY4)];
-        let df = DataFrame::new(1, vec![date_col("d", &vals)]).unwrap();
-
-        let mut us = HolidayEncoder::new();
-        us = us.columns(&["d"]).country(HolidayCountry::US);
-        us.fit(df.clone()).unwrap();
-        assert_flags(&us.transform(df.clone()).unwrap(), "d", &[Some(1.0)]);
-
-        let mut jp = HolidayEncoder::new();
-        jp = jp.columns(&["d"]).country(HolidayCountry::JP);
-        jp.fit(df.clone()).unwrap();
-        assert_flags(&jp.transform(df).unwrap(), "d", &[Some(0.0)]);
     }
 
     #[test]

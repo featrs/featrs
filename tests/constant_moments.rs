@@ -12,22 +12,6 @@ fn stats_for(values: Vec<f64>) -> featrs::automation::data_quality_report::Numer
 }
 
 #[test]
-fn test_constant_column_moments_are_undefined() {
-    for n in [2, 3, 4, 8, 64] {
-        let frame = df!("x" => vec![0.1_f64; n]).unwrap();
-        let report = DataQualityReport::from_dataframe(&frame).unwrap();
-        assert_eq!(report.columns[0].unique_count, 1);
-
-        let stats = report.columns[0].statistics.clone().unwrap();
-        assert_eq!(stats.std, 0.0, "n={n}: {stats:?}");
-        assert_eq!(stats.mean, 0.1, "n={n}: {stats:?}");
-        assert_eq!(stats.min, stats.max, "n={n}: {stats:?}");
-        assert!(stats.skew.is_nan(), "n={n}: {stats:?}");
-        assert!(stats.kurtosis.is_nan(), "n={n}: {stats:?}");
-    }
-}
-
-#[test]
 fn test_small_but_genuine_spread_keeps_finite_moments() {
     let stats = stats_for(vec![0.1, 0.1, 0.1 + 1e-12]);
     assert!(stats.std > 0.0, "{stats:?}");

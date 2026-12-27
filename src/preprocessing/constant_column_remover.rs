@@ -6,7 +6,7 @@
 //! it operates on **all** dtypes, not just `Float64`.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::subset_names;
+use crate::traits::output_names::{fitted_state, subset_names};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
@@ -161,20 +161,12 @@ impl Transform<DataFrame> for ConstantColumnRemover {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "ConstantColumnRemover has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let cols = self.selected_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "ConstantColumnRemover has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let cols = fitted_state(
+            self.fitted,
+            self.selected_columns.as_ref(),
+            "ConstantColumnRemover",
+            "transform",
+        )?;
         let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
         x.select(refs)
             .map_err(|e| Error::InvalidInput(e.to_string()))

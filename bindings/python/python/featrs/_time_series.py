@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from numbers import Integral
 from typing import Any, ClassVar, Literal, cast
 
-from ._base import FeatrsTransformer
+from ._base import FeatrsTransformer, column_list
 from .exceptions import InvalidParameterError
 
 __all__ = [
@@ -35,11 +35,8 @@ class _WindowTransformer(FeatrsTransformer):
     columns: Sequence[str] | None
 
     def _resolved_columns(self) -> list[str]:
-        if self.columns is None:
-            return list(self._input_names)
-        if isinstance(self.columns, str):
-            return [self.columns]
-        return [str(c) for c in self.columns]
+        columns = column_list(self.columns)
+        return list(self._input_names) if columns is None else columns
 
 
 class Lagger(_WindowTransformer):

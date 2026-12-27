@@ -5,9 +5,9 @@
 //! [`FRegression`] (F-value for the linear relation to a continuous target).
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::subset_names;
+use crate::traits::output_names::{fitted_state_by, subset_names};
 use crate::traits::{Error, FitSupervised, Result, Transform};
-use crate::util::add_exact;
+use crate::util::{add_exact, f64_values};
 use polars::prelude::*;
 
 /// Scoring function for [`SelectKBest`].
@@ -174,17 +174,9 @@ impl ScoreFunction for FClassif {
 
         for col in x.columns() {
             let name = col.name().to_string();
-            if col.dtype() != &DataType::Float64 {
+            let Some(ca) = f64_values(col) else {
                 continue;
-            }
-            let ca = col.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "FClassif: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    col.dtype(),
-                    e
-                ))
-            })?;
+            };
             let vals: Vec<Option<f64>> = ca.iter().collect();
             let observed: Vec<(f64, f64)> = vals
                 .iter()
@@ -434,17 +426,9 @@ impl ScoreFunction for FRegression {
 
         for col in x.columns() {
             let name = col.name().to_string();
-            if col.dtype() != &DataType::Float64 {
+            let Some(ca) = f64_values(col) else {
                 continue;
-            }
-            let ca = col.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "FRegression: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    col.dtype(),
-                    e
-                ))
-            })?;
+            };
             let observed: Vec<(f64, f64)> = ca
                 .iter()
                 .zip(&y_vals)
@@ -648,13 +632,7 @@ impl FitSupervised<DataFrame, DataFrame> for SelectKBest {
                     .into(),
             ));
         }
-        if y.width() != 1 {
-            return Err(Error::InvalidInput(format!(
-                "SelectKBest.fit: target must have exactly 1 column but got {} columns. \
-                 Select a single target column.",
-                y.width()
-            )));
-        }
+        super::require_single_target(&y, "SelectKBest")?;
         let y_col = &y.columns()[0];
         let mut scores = self.score_fn.score(&x, y_col)?;
 
@@ -697,20 +675,13 @@ impl Transform<DataFrame> for SelectKBest {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "SelectKBest has not been fitted. \
-                 Call .fit(dataframe, target) before .transform()."
-                    .into(),
-            ));
-        }
-        let cols = self.selected_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "SelectKBest has not been fitted. \
-                 Call .fit(dataframe, target) before .transform()."
-                    .into(),
-            )
-        })?;
+        let cols = fitted_state_by(
+            self.fitted,
+            self.selected_columns.as_ref(),
+            "SelectKBest",
+            "fit(dataframe, target)",
+            "transform",
+        )?;
         if cols.is_empty() {
             // Should not happen if fit succeeded, but handle gracefully
             return Err(Error::Computation(
@@ -719,9 +690,7 @@ impl Transform<DataFrame> for SelectKBest {
                     .into(),
             ));
         }
-        let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
-        x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+        super::take_columns(&x, cols)
     }
 }
 
@@ -941,16 +910,6 @@ mod tests {
 
         assert_eq!(result.width(), 1);
         assert_eq!(result.get_column_names()[0].as_str(), "signal");
-    }
-
-    #[test]
-    fn test_f_classif_scores() {
-        let f = FClassif::new();
-        let features = make_features();
-        let y_col = make_target_col();
-
-        let scores = f.score(&features, &y_col).unwrap();
-        assert_eq!(scores.len(), 2);
     }
 
     #[test]

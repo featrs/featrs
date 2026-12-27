@@ -177,8 +177,13 @@ mod tests {
         lagger.fit(df.clone()).unwrap();
         let result = lagger.transform(df).unwrap();
 
-        assert_eq!(result.width(), 3); // x, x_lag_1, x_lag_2
-        assert_eq!(result.height(), 5);
+        let expected = df!(
+            "x" => [1.0, 2.0, 3.0, 4.0, 5.0],
+            "x_lag_1" => [None, Some(1.0), Some(2.0), Some(3.0), Some(4.0)],
+            "x_lag_2" => [None, None, Some(1.0), Some(2.0), Some(3.0)],
+        )
+        .unwrap();
+        assert!(result.equals_missing(&expected), "{result:?}");
     }
 
     #[test]

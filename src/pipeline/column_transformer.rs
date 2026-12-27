@@ -4,7 +4,10 @@
 //! different column subsets and combines the results into a single
 //! [`DataFrame`].
 
-use crate::pipeline::{DataFrameTransformer, StepTransform, ensure_non_empty_rows};
+use crate::pipeline::{
+    DataFrameTransformer, StepTransform, available_columns, ensure_non_empty_rows, relabel,
+    stack_parts,
+};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_unique_names;
 use crate::traits::{Error, Fit, Result, Transform};
@@ -113,11 +116,18 @@ fn wrap_child_error(e: Error, t_name: &str, phase: &str) -> Error {
         "ColumnTransformer: transformer '{}' failed during {}: {}",
         t_name, phase, e
     );
-    match e {
-        Error::NotFitted(_) => Error::NotFitted(msg),
-        Error::InvalidInput(_) => Error::InvalidInput(msg),
-        Error::Computation(_) => Error::Computation(msg),
-    }
+    relabel(&e, msg)
+}
+
+/// The columns the transformer `t_name` was configured with.
+fn select_group(x: &DataFrame, t_name: &str, columns: &[String]) -> Result<DataFrame> {
+    x.select(columns).map_err(|e| {
+        Error::InvalidInput(format!(
+            "ColumnTransformer: transformer '{t_name}' requested columns {columns:?} \
+             but one or more don't exist in the input. Available columns: {:?}. {e}",
+            available_columns(x)
+        ))
+    })
 }
 
 impl Fit<DataFrame> for ColumnTransformer {
@@ -168,20 +178,7 @@ impl Fit<DataFrame> for ColumnTransformer {
         };
 
         for (t_name, transformer, columns) in &mut self.transformers {
-            let col_names = columns.clone();
-            let subset = x.select(&col_names).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "ColumnTransformer: transformer '{}' requested columns {:?} \
-                     but one or more don't exist in the input. Available columns: {:?}. {}",
-                    t_name,
-                    col_names,
-                    x.get_column_names()
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>(),
-                    e
-                ))
-            })?;
+            let subset = select_group(&x, t_name, columns)?;
             transformer
                 .fit(subset)
                 .map_err(|e| wrap_child_error(e, t_name, "fit"))?;
@@ -206,19 +203,7 @@ impl ColumnTransformer {
         let mut parts: Vec<(String, DataFrame)> = Vec::new();
 
         for (t_name, transformer, columns) in &self.transformers {
-            let subset = x.select(columns).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "ColumnTransformer: transformer '{}' requested columns {:?} \
-                     but one or more don't exist in the input. Available columns: {:?}. {}",
-                    t_name,
-                    columns,
-                    x.get_column_names()
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>(),
-                    e
-                ))
-            })?;
+            let subset = select_group(&x, t_name, columns)?;
             let transformed = run(&**transformer, subset)
                 .map_err(|e| wrap_child_error(e, t_name, "transform"))?;
             // Check the row count first, so a zero-width output cannot skip
@@ -256,36 +241,17 @@ impl ColumnTransformer {
             ));
         }
 
-        // Stacking is the first point where the outgoing names are all known,
-        // so the collision check has to happen here. `hstack` would replace the
-        // earlier column silently (or fail on the frame construction) and name
-        // neither source, which is what this replaces.
-        let mut owner: HashMap<&str, &str> = HashMap::new();
-        for (label, part) in &parts {
-            for name in part.get_column_names() {
-                if let Some(prev) = owner.insert(name.as_str(), label.as_str()) {
-                    return Err(Error::InvalidInput(format!(
-                        "ColumnTransformer: column '{}' is produced by more than one output \
-                         source ({} and {}). Rename one of the transformers' output columns \
-                         or drop the conflicting column from the passthrough remainder.",
-                        name, prev, label
-                    )));
-                }
-            }
-        }
-
-        let (_, mut result) = parts.remove(0);
-        for (_, other) in parts {
-            let cols = other.columns().to_vec();
-            result = result.hstack(&cols).map_err(|e| {
-                Error::Computation(format!(
-                    "ColumnTransformer: failed to stack transformed columns: {}",
-                    e
-                ))
-            })?;
-        }
-
-        Ok(result)
+        stack_parts(
+            parts,
+            |name, prev, label| {
+                format!(
+                    "ColumnTransformer: column '{name}' is produced by more than one output \
+                     source ({prev} and {label}). Rename one of the transformers' output columns \
+                     or drop the conflicting column from the passthrough remainder."
+                )
+            },
+            "ColumnTransformer: failed to stack transformed columns",
+        )
     }
 }
 
@@ -355,6 +321,7 @@ impl FeatureNamesOut for ColumnTransformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::test_steps::{ColumnDropper, RowDropper};
     use crate::preprocessing::feature_hasher::FeatureHasher;
     use crate::preprocessing::missing_indicator::MissingIndicator;
     use crate::preprocessing::scaler::StandardScaler;
@@ -365,53 +332,6 @@ mod tests {
         let b = Column::from(Series::new("b".into(), &[2.0f64, 4.0, 6.0]));
         let c = Column::from(Series::new("c".into(), &[10.0f64, 20.0, 30.0]));
         DataFrame::new(3, vec![a, b, c]).unwrap()
-    }
-
-    /// Test-only transformer that keeps only the first row.
-    struct RowDropper;
-
-    impl Fit<DataFrame> for RowDropper {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for RowDropper {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            Ok(x.head(Some(1)))
-        }
-    }
-
-    /// Test-only transformer that drops every column but keeps the rows.
-    struct ColumnDropper;
-
-    impl Fit<DataFrame> for ColumnDropper {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for ColumnDropper {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            let none: Vec<&str> = Vec::new();
-            x.select(none)
-                .map_err(|e| Error::Computation(e.to_string()))
-        }
-    }
-
-    impl FeatureNamesOut for RowDropper {
-        fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-            Ok(input_columns.to_vec())
-        }
-    }
-    impl FeatureNamesOut for ColumnDropper {
-        fn feature_names_out(&self, _input_columns: &[String]) -> Result<Vec<String>> {
-            Ok(Vec::new())
-        }
     }
 
     fn names(df: &DataFrame) -> Vec<String> {
@@ -524,20 +444,6 @@ mod tests {
     }
 
     #[test]
-    fn test_column_transformer_selective() {
-        let scaler = StandardScaler::new();
-        let mut ct = ColumnTransformer::new(
-            vec![("scale_a".into(), Box::new(scaler), vec!["a".into()])],
-            Remainder::Passthrough,
-        );
-        let df = make_test_df();
-
-        ct.fit(df.clone()).unwrap();
-        let result = ct.transform(df).unwrap();
-        assert_eq!(result.width(), 3);
-    }
-
-    #[test]
     fn test_column_transformer_remainder_keeps_fitted_names_and_order() {
         let mut ct = ColumnTransformer::new(
             vec![(
@@ -623,25 +529,6 @@ mod tests {
     }
 
     #[test]
-    fn test_column_transformer_multiple() {
-        let scaler_a = StandardScaler::new();
-        let scaler_b = StandardScaler::new();
-        let mut ct = ColumnTransformer::new(
-            vec![
-                ("scale_a".into(), Box::new(scaler_a), vec!["a".into()]),
-                ("scale_b".into(), Box::new(scaler_b), vec!["b".into()]),
-            ],
-            Remainder::Passthrough,
-        );
-        let df = make_test_df();
-
-        ct.fit(df.clone()).unwrap();
-        let result = ct.transform(df).unwrap();
-        // a (scaled) + b (scaled) + c (passthrough) = 3 columns.
-        assert_eq!(result.width(), 3);
-    }
-
-    #[test]
     fn test_column_transformer_not_fitted() {
         let scaler = StandardScaler::new();
         let ct = ColumnTransformer::new(
@@ -683,9 +570,6 @@ mod tests {
 
     #[test]
     fn test_column_transformer_fit_rejects_zero_row_frame() {
-        // A 0-row frame reaches the transformers today and comes back as an
-        // opaque `Computation` wrapper from the first step instead of a named
-        // empty-input error, unlike `Pipeline::fit`.
         let mut ct = ColumnTransformer::new(
             vec![(
                 "scale_a".into(),
@@ -725,9 +609,7 @@ mod tests {
 
     #[test]
     fn test_column_transformer_empty_config_errors_at_fit() {
-        // Zero transformers with `Remainder::Drop` can never produce output;
-        // today the failure surfaces only at transform time as "produced no
-        // output columns".
+        // Zero transformers with `Remainder::Drop` can never produce output.
         let mut ct = ColumnTransformer::new(vec![], Remainder::Drop);
         let err = ct.fit(make_test_df()).unwrap_err();
         assert!(

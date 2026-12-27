@@ -8,13 +8,15 @@
 //! order, so a dtype rule, a name-pattern rule and a user closure can share one
 //! pipeline.
 
-use crate::pipeline::{DataFrameTransformer, StepTransform, ensure_non_empty_rows};
+use crate::pipeline::{
+    DataFrameTransformer, StepTransform, available_columns, ensure_non_empty_rows, relabel,
+    stack_parts,
+};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_unique_names;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use regex::Regex;
-use std::collections::HashMap;
 
 /// Condition that a column has to satisfy for a rule to claim it.
 ///
@@ -168,11 +170,7 @@ fn rule_label(i: usize, predicate: &ColumnPredicate) -> String {
 
 fn wrap_error(e: Error, label: &str, phase: &str) -> Error {
     let msg = format!("ConditionalPipeline: transformer '{label}' failed during {phase}: {e}");
-    match e {
-        Error::NotFitted(_) => Error::NotFitted(msg),
-        Error::InvalidInput(_) => Error::InvalidInput(msg),
-        Error::Computation(_) => Error::Computation(msg),
-    }
+    relabel(&e, msg)
 }
 
 /// Columns routed to each transformer, resolved once at `fit`.
@@ -314,10 +312,7 @@ impl ConditionalPipeline {
             Error::InvalidInput(format!(
                 "ConditionalPipeline.fit: failed to select columns {columns:?} for transformer \
                  '{label}'. Available columns: {:?}. {e}",
-                x.get_column_names()
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
+                available_columns(x)
             ))
         })?;
         transformer
@@ -339,10 +334,7 @@ impl ConditionalPipeline {
                 "ConditionalPipeline.transform: transformer '{label}' was fitted on columns \
                  {columns:?}, but they are not all present in the input. Available columns: \
                  {:?}. {e}",
-                x.get_column_names()
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
+                available_columns(x)
             ))
         })?;
         let out = run(transformer, subset).map_err(|e| wrap_error(e, label, "transform"))?;
@@ -486,35 +478,19 @@ impl ConditionalPipeline {
             ));
         }
 
-        // Stacking is the first point where all outgoing names are known, so the
-        // collision check has to happen here: `hstack` would silently replace an
-        // earlier column and name neither source. Input columns cannot collide,
-        // because each one is routed to exactly one rule; only names a
-        // transformer *generates* can clash.
-        let mut owner: HashMap<&str, &str> = HashMap::new();
-        for (label, part) in &parts {
-            for name in part.get_column_names() {
-                if let Some(prev) = owner.insert(name.as_str(), label.as_str()) {
-                    return Err(Error::InvalidInput(format!(
-                        "ConditionalPipeline: column '{}' is produced by more than one output \
-                         source ({prev} and {label}). Rename one of the transformers' output \
-                         columns.",
-                        name
-                    )));
-                }
-            }
-        }
-
-        let (_, mut result) = parts.remove(0);
-        for (_, other) in parts {
-            let cols = other.columns().to_vec();
-            result = result.hstack(&cols).map_err(|e| {
-                Error::Computation(format!(
-                    "ConditionalPipeline: failed to stack the routed columns: {e}"
-                ))
-            })?;
-        }
-        Ok(result)
+        // Input columns cannot collide, because each one is routed to exactly
+        // one rule; only names a transformer *generates* can clash.
+        stack_parts(
+            parts,
+            |name, prev, label| {
+                format!(
+                    "ConditionalPipeline: column '{name}' is produced by more than one output \
+                     source ({prev} and {label}). Rename one of the transformers' output \
+                     columns."
+                )
+            },
+            "ConditionalPipeline: failed to stack the routed columns",
+        )
     }
 }
 
@@ -597,88 +573,11 @@ impl FeatureNamesOut for ConditionalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::test_steps::{ColumnDropper, Passthrough, RowDropper};
     use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::encoder::OneHotEncoder;
     use crate::preprocessing::feature_hasher::FeatureHasher;
     use crate::preprocessing::scaler::StandardScaler;
-
-    /// These test-only transformers have no output plan of their own; their
-    /// identity plan is enough for the pipeline validation tests.
-    macro_rules! identity_feature_names {
-        ($($t:ty),* $(,)?) => {
-            $(impl crate::traits::FeatureNamesOut for $t {
-                fn feature_names_out(
-                    &self,
-                    input_columns: &[String],
-                ) -> crate::traits::Result<Vec<String>> {
-                    Ok(input_columns.to_vec())
-                }
-            })*
-        };
-    }
-    identity_feature_names!(Passthrough, RowDropper);
-    impl crate::traits::FeatureNamesOut for ColumnDropper {
-        fn feature_names_out(
-            &self,
-            _input_columns: &[String],
-        ) -> crate::traits::Result<Vec<String>> {
-            Ok(Vec::new())
-        }
-    }
-
-    /// Test-only transformer that drops every column but keeps the row count.
-    struct ColumnDropper;
-
-    impl Fit<DataFrame> for ColumnDropper {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for ColumnDropper {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            let none: Vec<&str> = Vec::new();
-            x.select(none)
-                .map_err(|e| Error::Computation(e.to_string()))
-        }
-    }
-
-    /// Test-only transformer that passes its input through unchanged, for rules
-    /// whose dtype no transformer in the crate accepts (e.g. `Int64`).
-    struct Passthrough;
-
-    impl Fit<DataFrame> for Passthrough {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for Passthrough {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            Ok(x)
-        }
-    }
-
-    /// Test-only transformer that keeps only the first row.
-    struct RowDropper;
-
-    impl Fit<DataFrame> for RowDropper {
-        type Output = ();
-        fn fit(&mut self, _x: DataFrame) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transform<DataFrame> for RowDropper {
-        type Output = DataFrame;
-        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-            Ok(x.head(Some(1)))
-        }
-    }
 
     fn f64_col(name: &str, vals: &[f64]) -> Column {
         Column::from(Series::new(name.into(), vals))

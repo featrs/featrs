@@ -72,6 +72,32 @@ impl MissingIndicator {
             all_columns: true,
         }
     }
+
+    /// The columns that get an indicator, in output order, or `None` before
+    /// `fit`.
+    pub fn columns(&self) -> Option<&[String]> {
+        self.fitted.then_some(self.columns.as_slice())
+    }
+}
+
+impl MissingIndicator {
+    /// Reject an indicator name that an input column, or another indicator,
+    /// already has; `op` names the calling method.
+    fn check_collisions(&self, x: &DataFrame, op: &str) -> Result<()> {
+        let mut seen: HashSet<String> =
+            x.get_column_names().iter().map(|s| s.to_string()).collect();
+        for col in &self.columns {
+            let ind_name = format!("{col}_missing");
+            if !seen.insert(ind_name.clone()) {
+                return Err(Error::InvalidInput(format!(
+                    "MissingIndicator.{op}: generated column '{ind_name}' collides with an \
+                     existing input column or another generated column. Rename the \
+                     conflicting column."
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Fit<DataFrame> for MissingIndicator {
@@ -101,18 +127,7 @@ impl Fit<DataFrame> for MissingIndicator {
             }
         }
 
-        let mut seen: HashSet<String> =
-            x.get_column_names().iter().map(|s| s.to_string()).collect();
-        for col in &self.columns {
-            let ind_name = format!("{col}_missing");
-            if !seen.insert(ind_name.clone()) {
-                return Err(Error::InvalidInput(format!(
-                    "MissingIndicator.fit: generated column '{ind_name}' collides with an \
-                     existing input column or another generated column. Rename the \
-                     conflicting column."
-                )));
-            }
-        }
+        self.check_collisions(&x, "fit")?;
 
         self.fitted = true;
         Ok(())
@@ -128,21 +143,7 @@ impl Transform<DataFrame> for MissingIndicator {
         }
         let mut out = x;
 
-        let mut seen: HashSet<String> = out
-            .get_column_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for col in &self.columns {
-            let ind_name = format!("{col}_missing");
-            if !seen.insert(ind_name.clone()) {
-                return Err(Error::InvalidInput(format!(
-                    "MissingIndicator.transform: generated column '{ind_name}' collides with an \
-                     existing input column or another generated column. Rename the \
-                     conflicting column."
-                )));
-            }
-        }
+        self.check_collisions(&out, "transform")?;
 
         for col in &self.columns {
             let s = out
@@ -201,6 +202,17 @@ impl FeatureNamesOut for MissingIndicator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_indicator_reports_the_columns_it_marks() {
+        let a = Column::from(Series::new("a".into(), &[Some(1.0f64), None]));
+        let b = Column::from(Series::new("b".into(), &[Some(1.0f64), Some(2.0)]));
+        let df = DataFrame::new(2, vec![a, b]).unwrap();
+        let mut ind = MissingIndicator::all();
+        assert!(ind.columns().is_none());
+        ind.fit(df).unwrap();
+        assert_eq!(ind.columns().unwrap(), ["a", "b"]);
+    }
 
     #[test]
     fn test_missing_indicator_schema_stability() {

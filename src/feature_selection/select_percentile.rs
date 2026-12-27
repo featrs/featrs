@@ -6,7 +6,7 @@
 
 use crate::feature_selection::select_kbest::{FClassif, ScoreFunction};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::subset_names;
+use crate::traits::output_names::{fitted_state_by, subset_names};
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use polars::prelude::*;
 
@@ -114,20 +114,7 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
         self.reset_fit();
 
-        if x.width() == 0 {
-            return Err(Error::InvalidInput(
-                "SelectPercentile.fit received a DataFrame with 0 columns. \
-                 Provide at least one column."
-                    .into(),
-            ));
-        }
-        if x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "SelectPercentile.fit received a DataFrame with 0 rows. \
-                 Provide at least one row."
-                    .into(),
-            ));
-        }
+        super::require_non_empty(&x, "SelectPercentile")?;
         if !(self.percentile > 0.0 && self.percentile <= 100.0) {
             // Also rejects NaN, for which both comparisons are false.
             return Err(Error::InvalidInput(format!(
@@ -135,20 +122,8 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
                 self.percentile
             )));
         }
-        if y.width() != 1 {
-            return Err(Error::InvalidInput(format!(
-                "SelectPercentile.fit: target must have exactly 1 column but got {} columns. \
-                 Select a single target column.",
-                y.width()
-            )));
-        }
-        if y.height() != x.height() {
-            return Err(Error::InvalidInput(format!(
-                "SelectPercentile.fit: feature rows ({}) and target rows ({}) don't match.",
-                x.height(),
-                y.height()
-            )));
-        }
+        super::require_single_target(&y, "SelectPercentile")?;
+        super::require_matching_rows(&x, &y, "SelectPercentile")?;
         let y_col = &y.columns()[0];
         let mut scores = self.score_fn.score(&x, y_col)?;
 
@@ -201,20 +176,13 @@ impl Transform<DataFrame> for SelectPercentile {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "SelectPercentile has not been fitted. \
-                 Call .fit(dataframe, target) before .transform()."
-                    .into(),
-            ));
-        }
-        let cols = self.selected_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "SelectPercentile has not been fitted. \
-                 Call .fit(dataframe, target) before .transform()."
-                    .into(),
-            )
-        })?;
+        let cols = fitted_state_by(
+            self.fitted,
+            self.selected_columns.as_ref(),
+            "SelectPercentile",
+            "fit(dataframe, target)",
+            "transform",
+        )?;
         if cols.is_empty() {
             return Err(Error::Computation(
                 "SelectPercentile: no columns were selected. \
@@ -222,9 +190,7 @@ impl Transform<DataFrame> for SelectPercentile {
                     .into(),
             ));
         }
-        let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
-        x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+        super::take_columns(&x, cols)
     }
 }
 
@@ -539,24 +505,6 @@ mod tests {
                 .contains("SelectPercentile.fit: feature rows (6) and target rows (4) don't match"),
             "unexpected error: {error}"
         );
-    }
-
-    #[test]
-    fn test_constant_feature_scores_zero_and_ranks_last() {
-        let konst = Column::from(Series::new("const".into(), &[5.0f64; 6]));
-        let med = Column::from(Series::new(
-            "med".into(),
-            &[0.0f64, 1.0, 2.0, 1.0, 2.0, 3.0],
-        ));
-        let features = DataFrame::new(6, vec![konst, med]).unwrap();
-        let mut sp = SelectPercentile::new().percentile(100.0);
-
-        sp.fit(features, make_target()).unwrap();
-
-        // A constant feature has zero F and always sinks below a feature with
-        // a positive score, whatever the input column order was.
-        assert_eq!(sp.scores().unwrap()[0].0, "med");
-        assert_eq!(sp.scores().unwrap()[1], ("const".to_string(), 0.0));
     }
 
     #[test]

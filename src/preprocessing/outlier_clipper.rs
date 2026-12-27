@@ -7,16 +7,16 @@
 //! [`Winsorizer`](crate::preprocessing::winsorizer::Winsorizer), which
 //! clips at fixed quantiles rather than at rule-derived fences.
 
+use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
+use crate::util::{replace_f64_column, require_f64_columns};
 use polars::prelude::*;
 
 use crate::preprocessing::scaler::percentile_sorted;
 use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
 use crate::streaming::partial_fit::{add_batch, require_started};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
 
 /// The rule used to derive per-column clipping bounds at [`fit`](Fit::fit).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -532,20 +532,12 @@ impl Transform<DataFrame> for OutlierClipper {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "OutlierClipper has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let bounds = self.bounds.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "OutlierClipper has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let bounds = fitted_state(
+            self.fitted,
+            self.bounds.as_ref(),
+            "OutlierClipper",
+            "transform",
+        )?;
 
         let mut out = x;
         for p in bounds {
@@ -723,48 +715,10 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_std_zscore_passes_through() {
-        // Constant column -> std = 0 -> bounds collapse onto the mean, which
-        // equals every value -> no-op clamp.
-        let mut c = OutlierClipper::new()
-            .columns(&["a"])
-            .method(ClipMethod::ZScore { k: 3.0 });
-        let df = df_with(&[3.0, 3.0, 3.0]);
-
-        c.fit(df.clone()).unwrap();
-        let result = c.transform(df).unwrap();
-
-        for v in col_values(&result, "a") {
-            assert_relative_eq!(v, 3.0, epsilon = 1e-12);
-        }
-    }
-
-    #[test]
-    fn constant_column_zscore_passes_through_on_separate_frame() {
+    fn constant_column_passes_through_on_separate_frame() {
         // Regression for issue #491: floating-point drift in the mean/std can
         // make a constant column look like it has tiny spread, so the
         // zero-spread guard must key off the training values themselves.
-        for n in [2, 3] {
-            let train = DataFrame::new(
-                n,
-                vec![Column::from(Series::new("x".into(), vec![0.1_f64; n]))],
-            )
-            .unwrap();
-            let test = DataFrame::new(
-                2,
-                vec![Column::from(Series::new("x".into(), &[0.0_f64, 1.0]))],
-            )
-            .unwrap();
-            let mut clipper = OutlierClipper::new().method(ClipMethod::ZScore { k: 3.0 });
-            clipper.fit(train).unwrap();
-            let out = clipper.transform(test).unwrap();
-            let x = out.column("x").unwrap().f64().unwrap();
-            assert_eq!([x.get(0), x.get(1)], [Some(0.0), Some(1.0)], "n = {n}");
-        }
-    }
-
-    #[test]
-    fn constant_column_other_methods_pass_through_on_separate_frame() {
         for method in [
             ClipMethod::IQR { k: 1.5 },
             ClipMethod::ZScore { k: 3.0 },

@@ -188,6 +188,39 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      # cargo only warns about this, and the release workflow then skips the
+      # publish. Checked when a PR changes the version, as main itself holds a
+      # published version from a release until the next one.
+      - name: Reject a version that is already published
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD: ${{ github.event.pull_request.head.repo.full_name }}:${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          version() { python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])'; }
+          # HEAD is the merge commit of the PR, so its first parent is the base.
+          base=$(git show HEAD^1:Cargo.toml | version)
+          current=$(version < Cargo.toml)
+          if [ "$current" = "$base" ]; then
+            echo "The version is still $base."
+            exit 0
+          fi
+          # milestone-release.yml publishes a version before it syncs it to main.
+          if [ "$HEAD" = "$GITHUB_REPOSITORY:release/v$current" ]; then
+            echo "This PR syncs the released version $current to main."
+            exit 0
+          fi
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H 'User-Agent: featrs-release-workflow (https://github.com/featrs/featrs)' \
+            "https://crates.io/api/v1/crates/featrs/$current")
+          case "$status" in
+            404) echo "$current is not on crates.io yet." ;;
+            200) echo "::error file=Cargo.toml::$current is already on crates.io; releasing it would publish nothing."; exit 1 ;;
+            *) echo "::error::crates.io answered $status for $current."; exit 1 ;;
+          esac
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

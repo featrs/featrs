@@ -1,5 +1,7 @@
 //! Quantile transformation: map each feature to a uniform or normal distribution
 //! by ranking values against a fitted quantile reference grid.
+use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
+use crate::util::{f64_column, replace_f64_column, require_f64_columns};
 use polars::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
 use std::cmp::Ordering;
@@ -10,11 +12,9 @@ use crate::streaming::online_stats::PerColumnOnlineStatistics;
 use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
-use crate::traits::output_names::{ensure_required_present, identity_names};
 #[cfg(feature = "quantiles")]
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
 
 /// The target distribution for [`QuantileTransformer`] output.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,6 +123,18 @@ impl QuantileTransformer {
         self.output_distribution = d;
         self
     }
+
+    /// The fitted quantiles of each transformed column, in fit order, or
+    /// `None` before `fit`. Every column has `min(n_quantiles, n_samples)`
+    /// ascending values, at evenly spaced ranks.
+    pub fn quantiles(&self) -> Option<Vec<(&str, &[f64])>> {
+        let refs = self.references.as_ref()?;
+        Some(
+            refs.iter()
+                .map(|r| (r.name.as_str(), r.references.as_slice()))
+                .collect(),
+        )
+    }
 }
 
 impl Default for QuantileTransformer {
@@ -158,21 +170,7 @@ impl Fit<DataFrame> for QuantileTransformer {
         let mut refs = Vec::with_capacity(col_names.len());
 
         for name in &col_names {
-            let s = x.column(name.as_str()).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "QuantileTransformer: column '{}' expected but not found. {}",
-                    name, e
-                ))
-            })?;
-
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "QuantileTransformer: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+            let ca = f64_column(&x, name, "QuantileTransformer", "fit")?;
 
             let mut vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
 
@@ -320,31 +318,17 @@ impl Transform<DataFrame> for QuantileTransformer {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<Self::Output> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "QuantileTransformer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-
-        let refs = self.references.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "QuantileTransformer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let refs = fitted_state(
+            self.fitted,
+            self.references.as_ref(),
+            "QuantileTransformer",
+            "transform",
+        )?;
 
         let mut out = x;
 
         let normal = match self.output_distribution {
-            OutputDistribution::Normal => Some(Normal::new(0.0, 1.0).map_err(|e| {
-                Error::Computation(format!(
-                    "QuantileTransformer: failed to create standard normal distribution. {}",
-                    e
-                ))
-            })?),
+            OutputDistribution::Normal => Some(Normal::standard()),
             OutputDistribution::Uniform => None,
         };
 
@@ -425,12 +409,7 @@ impl InverseTransform<DataFrame> for QuantileTransformer {
         })?;
 
         let normal = match self.output_distribution {
-            OutputDistribution::Normal => Some(Normal::new(0.0, 1.0).map_err(|e| {
-                Error::Computation(format!(
-                    "QuantileTransformer: failed to create standard normal distribution. {}",
-                    e
-                ))
-            })?),
+            OutputDistribution::Normal => Some(Normal::standard()),
             OutputDistribution::Uniform => None,
         };
 
@@ -600,6 +579,15 @@ mod tests {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0, 4.0, 5.0]));
         let b = Column::from(Series::new("b".into(), &[10.0f64, 20.0, 30.0, 40.0, 50.0]));
         DataFrame::new(5, vec![a, b]).unwrap()
+    }
+
+    #[test]
+    fn quantile_transformer_reports_its_fitted_quantiles() {
+        let mut qt = QuantileTransformer::new().n_quantiles(3);
+        assert!(qt.quantiles().is_none());
+        qt.fit(make_test_df()).unwrap();
+        let expected: [(&str, &[f64]); 2] = [("a", &[1.0, 3.0, 5.0]), ("b", &[10.0, 30.0, 50.0])];
+        assert_eq!(qt.quantiles().unwrap(), expected);
     }
 
     #[test]

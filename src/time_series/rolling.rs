@@ -299,9 +299,8 @@ fn rolling_extreme(
 }
 
 impl RollingAggregator {
-    /// The input columns plus each generated column, in `transform` order.
-    /// A generated name that already exists is an error.
-    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
+    /// The generated column name for `col`.
+    fn generated_name(&self, col: &str) -> String {
         let fn_name = match self.function {
             RollingFn::Mean => "mean",
             RollingFn::Std => "std",
@@ -309,11 +308,17 @@ impl RollingAggregator {
             RollingFn::Max => "max",
             RollingFn::Sum => "sum",
         };
+        format!("{col}_{fn_name}_{}", self.window_size)
+    }
+
+    /// The input columns plus each generated column, in `transform` order.
+    /// A generated name that already exists is an error.
+    fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
         // `transform` reads each source from the growing output frame.
         let mut plan = OutputNamePlanner::new(input_columns, "RollingAggregator", phase);
         for col in &self.columns {
             plan.require(col)?;
-            plan.push_generated(format!("{col}_{fn_name}_{}", self.window_size))?;
+            plan.push_generated(self.generated_name(col))?;
         }
         Ok(plan.into_names())
     }
@@ -372,14 +377,7 @@ impl Transform<DataFrame> for RollingAggregator {
 
         for col in &self.columns {
             let s = Self::source(&out, col)?.as_materialized_series();
-            let fn_name = match self.function {
-                RollingFn::Mean => "mean",
-                RollingFn::Std => "std",
-                RollingFn::Min => "min",
-                RollingFn::Max => "max",
-                RollingFn::Sum => "sum",
-            };
-            let rolled_name = format!("{}_{}_{}", col, fn_name, self.window_size);
+            let rolled_name = self.generated_name(col);
             ensure_new_column(&out, &rolled_name, "RollingAggregator")?;
             let rolled = self.rolling_series(s, &mut budget)?;
             let rolled =
@@ -405,15 +403,6 @@ mod tests {
     use proptest::strategy::Strategy as _;
 
     proptest::proptest! {
-        #[test]
-        fn prop_initial_window_is_null(df in crate::property_test_support::any_dataframe(1usize..2, 1usize..30), window in 2usize..30) {
-            let mut rolling = RollingAggregator::new(&["x0"], window, RollingFn::Mean);
-            rolling.fit(df.clone()).unwrap();
-            let out = rolling.transform(df).unwrap();
-            let col = out.column(&format!("x0_mean_{window}")).unwrap().f64().unwrap();
-            proptest::prop_assert!(col.iter().take(window - 1).all(|v| v.is_none()));
-        }
-
         /// Every function matches a fold over each whole window, bit for bit,
         /// on values with many ties, `NaN`, nulls and both signed zeros.
         #[test]

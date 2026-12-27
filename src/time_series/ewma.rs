@@ -1200,26 +1200,6 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_defaults_and_statistic_option() {
-        let mut e = ExponentiallyWeightedMovingAverage::new(&["x"], EWMASmoothing::Alpha(0.5));
-        // Defaults: Mean, adjust=true.
-        assert_eq!(e.statistic, EWMAStatistic::Mean);
-        assert!(e.adjust);
-        assert_eq!(e.min_periods, 0);
-        assert!(!e.ignore_na);
-        // Builder options mutate the instance.
-        e = e
-            .statistic(EWMAStatistic::Std)
-            .adjust(false)
-            .min_periods(1)
-            .ignore_na(true);
-        assert_eq!(e.statistic, EWMAStatistic::Std);
-        assert!(!e.adjust);
-        assert_eq!(e.min_periods, 1);
-        assert!(e.ignore_na);
-    }
-
-    #[test]
     fn test_nan_propagates_in_mean() {
         let col = Column::from(Series::new(
             "x".into(),

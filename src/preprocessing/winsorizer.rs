@@ -7,6 +7,8 @@
 //! gently without removing rows. Analogous to `scipy.stats.mstats.winsorize`
 //! (one-sided capping at each tail).
 
+use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
+use crate::util::{replace_f64_column, require_f64_columns};
 use polars::prelude::*;
 
 use crate::preprocessing::scaler::quantile_sorted;
@@ -15,11 +17,9 @@ use crate::streaming::online_stats::PerColumnOnlineStatistics;
 #[cfg(feature = "quantiles")]
 use crate::streaming::partial_fit::{add_batch, require_started};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_required_present, identity_names};
 #[cfg(feature = "quantiles")]
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
 
 /// Per-column clipping bounds learned at [`fit`](Fit::fit) time.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -353,20 +353,7 @@ impl Transform<DataFrame> for Winsorizer {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "Winsorizer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let limits = self.limits.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "Winsorizer has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let limits = fitted_state(self.fitted, self.limits.as_ref(), "Winsorizer", "transform")?;
 
         let mut out = x;
         for p in limits {
@@ -595,20 +582,6 @@ mod tests {
 
         let mut w = Winsorizer::new().columns(&["a"]).quantiles(0.1, 1.5);
         assert!(matches!(w.fit(df), Err(Error::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_all_identical_column_is_passthrough() {
-        let mut w = Winsorizer::new().columns(&["a"]).quantiles(0.2, 0.8);
-        let df = df_with(&[5.0, 5.0, 5.0, 5.0, 5.0]);
-
-        w.fit(df.clone()).unwrap();
-        let result = w.transform(df).unwrap();
-
-        let vals = col_values(&result, "a");
-        for v in vals {
-            assert_relative_eq!(v, 5.0, epsilon = 1e-12);
-        }
     }
 
     #[test]

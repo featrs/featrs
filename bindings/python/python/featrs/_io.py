@@ -147,7 +147,7 @@ def _numeric_object_target(values: npt.NDArray[Any]) -> pl.Series | None:
     return pl.Series("target", out, dtype=pl.Float64)
 
 
-def _from_array(X: Any, names: Sequence[str] | None, dtype: ArrayDtype) -> pl.DataFrame:
+def _from_array(X: Any, dtype: ArrayDtype) -> pl.DataFrame:
     arr = np.asarray(X)
     if arr.ndim == 1:
         raise InvalidInputError(
@@ -159,10 +159,7 @@ def _from_array(X: Any, names: Sequence[str] | None, dtype: ArrayDtype) -> pl.Da
         raise InvalidInputError(f"Expected a 2D array, got an array with {arr.ndim} dimensions.")
     if arr.dtype.kind == "c":
         raise InvalidInputError("Complex data not supported.")
-    n_cols = arr.shape[1]
-    cols = list(names) if names is not None else array_names(n_cols)
-    if len(cols) != n_cols:
-        raise InvalidInputError(f"X has {n_cols} features, but {len(cols)} names were given.")
+    cols = array_names(arr.shape[1])
     numeric = arr.dtype.kind in "biuf"
     if dtype == "string" or (dtype == "infer" and not numeric):
         return pl.DataFrame([_string_column(c, arr[:, j]) for j, c in enumerate(cols)])
@@ -207,24 +204,12 @@ def _columns_major(arr: npt.NDArray[Any]) -> npt.NDArray[np.float64]:
     return out
 
 
-def to_polars(
-    X: Any,
-    *,
-    array_dtype: ArrayDtype = "infer",
-    names: Sequence[str] | None = None,
-) -> tuple[pl.DataFrame, Container]:
-    """Convert ``X`` to a Polars frame.
-
-    ``names`` renames the columns positionally (used when a transformer fitted
-    on one kind of input receives another kind).
-    """
+def to_polars(X: Any, *, array_dtype: ArrayDtype = "infer") -> tuple[pl.DataFrame, Container]:
+    """Convert ``X`` to a Polars frame."""
     if isinstance(X, pl.LazyFrame):
         X = X.collect()
     if isinstance(X, pl.DataFrame):
-        df = X
-        if names is not None:
-            df = df.rename(dict(zip(df.columns, names, strict=True)))
-        return df, Container("polars", named=names is None)
+        return X, Container("polars", named=True)
     if isinstance(X, pl.Series):
         raise InvalidInputError(
             "Expected a 2D DataFrame, got a polars Series. Use series.to_frame()."
@@ -232,30 +217,24 @@ def to_polars(
     if _is_pandas_frame(X):
         if not all(isinstance(c, str) for c in X.columns):
             # Non-string labels (e.g. RangeIndex columns) carry no names.
-            cols = names if names is not None else array_names(X.shape[1])
-            frame = X.set_axis(list(cols), axis=1)
+            frame = X.set_axis(array_names(X.shape[1]), axis=1)
             df = _nan_to_null(pl.from_pandas(frame, nan_to_null=True))
             return df, Container("pandas", named=False, index=X.index)
         df = _nan_to_null(pl.from_pandas(X, nan_to_null=True))
-        if names is not None:
-            df = df.rename(dict(zip(df.columns, names, strict=True)))
-        return df, Container("pandas", named=names is None, index=X.index)
+        return df, Container("pandas", named=True, index=X.index)
     if _is_pandas_series(X):
         raise InvalidInputError(
             "Expected a 2D DataFrame, got a pandas Series. Use series.to_frame()."
         )
     if hasattr(X, "__arrow_c_stream__") and not isinstance(X, np.ndarray):
         # pyarrow tables and other Arrow producers.
-        frame = pl.DataFrame(X)
-        if names is not None:
-            frame = frame.rename(dict(zip(frame.columns, names, strict=True)))
-        return frame, Container("polars", named=names is None)
+        return pl.DataFrame(X), Container("polars", named=True)
     if hasattr(X, "toarray") or type(X).__module__.startswith("scipy.sparse"):
         raise InvalidInputError(
             "Sparse input is not supported; featrs operates on dense columns. "
             "Convert with X.toarray()."
         )
-    return _from_array(X, names, array_dtype), Container("numpy", named=False)
+    return _from_array(X, array_dtype), Container("numpy", named=False)
 
 
 def target_to_polars(y: Any, n_rows: int) -> pl.DataFrame:

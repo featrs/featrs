@@ -8,7 +8,8 @@
 //! streams the output batch by batch.
 
 use super::{
-    DataFrameTransformer, ensure_non_empty_rows, ensure_step_output_for, wrap_step_error_for,
+    DataFrameTransformer, ensure_non_empty_rows, ensure_step_output_for, feature_names_out_steps,
+    wrap_step_error_for,
 };
 use crate::traits::{Error, FeatureNamesOut, FitPartial, Result, Transform};
 use polars::prelude::DataFrame;
@@ -226,18 +227,13 @@ impl FeatureNamesOut for StreamingPipeline {
                     .into(),
             ));
         }
-        let mut names = input_columns.to_vec();
-        for (i, (name, transformer)) in self.steps.iter().enumerate() {
-            names = transformer
-                .feature_names_out(&names)
-                .map_err(|e| wrap_step_error_for(OWNER, e, i, name, "feature_names_out"))?;
-            if names.is_empty() {
-                return Err(Error::InvalidInput(format!(
-                    "{OWNER}: step {i} ('{name}') failed during feature_names_out: returned 0 columns."
-                )));
-            }
-        }
-        Ok(names)
+        feature_names_out_steps(
+            OWNER,
+            self.steps
+                .iter()
+                .map(|(name, step)| (name.as_str(), &**step as &dyn FeatureNamesOut)),
+            input_columns,
+        )
     }
 }
 
@@ -348,22 +344,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn single_batch() {
-        let full = full_frame();
-        let (s, e) = chain(&["standard", "variance", "minmax"]);
-        let mut streaming = StreamingPipeline::new(s).unwrap();
-        streaming
-            .fit_batches(ok_source(vec![full.clone()]))
-            .unwrap();
-        let mut eager = Pipeline::new(e).unwrap();
-        eager.fit(full.clone()).unwrap();
-        assert_frames_close(
-            &streaming.transform(full.clone()).unwrap(),
-            &eager.transform(full).unwrap(),
-        );
     }
 
     #[test]

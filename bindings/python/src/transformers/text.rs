@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 
 use crate::errors::invalid_param;
 use crate::native::native_transformer;
-use crate::params::{choice, finite};
+use crate::params::{budget, choice, finite};
 use crate::transformers::encoding::{message, probe_frame};
 
 /// The vocabulary settings every vectorizer shares, validated up front so an
@@ -37,14 +37,6 @@ fn check_vocabulary(
         )));
     }
     Ok(())
-}
-
-/// Require a budget of at least one.
-fn budget(param: &str, value: usize) -> PyResult<usize> {
-    if value == 0 {
-        return Err(invalid_param(format!("{param} must be >= 1, got 0")));
-    }
-    Ok(value)
 }
 
 /// Parse `token_pattern` into a tokenizer, rejecting an invalid regex.
@@ -128,6 +120,11 @@ native_transformer! {
             }
             Ok(v)
         }
+
+        /// The learned terms in output order, or `None` before fit.
+        fn vocabulary(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.vocabulary().map(<[String]>::to_vec))
+        }
     }
 }
 
@@ -184,6 +181,11 @@ native_transformer! {
                 v = v.max_ngram_work(budget("max_ngram_work", n)?);
             }
             Ok(v)
+        }
+
+        /// The learned terms in output order, or `None` before fit.
+        fn vocabulary(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.vocabulary().map(<[String]>::to_vec))
         }
     }
 }
@@ -270,6 +272,16 @@ native_transformer! {
                 v = v.max_ngram_work(budget("max_ngram_work", n)?);
             }
             Ok(v)
+        }
+
+        /// The learned terms in output order, or `None` before fit.
+        fn vocabulary(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.vocabulary().map(<[String]>::to_vec))
+        }
+
+        /// The inverse document frequency of each term, or `None` before fit.
+        fn idf(&self, py: Python<'_>) -> PyResult<Option<Vec<f64>>> {
+            crate::native::with(py, &self.inner, |t| t.idf().map(<[f64]>::to_vec))
         }
     }
 }

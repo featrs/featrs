@@ -15,8 +15,9 @@ pickling. scikit-learn is imported lazily, only by ``__sklearn_tags__``.
 from __future__ import annotations
 
 import inspect
+import re
 import sys
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import polars as pl
@@ -36,6 +37,7 @@ from ._io import (
 from .exceptions import InvalidInputError, InvalidParameterError, NotFittedError, SerializationError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Self
 
     import numpy.typing as npt
@@ -45,6 +47,8 @@ if TYPE_CHECKING:
 __all__ = ["FeatrsTransformer", "InverseTransformMixin", "SupervisedMixin"]
 
 _STATE_VERSION = 1
+# A column name of array input (x0, x1, ...) inside an output name.
+_ARRAY_NAME = re.compile(r"x\d+")
 _OUTPUTS: dict[str | None, OutputKind | None] = {
     None: None,
     "default": None,
@@ -52,6 +56,16 @@ _OUTPUTS: dict[str | None, OutputKind | None] = {
     "pandas": "pandas",
     "numpy": "numpy",
 }
+
+
+def column_list(columns: Sequence[str] | None) -> list[str] | None:
+    """The names in a ``columns`` parameter; ``None`` stays ``None``."""
+    if columns is None:
+        return None
+    if isinstance(columns, str):
+        # A bare string is a sequence of characters; name it as one column.
+        return [columns]
+    return [str(c) for c in columns]
 
 
 class FeatrsTransformer:
@@ -79,6 +93,9 @@ class FeatrsTransformer:
     #: Whether each output row depends only on the matching input row.
     #: False for time-series transformers (lags, rolling windows, ...).
     _row_independent: ClassVar[bool] = True
+    #: Which column names an output name holds: only the first word that is
+    #: one (the rest can be a learned category), all of them, or none (terms).
+    _columns_in_names: ClassVar[Literal["first", "all", "none"]] = "first"
     #: Why fitted state cannot be pickled, for classes whose native
     #: ``SERIALIZABLE`` is false.
     _unpicklable_reason: ClassVar[str] = "featrs cannot serialize its fitted state"
@@ -196,21 +213,17 @@ class FeatrsTransformer:
         df, container = self._to_polars(X)
         fitted_named = "feature_names_in_" in self.__dict__
         cls = type(self).__name__
-        if container.named and not fitted_named:
+        if not (container.named and fitted_named):
             if df.width != self.n_features_in_:
                 raise InvalidInputError(
                     f"X has {df.width} features, but {cls} is expecting "
                     f"{self.n_features_in_} features as input."
                 )
-            warn_feature_names(f"X has feature names, but {cls} was fitted without feature names")
-            df = df.rename(dict(zip(df.columns, self._input_names, strict=True)))
-        elif not container.named:
-            if df.width != self.n_features_in_:
-                raise InvalidInputError(
-                    f"X has {df.width} features, but {cls} is expecting "
-                    f"{self.n_features_in_} features as input."
+            if container.named:
+                warn_feature_names(
+                    f"X has feature names, but {cls} was fitted without feature names"
                 )
-            if fitted_named:
+            elif fitted_named:
                 warn_feature_names(
                     f"X does not have valid feature names, but {cls} was fitted with feature names"
                 )
@@ -306,8 +319,14 @@ class FeatrsTransformer:
             if fitted is None and names != array_names(self.n_features_in_):
                 # Array-fitted transformers know their columns as x0, x1, ...
                 out = core.feature_names_out(array_names(self.n_features_in_))
-                mapping = dict(zip(array_names(self.n_features_in_), names, strict=True))
-                return np.asarray([mapping.get(n, n) for n in out], dtype=object)
+                if self._columns_in_names != "none":
+                    mapping = dict(zip(array_names(self.n_features_in_), names, strict=True))
+                    count = 1 if self._columns_in_names == "first" else 0  # 0: no limit
+                    out = [
+                        _ARRAY_NAME.sub(lambda m: mapping.get(m[0], m[0]), n, count=count)
+                        for n in out
+                    ]
+                return np.asarray(out, dtype=object)
         return np.asarray(core.feature_names_out(names), dtype=object)
 
     def set_output(self, *, transform: str | None = None) -> Self:
@@ -396,6 +415,15 @@ class SupervisedMixin:
 
     _supervised: ClassVar[bool] = True
 
+    def _fit_input(self: Any, X: Any, y: Any) -> tuple[pl.DataFrame, pl.DataFrame, Container]:
+        """The training frame, the target frame and the container of ``X``."""
+        if y is None:
+            raise InvalidInputError(
+                f"{type(self).__name__} requires y to be passed, but the target y is None."
+            )
+        df, container = self._input(X, reset=True)
+        return df, target_to_polars(y, df.height), container
+
     def fit(self: Any, X: Any, y: Any = None) -> Any:
         """Fit the transformer on ``X`` and the target ``y``.
 
@@ -410,12 +438,7 @@ class SupervisedMixin:
         -------
         self
         """
-        if y is None:
-            raise InvalidInputError(
-                f"{type(self).__name__} requires y to be passed, but the target y is None."
-            )
-        df, _ = self._input(X, reset=True)
-        target = target_to_polars(y, df.height)
+        df, target, _ = self._fit_input(X, y)
         native = self._make_native()
         native.fit(df, target)
         self._core = native
@@ -423,12 +446,7 @@ class SupervisedMixin:
 
     def fit_transform(self: Any, X: Any, y: Any = None) -> Any:
         """Fit on ``X`` and ``y``, then transform ``X``, in one native call."""
-        if y is None:
-            raise InvalidInputError(
-                f"{type(self).__name__} requires y to be passed, but the target y is None."
-            )
-        df, container = self._input(X, reset=True)
-        target = target_to_polars(y, df.height)
+        df, target, container = self._fit_input(X, y)
         native = self._make_native()
         out = native.fit_transform(df, target)
         self._core = native

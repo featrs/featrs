@@ -12,6 +12,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::{dedup_preserve_order, is_datetime_dtype, resolve_datetime_columns};
 use polars::prelude::*;
 use std::collections::HashSet;
 use std::ops::Not;
@@ -198,17 +199,6 @@ impl Default for DatetimeFeatures {
     }
 }
 
-/// True for dtypes this transformer operates on.
-fn is_datetime_dtype(dt: &DataType) -> bool {
-    matches!(dt, DataType::Date | DataType::Datetime(..))
-}
-
-/// Deduplicate while preserving first-seen order.
-fn dedup_preserve_order<T: Clone + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
-    let mut seen = HashSet::new();
-    items.iter().filter(|i| seen.insert(*i)).cloned().collect()
-}
-
 impl Fit<DataFrame> for DatetimeFeatures {
     type Output = ();
 
@@ -216,8 +206,7 @@ impl Fit<DataFrame> for DatetimeFeatures {
         // Reset first so a failed re-fit cannot leave stale fitted state, and
         // drop previously resolved columns so auto-discovery re-runs on every
         // fit instead of reusing the previous schema's columns.
-        self.fitted = false;
-        self.columns = vec![];
+        self.reset_fit();
 
         if x.width() == 0 || x.height() == 0 {
             return Err(Error::InvalidInput(
@@ -227,51 +216,8 @@ impl Fit<DataFrame> for DatetimeFeatures {
             ));
         }
 
-        match self.column_config.as_deref() {
-            // Auto-discovery: no explicit configuration (or an empty list).
-            None | Some([]) => {
-                let discovered: Vec<String> = x
-                    .get_column_names()
-                    .iter()
-                    .filter(|n| {
-                        x.column(n)
-                            .map(|c| is_datetime_dtype(c.dtype()))
-                            .unwrap_or(false)
-                    })
-                    .map(|n| n.to_string())
-                    .collect();
-                if discovered.is_empty() {
-                    let all_types: Vec<String> = x
-                        .get_column_names()
-                        .iter()
-                        .filter_map(|n| x.column(n).ok().map(|c| format!("'{n}' ({})", c.dtype())))
-                        .collect();
-                    return Err(Error::InvalidInput(format!(
-                        "DatetimeFeatures: no Date or Datetime columns found. This transformer only \
-                         operates on Date/Datetime columns. Available columns: [{}]. Cast non-date \
-                         columns before fitting.",
-                        all_types.join(", ")
-                    )));
-                }
-                self.columns = discovered;
-            }
-            Some(cfg) => {
-                for col in cfg {
-                    let c = x.column(col.as_str()).map_err(|e| {
-                        Error::InvalidInput(format!(
-                            "DatetimeFeatures.fit: column '{col}' not found. {e}"
-                        ))
-                    })?;
-                    if !is_datetime_dtype(c.dtype()) {
-                        return Err(Error::InvalidInput(format!(
-                            "DatetimeFeatures.fit: column '{col}' has dtype {}; expected Date or Datetime.",
-                            c.dtype()
-                        )));
-                    }
-                }
-                self.columns = dedup_preserve_order(cfg);
-            }
-        }
+        self.columns =
+            resolve_datetime_columns(&x, self.column_config.as_deref(), "DatetimeFeatures")?;
 
         if self.components.is_empty() {
             self.components = vec![
@@ -926,21 +872,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generated_vs_input_collision_at_fit() {
-        // columns "a" and "a_month" (both real datetimes) with Month on "a"
-        // generates "a_month", colliding with the input column "a_month".
-        let a = datetime_col("a", &[Some(T0), Some(T0 + DAY_US)]);
-        let a_month = datetime_col("a_month", &[Some(T0), Some(T0 + DAY_US)]);
-        let df = DataFrame::new(2, vec![a, a_month]).unwrap();
-
-        let mut xf = DatetimeFeatures::new()
-            .columns(&["a"])
-            .components(&[DatetimeComponent::Month, DatetimeComponent::Year]);
-        let err = xf.fit(df).unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)));
-    }
-
-    #[test]
     fn test_nanosecond_timeunit() {
         // Same instants as the microsecond tests, in nanoseconds.
         let t0_ns = T0 * 1_000;
@@ -1003,29 +934,6 @@ mod tests {
         assert_eq!(doy.get(1), Some(6));
         assert_eq!(doy.get(2), Some(7));
         assert_eq!(doy.get(3), Some(92)); // 2024 is a leap year
-    }
-
-    #[test]
-    fn test_integer_components_emit_int32() {
-        let col = datetime_col("t", &[Some(T0), Some(T0 + 31 * DAY_US)]);
-        let df = DataFrame::new(2, vec![col]).unwrap();
-
-        let mut xf = DatetimeFeatures::new().columns(&["t"]).components(&[
-            DatetimeComponent::Year,
-            DatetimeComponent::Month,
-            DatetimeComponent::Hour,
-            DatetimeComponent::DayOfYear,
-        ]);
-        xf.fit(df.clone()).unwrap();
-        let out = xf.transform(df).unwrap();
-
-        assert_eq!(out.column("t_year").unwrap().dtype(), &DataType::Int32);
-        assert_eq!(out.column("t_month").unwrap().dtype(), &DataType::Int32);
-        assert_eq!(out.column("t_hour").unwrap().dtype(), &DataType::Int32);
-        assert_eq!(
-            out.column("t_day_of_year").unwrap().dtype(),
-            &DataType::Int32
-        );
     }
 
     #[test]

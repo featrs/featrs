@@ -20,7 +20,6 @@ on:
       - "src/**"
       - "bindings/**"
       - "Cargo.toml"
-      - "Cargo.lock"
       - ".github/workflows/python.yml"
   workflow_dispatch:
   workflow_call:

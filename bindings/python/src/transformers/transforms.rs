@@ -75,6 +75,9 @@ native_transformer! {
     }
 }
 
+/// `(column, quantiles)` pairs of a fitted `QuantileTransformer`.
+type Quantiles = Vec<(String, Vec<f64>)>;
+
 native_transformer! {
     /// Native `featrs::PowerTransformer`.
     class PowerTransformer(featrs::PowerTransformer) {
@@ -89,6 +92,14 @@ native_transformer! {
                 &[("yeo-johnson", PowerMethod::YeoJohnson), ("box-cox", PowerMethod::BoxCox)],
             )?;
             Ok(featrs::PowerTransformer::new().method(method).standardize(standardize))
+        }
+
+        /// `(column, lambda)` pairs, or `None` before fit.
+        fn lambdas(&self, py: Python<'_>) -> PyResult<Option<Vec<(String, f64)>>> {
+            crate::native::with(py, &self.inner, |t| {
+                t.lambdas()
+                    .map(|v| v.into_iter().map(|(n, x)| (n.to_owned(), x)).collect())
+            })
         }
     }
 }
@@ -112,6 +123,14 @@ native_transformer! {
             Ok(featrs::QuantileTransformer::new()
                 .n_quantiles(n_quantiles)
                 .output_distribution(dist))
+        }
+
+        /// `(column, quantiles)` pairs, or `None` before fit.
+        fn quantiles(&self, py: Python<'_>) -> PyResult<Option<Quantiles>> {
+            crate::native::with(py, &self.inner, |t| {
+                t.quantiles()
+                    .map(|v| v.into_iter().map(|(n, q)| (n.to_owned(), q.to_vec())).collect())
+            })
         }
     }
 }

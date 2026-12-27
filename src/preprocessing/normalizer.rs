@@ -328,25 +328,17 @@ impl Transform<DataFrame> for Normalizer {
 
         let n_cols = x.width();
         let n_rows = x.height();
-        let col_names: Vec<&str> = x.get_column_names().iter().map(|s| s.as_str()).collect();
-
         let mut inputs: Vec<&Float64Chunked> = Vec::with_capacity(n_cols);
-        for name in &col_names {
-            let s = x.column(name).map_err(|e| {
+        let mut col_names: Vec<&str> = Vec::with_capacity(n_cols);
+        for col in x.columns() {
+            col_names.push(col.name());
+            inputs.push(col.f64().map_err(|e| {
                 Error::InvalidInput(format!(
-                    "Normalizer.transform: column '{}' not found. {}",
-                    name, e
+                    "Normalizer.transform: column '{}' has dtype {}; expected Float64. {e}",
+                    col.name(),
+                    col.dtype()
                 ))
-            })?;
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "Normalizer.transform: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
-            inputs.push(ca);
+            })?);
         }
         // Two passes: every row's norm, then every column scaled by those
         // norms. Each value goes through the same arithmetic in either order,

@@ -7,9 +7,9 @@
 //! `mutual_info_regression` used with `SelectKBest`.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::subset_names;
+use crate::traits::output_names::{fitted_state_by, subset_names};
 use crate::traits::{Error, FitSupervised, Result, Transform};
-use crate::util::require_f64_columns;
+use crate::util::{f64_column, require_f64_columns};
 use polars::prelude::*;
 use statrs::function::gamma::digamma;
 use std::collections::HashMap;
@@ -222,20 +222,7 @@ impl FitSupervised<DataFrame, DataFrame> for MutualInformationSelector {
     fn fit(&mut self, x: DataFrame, y: DataFrame) -> Result<()> {
         self.reset_fit();
 
-        if x.width() == 0 {
-            return Err(Error::InvalidInput(
-                "MutualInformationSelector.fit received a DataFrame with 0 columns. \
-                 Provide at least one column."
-                    .into(),
-            ));
-        }
-        if x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "MutualInformationSelector.fit received a DataFrame with 0 rows. \
-                 Provide at least one row."
-                    .into(),
-            ));
-        }
+        super::require_non_empty(&x, "MutualInformationSelector")?;
         if self.k == 0 {
             return Err(Error::InvalidInput(
                 "MutualInformationSelector: k must be greater than 0, got 0. \n\
@@ -243,20 +230,8 @@ impl FitSupervised<DataFrame, DataFrame> for MutualInformationSelector {
                     .into(),
             ));
         }
-        if y.width() != 1 {
-            return Err(Error::InvalidInput(format!(
-                "MutualInformationSelector.fit: target must have exactly 1 column but got {} \
-                 columns. Select a single target column.",
-                y.width()
-            )));
-        }
-        if y.height() != x.height() {
-            return Err(Error::InvalidInput(format!(
-                "MutualInformationSelector.fit: feature rows ({}) and target rows ({}) don't match.",
-                x.height(),
-                y.height()
-            )));
-        }
+        super::require_single_target(&y, "MutualInformationSelector")?;
+        super::require_matching_rows(&x, &y, "MutualInformationSelector")?;
 
         let y_col = &y.columns()[0];
         let y_col = &match self.task {
@@ -277,18 +252,7 @@ impl FitSupervised<DataFrame, DataFrame> for MutualInformationSelector {
 
         let mut scores = Vec::with_capacity(columns.len());
         for name in columns {
-            let col = x.column(&name).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "MutualInformationSelector.fit: column '{name}' not found. {e}"
-                ))
-            })?;
-            let ca = col.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "MutualInformationSelector.fit: column '{name}' has dtype {}; \
-                     expected Float64. {e}",
-                    col.dtype()
-                ))
-            })?;
+            let ca = f64_column(&x, &name, "MutualInformationSelector", "fit")?;
 
             let pairs: Vec<(f64, f64)> = ca
                 .iter()
@@ -324,23 +288,14 @@ impl Transform<DataFrame> for MutualInformationSelector {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "MutualInformationSelector has not been fitted. \
-                 Call .fit(dataframe, target) before .transform()."
-                    .into(),
-            ));
-        }
-        let cols = self.selected_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "MutualInformationSelector has not been fitted. \
-                 Call .fit(dataframe, target) before .transform()."
-                    .into(),
-            )
-        })?;
-        let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
-        x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+        let cols = fitted_state_by(
+            self.fitted,
+            self.selected_columns.as_ref(),
+            "MutualInformationSelector",
+            "fit(dataframe, target)",
+            "transform",
+        )?;
+        super::take_columns(&x, cols)
     }
 }
 
@@ -745,7 +700,7 @@ mod tests {
     }
 
     /// A binary feature that repeats a binary target exactly, so the joint k-th
-    /// neighbour distances collapse to zero without the classification offset.
+    /// neighbour distances collapse to zero.
     fn tie_heavy_frames() -> (DataFrame, DataFrame) {
         let labels = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         let features = DataFrame::new(
@@ -899,14 +854,6 @@ mod tests {
             unrelated >= 0.0 && unrelated < 0.25 * score_of(&mi, "informative"),
             "unrelated feature scored {unrelated}"
         );
-    }
-
-    #[test]
-    fn test_constant_feature_scores_exactly_zero() {
-        let (features, target) = classification_features(N);
-        let mi = fitted(MutualInformationSelector::new(), features, target);
-
-        assert_eq!(score_of(&mi, "constant"), 0.0);
     }
 
     #[test]

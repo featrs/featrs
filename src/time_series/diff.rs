@@ -70,16 +70,20 @@ impl Difference {
 }
 
 impl Difference {
+    /// The generated column name for `col`.
+    fn generated_name(&self, col: &str) -> String {
+        let suffix = if self.pct_change { "pct" } else { "diff" };
+        format!("{col}_{suffix}_{}", self.period)
+    }
+
     /// The input columns plus each generated column, in `transform` order.
     /// A generated name that already exists is an error.
     fn output_names(&self, input_columns: &[String], phase: &str) -> Result<Vec<String>> {
-        let suffix = if self.pct_change { "pct" } else { "diff" };
         // `transform` reads each source from the growing output frame.
         let mut plan = OutputNamePlanner::new(input_columns, "Difference", phase);
         for col in &self.columns {
             plan.require(col)?;
-            let generated = format!("{col}_{suffix}_{}", self.period);
-            plan.push_generated(generated)?;
+            plan.push_generated(self.generated_name(col))?;
         }
         Ok(plan.into_names())
     }
@@ -143,8 +147,7 @@ impl Transform<DataFrame> for Difference {
             })?;
             let s = s.clone();
 
-            let suffix = if self.pct_change { "pct" } else { "diff" };
-            let col_name = format!("{}_{}_{}", col, suffix, self.period);
+            let col_name = self.generated_name(col);
             ensure_new_column(&out, &col_name, "Difference")?;
 
             let orig = s.f64().map_err(|_| {

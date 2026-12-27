@@ -11,7 +11,7 @@ use pyo3_polars::PyDataFrame;
 
 use crate::errors::{CallError, invalid_param};
 use crate::native::native_transformer;
-use crate::params::{choice, finite, strs};
+use crate::params::{budget, choice, finite, strs};
 
 const HANDLE_UNKNOWN: &[(&str, HandleUnknown)] = &[
     ("error", HandleUnknown::Error),
@@ -27,14 +27,6 @@ fn smoothing(param: &str, value: f64) -> PyResult<f64> {
     let value = finite(param, value)?;
     if value < 0.0 {
         return Err(invalid_param(format!("{param} must be >= 0, got {value}")));
-    }
-    Ok(value)
-}
-
-/// Require a cell budget of at least one cell.
-fn output_cells(value: usize) -> PyResult<usize> {
-    if value == 0 {
-        return Err(invalid_param("max_output_cells must be >= 1, got 0"));
     }
     Ok(value)
 }
@@ -56,6 +48,22 @@ pub(crate) fn message(error: featrs::Error) -> String {
     }
 }
 
+/// `(column, categories)` pairs of a fitted encoder.
+type Categories = Vec<(String, Vec<String>)>;
+
+/// Own the strings of the pairs, for the fitted-attribute getters.
+fn owned(pairs: Option<Vec<(&str, Vec<&str>)>>) -> Option<Categories> {
+    pairs.map(|v| {
+        v.into_iter()
+            .map(|(n, cats)| (n.to_owned(), strings(&cats)))
+            .collect()
+    })
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|s| (*s).to_owned()).collect()
+}
+
 native_transformer! {
     /// Native `featrs::OneHotEncoder`.
     class OneHotEncoder(featrs::OneHotEncoder) {
@@ -72,9 +80,14 @@ native_transformer! {
                 .drop_first(drop_first)
                 .handle_unknown(self::handle_unknown(&handle_unknown)?);
             if let Some(n) = max_output_cells {
-                enc = enc.max_output_cells(output_cells(n)?);
+                enc = enc.max_output_cells(budget("max_output_cells", n)?);
             }
             Ok(enc)
+        }
+
+        /// `(column, categories)` pairs, or `None` before fit.
+        fn categories(&self, py: Python<'_>) -> PyResult<Option<Categories>> {
+            crate::native::with(py, &self.inner, |t| owned(t.categories()))
         }
     }
 }
@@ -89,6 +102,11 @@ native_transformer! {
         fn new(handle_unknown: String) -> PyResult<featrs::LabelEncoder> {
             Ok(featrs::LabelEncoder::new().handle_unknown(self::handle_unknown(&handle_unknown)?))
         }
+
+        /// The classes in code order, or `None` before fit.
+        fn classes(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+            crate::native::with(py, &self.inner, |t| t.classes().map(<[String]>::to_vec))
+        }
     }
 }
 
@@ -101,6 +119,11 @@ native_transformer! {
         #[pyo3(signature = (handle_unknown = "error".to_owned()))]
         fn new(handle_unknown: String) -> PyResult<featrs::OrdinalEncoder> {
             Ok(featrs::OrdinalEncoder::new().handle_unknown(self::handle_unknown(&handle_unknown)?))
+        }
+
+        /// `(column, categories)` pairs, or `None` before fit.
+        fn categories(&self, py: Python<'_>) -> PyResult<Option<Categories>> {
+            crate::native::with(py, &self.inner, |t| owned(t.categories()))
         }
     }
 }
@@ -196,7 +219,7 @@ native_transformer! {
             let mut hasher =
                 featrs::FeatureHasher::new(&strs(&columns), n_features).field_aware(field_aware);
             if let Some(n) = max_output_cells {
-                hasher = hasher.max_output_cells(output_cells(n)?);
+                hasher = hasher.max_output_cells(budget("max_output_cells", n)?);
             }
             Ok(hasher)
         }

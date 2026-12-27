@@ -15,7 +15,7 @@ __all__ = ["MaxAbsScaler", "MinMaxScaler", "RobustScaler", "StandardScaler"]
 def _by_input(est: Any, pairs: list[tuple[str, float]]) -> npt.NDArray[np.float64]:
     """Fitted ``(column, value)`` pairs as an array in input order.
 
-    Columns the scaler does not scale (not ``Float64``) are ``nan``.
+    Columns without a fitted value (such as non-``Float64`` ones) are ``nan``.
     """
     by_name = dict(pairs)
     return np.array([by_name.get(n, np.nan) for n in est._input_names], dtype=np.float64)
@@ -224,9 +224,6 @@ class MaxAbsScaler(InverseTransformMixin, FeatrsTransformer):
     """
 
     _native_name = "MaxAbsScaler"
-
-    def __init__(self) -> None:
-        pass
 
     @property
     def max_abs_(self) -> npt.NDArray[np.float64]:

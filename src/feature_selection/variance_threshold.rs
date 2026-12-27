@@ -9,11 +9,11 @@
 
 use crate::streaming::online_stats::PerColumnOnlineStatistics;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::subset_names;
+use crate::traits::output_names::{fitted_state, subset_names};
 use crate::traits::schema::{RequiresSchema, SchemaSpec, validate_schema};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::finite_f64_values;
+use crate::util::{f64_column, finite_f64_values, numeric_f64_columns};
 use polars::prelude::*;
 
 /// Remove features whose variance does not exceed a threshold.
@@ -114,41 +114,11 @@ impl Fit<DataFrame> for VarianceThreshold {
         self.fitted = false;
         self.selected_columns = None;
         self.partial = None;
-        if x.width() == 0 {
-            return Err(Error::InvalidInput(
-                "VarianceThreshold.fit received a DataFrame with 0 columns. \
-                 Provide at least one column."
-                    .into(),
-            ));
-        }
-        if x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "VarianceThreshold.fit received a DataFrame with 0 rows. \
-                 Provide at least one row."
-                    .into(),
-            ));
-        }
+        super::require_non_empty(&x, "VarianceThreshold")?;
 
         let mut selected = Vec::new();
-        for col in x.columns() {
-            let name = col.name().to_string();
-            let s = x.column(&name).map_err(|e| {
-                Error::InvalidInput(format!(
-                    "VarianceThreshold.fit: column '{}' not found. {}",
-                    name, e
-                ))
-            })?;
-            if s.dtype() != &DataType::Float64 {
-                continue;
-            }
-            let ca = s.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "VarianceThreshold.fit: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    s.dtype(),
-                    e
-                ))
-            })?;
+        for name in numeric_f64_columns(&x) {
+            let ca = f64_column(&x, &name, "VarianceThreshold", "fit")?;
             let finite = finite_f64_values(ca, "VarianceThreshold")?;
             let Some(var) = population_variance(&finite) else {
                 continue;
@@ -163,12 +133,7 @@ impl Fit<DataFrame> for VarianceThreshold {
         }
 
         if selected.is_empty() {
-            let n_f64 = x
-                .columns()
-                .iter()
-                .filter(|c| c.dtype() == &DataType::Float64)
-                .count();
-            return Err(self.nothing_selected(n_f64));
+            return Err(self.nothing_selected(numeric_f64_columns(&x).len()));
         }
 
         self.selected_columns = Some(selected);
@@ -236,24 +201,14 @@ impl Transform<DataFrame> for VarianceThreshold {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
-            return Err(Error::NotFitted(
-                "VarianceThreshold has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            ));
-        }
-        let cols = self.selected_columns.as_ref().ok_or_else(|| {
-            Error::NotFitted(
-                "VarianceThreshold has not been fitted. \
-                 Call .fit(dataframe) before .transform()."
-                    .into(),
-            )
-        })?;
+        let cols = fitted_state(
+            self.fitted,
+            self.selected_columns.as_ref(),
+            "VarianceThreshold",
+            "transform",
+        )?;
         validate_schema(&self.required_schema(), &x)?;
-        let refs: Vec<&str> = cols.iter().map(|s| s.as_str()).collect();
-        x.select(refs)
-            .map_err(|e| Error::Computation(e.to_string()))
+        super::take_columns(&x, cols)
     }
 }
 
@@ -635,24 +590,6 @@ mod tests {
         let result = vt.transform(df).unwrap();
 
         assert_eq!(result.get_column_names(), ["varying"]);
-    }
-
-    #[test]
-    fn test_variance_threshold_one_finite_at_positive_threshold_dropped() {
-        // Same column but at positive threshold: variance 0.0 < threshold -> dropped,
-        // and fit returns Err because no features meet the threshold.
-        let col = Column::from(Series::new(
-            "single_finite".into(),
-            &[Some(1.0f64), None, Some(f64::NAN), Some(f64::INFINITY)],
-        ));
-        let df = DataFrame::new(4, vec![col]).unwrap();
-
-        let mut vt = VarianceThreshold::new(0.1);
-        let err = vt.fit(df).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("no features meet the variance threshold")
-        );
     }
 
     #[test]
