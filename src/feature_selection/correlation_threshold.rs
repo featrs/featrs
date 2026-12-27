@@ -10,7 +10,10 @@ use crate::traits::output_names::{fitted_state, subset_names};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{f64_column, require_f64_columns};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 /// Method used to measure pairwise feature correlation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +46,9 @@ pub enum CorrelationMethod {
 /// says nothing about the columns.
 ///
 /// Changing a setting after fitting requires a new fit.
+///
+/// With the `parallel` cargo feature, `fit` compares the columns on the rayon
+/// pool when the frame is large. The selected columns are the same either way.
 ///
 /// # Example
 ///
@@ -131,36 +137,28 @@ impl Fit<DataFrame> for CorrelationThreshold {
 
         let names = require_f64_columns(&x, "CorrelationThreshold")?;
 
-        // Keep the raw finite values for every Float64 column. Correlation is
-        // computed pairwise (method-dispatch inside `correlation`); for
-        // Spearman, ranks are derived from the aligned complete pairs, so they
-        // are not affected by rows missing from one of the two columns.
-        let mut work: Vec<(String, Vec<Option<f64>>)> = Vec::new();
+        let mut features = Vec::with_capacity(names.len());
         for name in &names {
             let ca = f64_column(&x, name, "CorrelationThreshold", "fit")?;
-            let values: Vec<Option<f64>> =
-                ca.iter().map(|opt| opt.filter(|v| v.is_finite())).collect();
-            work.push((name.clone(), values));
+            features.push(Feature::new(ca));
         }
 
-        // Greedily select: keep a column unless it is correlated (|r| >= threshold)
-        // with an already-selected column. Earlier columns win ties.
+        // Greedily select: the first remaining column is kept and removes every
+        // later column correlated (|r| >= threshold) with it. Each column is
+        // thus tested against the kept columns in input order, up to its first
+        // hit, and earlier columns win ties.
         let mut selected: Vec<String> = Vec::new();
-        let mut survivors: Vec<usize> = Vec::new();
-        for i in 0..work.len() {
-            let (name, values) = &work[i];
-            let mut drop = false;
-            for &j in &survivors {
-                let (_, other) = &work[j];
-                if correlation(values, other, self.method).abs() >= self.threshold {
-                    drop = true;
-                    break;
-                }
+        let mut remaining: Vec<usize> = (0..features.len()).collect();
+        while let Some((&kept, later)) = remaining.split_first() {
+            selected.push(names[kept].clone());
+            let survives =
+                |i: &usize| !features[*i].correlated(&features[kept], self.method, self.threshold);
+            #[cfg(feature = "parallel")]
+            if later.len().saturating_mul(x.height()) >= MIN_PARALLEL_VALUES {
+                remaining = later.par_iter().copied().filter(survives).collect();
+                continue;
             }
-            if !drop {
-                survivors.push(i);
-                selected.push(name.clone());
-            }
+            remaining = later.iter().copied().filter(survives).collect();
         }
 
         if selected.is_empty() {
@@ -200,40 +198,157 @@ impl Transform<DataFrame> for CorrelationThreshold {
 /// are exactly `±1` and carry no information about the columns.
 const MIN_COMPLETE_PAIRS: usize = 3;
 
+/// The fewest values (columns times rows) compared on the rayon pool.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_VALUES: usize = 1 << 16;
+
+/// One `Float64` column during `fit`.
+///
+/// `missing` and `centred` together hold at most one value per row, so the
+/// features of a frame take no more memory than its `Float64` columns.
+struct Feature<'a> {
+    values: &'a Float64Chunked,
+    /// Rows whose value is null or not finite.
+    missing: Vec<IdxSize>,
+    /// The other rows' values (or ranks), centred on first use. `None` when
+    /// their correlation is undefined.
+    centred: OnceLock<Option<Centred>>,
+}
+
+impl<'a> Feature<'a> {
+    fn new(values: &'a Float64Chunked) -> Self {
+        let missing = (0..)
+            .zip(values.iter())
+            .filter(|(_, v)| !v.is_some_and(f64::is_finite))
+            .map(|(row, _)| row)
+            .collect();
+        Self {
+            values,
+            missing,
+            centred: OnceLock::new(),
+        }
+    }
+
+    /// The values on the rows that neither `self` nor `other` misses.
+    fn complete_with(&self, other: &Self) -> Vec<f64> {
+        let mut complete = vec![true; self.values.len()];
+        for &row in self.missing.iter().chain(&other.missing) {
+            complete[row as usize] = false;
+        }
+        // Write every value and step past the complete ones only: a branch per
+        // row would be mispredicted all the time on null-heavy columns.
+        let mut out = vec![0.0; complete.len() + 1];
+        let mut len = 0;
+        self.values
+            .downcast_iter()
+            .flat_map(|chunk| chunk.values().iter())
+            .zip(&complete)
+            .for_each(|(&v, &keep)| {
+                out[len] = v;
+                len += usize::from(keep);
+            });
+        out.truncate(len);
+        out
+    }
+
+    /// The values (or their ranks) on the rows that neither `self` nor `other`
+    /// misses, centred. `None` when their correlation is undefined.
+    fn centred_with(&self, other: &Self, method: CorrelationMethod) -> Option<Centred> {
+        let values = self.complete_with(other);
+        if values.len() < MIN_COMPLETE_PAIRS {
+            return None;
+        }
+        match method {
+            CorrelationMethod::Pearson => Centred::new(&values),
+            CorrelationMethod::Spearman => Centred::new(&ranks_of(&values)),
+        }
+    }
+
+    /// `centred_with(self)`, computed once.
+    fn centred(&self, method: CorrelationMethod) -> Option<&Centred> {
+        let centre = || self.centred_with(self, method);
+        self.centred.get_or_init(centre).as_ref()
+    }
+
+    /// Whether `correlation(self, other).abs() >= threshold`, for a threshold
+    /// in `[0, 1]`.
+    ///
+    /// Two columns that miss the same rows have all their other rows in common,
+    /// whichever pair they are in, so each is centred (or ranked) only once and
+    /// a pair costs one dot product. `dot` adds in a different order than
+    /// `Centred::pearson`, so its result only decides when it is too far from
+    /// the threshold for the order to matter.
+    ///
+    /// How far that is, with `n` rows, centred columns `a` and `b`, and
+    /// `u = EPSILON / 2`:
+    ///
+    /// - Summed in any order, the computed `a·b` is within
+    ///   `γ Σ|aᵢbᵢ| <= γ‖a‖‖b‖` of the exact one, where `γ = nu / (1 - nu)`. The
+    ///   two orders thus differ by at most `2γ‖a‖‖b‖`. Both are divided by the
+    ///   same computed `‖a‖‖b‖`, which is exact to a relative `γ + 3u`, and each
+    ///   division adds at most `u`. The two `r` differ by about
+    ///   `(n + 1) EPSILON`, and by less than `2n EPSILON` for any `n` that fits
+    ///   in memory. Underflow adds nothing visible: a centred column spans at
+    ///   least `1`, so `‖a‖‖b‖ >= 1/2` up to rounding.
+    /// - `Centred::pearson` then moves an `|r|` within `4n EPSILON` of `1` to
+    ///   `1`, which can only lift it to the threshold from that close to it.
+    ///
+    /// Together that is under `6n EPSILON`. `slack` is `8n EPSILON`, and the
+    /// spare `2n EPSILON` covers rounding `r + slack` and `r - slack`.
+    fn correlated(&self, other: &Self, method: CorrelationMethod, threshold: f64) -> bool {
+        if self.missing != other.missing {
+            return correlation(self, other, method).abs() >= threshold;
+        }
+        let (Some(a), Some(b)) = (self.centred(method), other.centred(method)) else {
+            return 0.0 >= threshold;
+        };
+        let slack = 8.0 * a.values.len() as f64 * f64::EPSILON;
+        let r = (dot(&a.values, &b.values) / (a.norm * b.norm)).abs();
+        if r + slack < threshold {
+            false
+        } else if r - slack >= threshold {
+            true
+        } else {
+            a.pearson(b).abs() >= threshold
+        }
+    }
+}
+
+/// Dot product summed in eight interleaved lanes, which the compiler can
+/// vectorize. Rounds differently than a sum in row order.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let ((a, a_tail), (b, b_tail)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut lanes = [0.0; 8];
+    for (x, y) in a.iter().zip(b) {
+        for lane in 0..8 {
+            lanes[lane] += x[lane] * y[lane];
+        }
+    }
+    let tail: f64 = a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum();
+    lanes.iter().sum::<f64>() + tail
+}
+
 /// Compute the correlation between two columns following the selected method.
 ///
-/// Rows where either value is `None` are excluded first (pairwise complete
-/// observations). Returns `0.0` when fewer than `MIN_COMPLETE_PAIRS` (three)
-/// complete pairs exist or when the correlation is undefined over the complete
-/// pairs (zero variance), so an undefined correlation never falsely drops a
+/// Rows where either value is null or not finite are excluded first (pairwise
+/// complete observations). Returns `0.0` when fewer than `MIN_COMPLETE_PAIRS`
+/// (three) complete pairs exist or when the correlation is undefined over the
+/// complete pairs (zero variance), so an undefined correlation never falsely drops a
 /// feature. Two pairs are not enough: any two points give exactly `±1` for both
 /// methods, whatever their values.
 ///
 /// For [`Spearman`](CorrelationMethod::Spearman), ranks are computed from the
 /// aligned complete pairs of *both* columns, so a value missing from one
 /// column does not affect the ranking of the other.
-fn correlation(a: &[Option<f64>], b: &[Option<f64>], method: CorrelationMethod) -> f64 {
-    let pairs: Vec<(f64, f64)> = a
-        .iter()
-        .zip(b.iter())
-        .filter_map(|(x, y)| match (x, y) {
-            (Some(x), Some(y)) => Some((*x, *y)),
-            _ => None,
-        })
-        .collect();
-    if pairs.len() < MIN_COMPLETE_PAIRS {
-        return 0.0;
-    }
-    let (xs, ys): (Vec<f64>, Vec<f64>) = pairs.into_iter().unzip();
-    match method {
-        CorrelationMethod::Pearson => pearson_values(&xs, &ys),
-        CorrelationMethod::Spearman => pearson_values(&ranks_of(&xs), &ranks_of(&ys)),
+fn correlation(a: &Feature, b: &Feature, method: CorrelationMethod) -> f64 {
+    match (a.centred_with(b, method), b.centred_with(a, method)) {
+        (Some(a), Some(b)) => a.pearson(&b),
+        _ => 0.0,
     }
 }
 
-/// Compute the Pearson correlation between two aligned, complete value vectors.
-///
-/// Both inputs must be the same length and contain only finite values.
+/// A non-constant vector of finite values, centred and scaled, with its
+/// Euclidean norm.
 ///
 /// The computation is centered before it is scaled: each vector is shifted by
 /// its first element and its deviations are divided by their maximum absolute
@@ -242,33 +357,44 @@ fn correlation(a: &[Option<f64>], b: &[Option<f64>], method: CorrelationMethod) 
 /// so a perfectly correlated pair could measure below the threshold. Pearson
 /// correlation is invariant to shifting and positive scaling of each variable,
 /// so the result is unchanged, and the intermediate values stay bounded, so
-/// extreme finite inputs (e.g. `1e308`) do not overflow to `NaN`. Returns `0.0`
-/// when either vector is constant (zero variance).
-fn pearson_values(a: &[f64], b: &[f64]) -> f64 {
-    let (Some(ca), Some(cb)) = (centered_scaled(a), centered_scaled(b)) else {
-        return 0.0;
-    };
-    let cov: f64 = ca.iter().zip(cb.iter()).map(|(x, y)| x * y).sum();
-    let var_a: f64 = ca.iter().map(|x| x * x).sum();
-    let var_b: f64 = cb.iter().map(|y| y * y).sum();
-    let denom = var_a.sqrt() * var_b.sqrt();
-    if denom == 0.0 {
-        return 0.0;
+/// extreme finite inputs (e.g. `1e308`) do not overflow to `NaN`.
+struct Centred {
+    values: Vec<f64>,
+    norm: f64,
+}
+
+impl Centred {
+    /// Returns `None` when `v` is constant (zero variance).
+    fn new(v: &[f64]) -> Option<Self> {
+        let values = centered_scaled(v)?;
+        let variance: f64 = values.iter().map(|x| x * x).sum();
+        let norm = variance.sqrt();
+        Some(Self { values, norm })
     }
-    let r = cov / denom;
-    // Clamp to the valid correlation range and snap near-perfect values to
-    // exactly ±1. Floating-point noise can otherwise leave a perfectly
-    // correlated pair at 0.9999999999999998, which would wrongly survive a
-    // `threshold = 1.0` filter (the issue contract requires it to be removed).
-    // Only a gap within the rounding error of the length-n sums counts as
-    // noise, so a genuinely imperfect pair such as `[0, 1, 2]` vs
-    // `[0, 1.000001, 2]` (gap ~1.7e-13) keeps its value (issue #656).
-    let r = r.clamp(-1.0, 1.0);
-    let tolerance = (4.0 * a.len() as f64 * f64::EPSILON).min(1e-12);
-    if (1.0 - r.abs()) < tolerance {
-        r.signum()
-    } else {
-        r
+
+    /// The Pearson correlation with an aligned vector of the same length.
+    fn pearson(&self, other: &Self) -> f64 {
+        let pairs = self.values.iter().zip(&other.values);
+        let cov: f64 = pairs.map(|(x, y)| x * y).sum();
+        let denom = self.norm * other.norm;
+        if denom == 0.0 {
+            return 0.0;
+        }
+        let r = cov / denom;
+        // Clamp to the valid correlation range and snap near-perfect values to
+        // exactly ±1. Floating-point noise can otherwise leave a perfectly
+        // correlated pair at 0.9999999999999998, which would wrongly survive a
+        // `threshold = 1.0` filter (the issue contract requires it to be removed).
+        // Only a gap within the rounding error of the length-n sums counts as
+        // noise, so a genuinely imperfect pair such as `[0, 1, 2]` vs
+        // `[0, 1.000001, 2]` (gap ~1.7e-13) keeps its value (issue #656).
+        let r = r.clamp(-1.0, 1.0);
+        let tolerance = (4.0 * self.values.len() as f64 * f64::EPSILON).min(1e-12);
+        if (1.0 - r.abs()) < tolerance {
+            r.signum()
+        } else {
+            r
+        }
     }
 }
 
@@ -292,14 +418,15 @@ fn centered_scaled(v: &[f64]) -> Option<Vec<f64>> {
     };
     let scale = |x: f64| x * f1 * f2;
     let origin = scale(v[0]);
-    let dev: Vec<f64> = v.iter().map(|&x| scale(x) - origin).collect();
+    let mut dev: Vec<f64> = v.iter().map(|&x| scale(x) - origin).collect();
     let scale = dev.iter().fold(0.0_f64, |m, &d| m.max(d.abs()));
     if scale == 0.0 {
         return None;
     }
-    let scaled: Vec<f64> = dev.iter().map(|d| d / scale).collect();
-    let mean = scaled.iter().sum::<f64>() / scaled.len() as f64;
-    Some(scaled.iter().map(|s| s - mean).collect())
+    dev.iter_mut().for_each(|d| *d /= scale);
+    let mean = dev.iter().sum::<f64>() / dev.len() as f64;
+    dev.iter_mut().for_each(|d| *d -= mean);
+    Some(dev)
 }
 
 /// Rank-transform a value vector using average ranks for ties.
@@ -310,7 +437,9 @@ fn ranks_of(values: &[f64]) -> Vec<f64> {
     let n = values.len();
     let mut out: Vec<f64> = vec![0.0; n];
     let mut present: Vec<(usize, f64)> = values.iter().copied().enumerate().collect();
-    present.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Ties share one rank, so their order does not matter: an unstable sort gives
+    // the same ranks without the buffer of a stable one.
+    present.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
     let mut i = 0;
     while i < present.len() {
         let mut j = i;
@@ -609,13 +738,15 @@ mod tests {
 
     #[test]
     fn test_min_complete_pairs_boundary() {
-        let two = [Some(1.0), Some(2.0), None];
-        let three = [Some(1.0), Some(2.0), Some(3.0)];
-        let other = [Some(10.0), Some(-5.0), Some(-20.0)];
+        let column = |v: [Option<f64>; 3]| Float64Chunked::new("".into(), &v);
+        let two = column([Some(1.0), Some(2.0), None]);
+        let three = column([Some(1.0), Some(2.0), Some(3.0)]);
+        let other = column([Some(10.0), Some(-5.0), Some(-20.0)]);
         for method in [CorrelationMethod::Pearson, CorrelationMethod::Spearman] {
-            assert_eq!(correlation(&two, &other, method), 0.0, "{method:?}");
+            let correlation = |a, b| correlation(&Feature::new(a), &Feature::new(b), method);
+            assert_eq!(correlation(&two, &other), 0.0, "{method:?}");
             // Three complete pairs are enough to measure a correlation.
-            assert_eq!(correlation(&three, &other, method), -1.0, "{method:?}");
+            assert_eq!(correlation(&three, &other), -1.0, "{method:?}");
         }
     }
 
@@ -717,5 +848,44 @@ mod tests {
         ct.fit(df.clone()).unwrap();
         let out = ct.transform(df).unwrap();
         assert_eq!(out.width(), 2);
+    }
+
+    proptest::proptest! {
+        /// The shortcuts in `Feature::correlated` decide every pair as
+        /// `correlation` does, also when `|r|` is a few ulps from the threshold
+        /// or next to the snap to 1.
+        #[test]
+        fn prop_correlated_matches_correlation(
+            rows in proptest::collection::vec((-1.0f64..1.0, -1.0f64..1.0, 0..8), 3..400),
+            noise in proptest::sample::select(vec![0.0, 1e-7, 0.3, 3.0]),
+            offset in proptest::sample::select(vec![0.0, 1e9]),
+            same_nulls: bool,
+            ulps in -3i64..=3,
+        ) {
+            // About one row in eight is null.
+            let a: Float64Chunked = rows.iter().map(|&(x, _, k)| (k > 0).then_some(x)).collect();
+            let b: Float64Chunked = rows
+                .iter()
+                .zip(rows.iter().rev())
+                .map(|(&(x, e, k), &(_, _, other))| {
+                    let k = if same_nulls { k } else { other };
+                    (k > 0).then_some(offset - 2.0 * (x + noise * e))
+                })
+                .collect();
+            let (a, b) = (Feature::new(&a), Feature::new(&b));
+            for method in [CorrelationMethod::Pearson, CorrelationMethod::Spearman] {
+                let r = correlation(&a, &b, method).abs();
+                let near = f64::from_bits(r.to_bits().saturating_add_signed(ulps)).min(1.0);
+                for threshold in [near, r, 0.9, 1.0] {
+                    // `centred` is cached per method, so each needs new features.
+                    let (a, b) = (Feature::new(a.values), Feature::new(b.values));
+                    proptest::prop_assert_eq!(
+                        a.correlated(&b, method, threshold),
+                        r >= threshold,
+                        "{:?} r={:e} threshold={:e}", method, r, threshold
+                    );
+                }
+            }
+        }
     }
 }
