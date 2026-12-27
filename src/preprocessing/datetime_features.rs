@@ -6,7 +6,7 @@
 //! `timestamp_hour`, `timestamp_is_weekend`. The original columns are
 //! preserved unchanged.
 
-use super::calendar::local_datetime_date;
+use super::calendar::{DayTable, local_datetime_date};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
@@ -69,6 +69,14 @@ impl DatetimeComponent {
             DatetimeComponent::Quarter => "quarter",
             DatetimeComponent::IsWeekend => "is_weekend",
         }
+    }
+
+    /// True for a time-of-day component, false for one that a whole day shares.
+    fn is_clock(self) -> bool {
+        matches!(
+            self,
+            DatetimeComponent::Hour | DatetimeComponent::Minute | DatetimeComponent::Second
+        )
     }
 }
 
@@ -299,8 +307,13 @@ impl Transform<DataFrame> for DatetimeFeatures {
                 )));
             }
 
+            let with_clock = self.components.iter().any(|comp| comp.is_clock());
+            let table = DayTable::new(&s, with_clock, self.components.len());
             for comp in &self.components {
-                let result = extract_component(&s, *comp, col)?;
+                let result = match &table {
+                    Some(table) => extract_from_table(table, *comp, col)?,
+                    None => extract_component(&s, *comp, col)?,
+                };
                 let out_name = format!("{col}_{}", comp.suffix());
                 out.with_column(result.with_name(out_name.as_str().into()).into())
                     .map_err(|e| Error::Computation(format!("DatetimeFeatures.transform: {e}")))?;
@@ -362,6 +375,24 @@ fn i8_to_i32(ca: &Int8Chunked) -> Series {
 fn i16_to_i32(ca: &Int16Chunked) -> Series {
     let out: Int32Chunked = ca.iter().map(|o| o.map(|v| v as i32)).collect();
     out.into_series()
+}
+
+/// Extract a component once per distinct day, or from the second of the day.
+/// Gives what [`extract_component`] gives on the column behind `table`.
+fn extract_from_table(table: &DayTable, comp: DatetimeComponent, col: &str) -> Result<Series> {
+    if let Some(seconds) = &table.seconds {
+        match comp {
+            DatetimeComponent::Hour => return Ok(seconds.apply_values(|s| s / 3600).into_series()),
+            DatetimeComponent::Minute => {
+                return Ok(seconds.apply_values(|s| s / 60 % 60).into_series());
+            }
+            DatetimeComponent::Second => return Ok(seconds.apply_values(|s| s % 60).into_series()),
+            _ => {}
+        }
+    }
+    extract_component(&table.days, comp, col)?
+        .take(&table.rows)
+        .map_err(|e| Error::Computation(format!("DatetimeFeatures.transform: column '{col}': {e}")))
 }
 
 /// Extract a single component from a `Date`/`Datetime` series.
@@ -1006,5 +1037,80 @@ mod tests {
             .map(|n| n.to_string())
             .collect();
         assert_eq!(names, ["a", "b", "b_year", "b_month"]);
+    }
+
+    /// Every component must match a direct conversion of the column.
+    #[test]
+    fn day_table_matches_direct_extraction() {
+        const ALL: [DatetimeComponent; 11] = [
+            DatetimeComponent::Year,
+            DatetimeComponent::Month,
+            DatetimeComponent::Day,
+            DatetimeComponent::Hour,
+            DatetimeComponent::Minute,
+            DatetimeComponent::Second,
+            DatetimeComponent::Weekday,
+            DatetimeComponent::DayOfYear,
+            DatetimeComponent::WeekOfYear,
+            DatetimeComponent::Quarter,
+            DatetimeComponent::IsWeekend,
+        ];
+        const ROWS: i64 = 12_000;
+        // Zones that cross midnight, skip a day, shift by half an hour, or had
+        // an offset with seconds.
+        let zones = [
+            None,
+            Some("UTC"),
+            Some("America/New_York"),
+            Some("America/St_Johns"),
+            Some("Pacific/Apia"),
+            Some("Australia/Lord_Howe"),
+            Some("Africa/Monrovia"),
+        ];
+        let units = [
+            (TimeUnit::Milliseconds, 1_000),
+            (TimeUnit::Microseconds, 1_000_000),
+            (TimeUnit::Nanoseconds, 1_000_000_000),
+        ];
+        // Last day and length in days: around the epoch until Monrovia drops its
+        // seconds in 1972, Apia without 2011-12-30, and a recent year.
+        let ranges = [(1_000, 5 * 365), (15_500, 3 * 365), (D0, 400)];
+        let mut columns = vec![];
+        for (last, days) in ranges {
+            let step = i64::from(days) * 86_400 / ROWS;
+            let value = |i: i64| (i % 7 != 3).then(|| i64::from(last) * 86_400 - step * i);
+            for (unit, ticks) in units {
+                for zone in zones {
+                    let values: Int64Chunked = (0..ROWS)
+                        .map(|i| value(i).map(|s| s * ticks - i % 2))
+                        .collect();
+                    let zone = TimeZone::opt_try_new(zone).unwrap();
+                    columns.push(values.into_datetime(unit, zone).into_series());
+                }
+            }
+            let days: Int32Chunked = (0..ROWS)
+                .map(|i| value(i).map(|s| s.div_euclid(86_400) as i32))
+                .collect();
+            columns.push(days.into_date().into_series());
+        }
+        for s in columns {
+            let s = s.with_name("t".into());
+            // Without a table this would compare the direct path with itself.
+            assert!(DayTable::new(&s, true, ALL.len()).is_some());
+
+            let df = DataFrame::new(s.len(), vec![s.clone().into()]).unwrap();
+            let mut xf = DatetimeFeatures::new().components(&ALL);
+            xf.fit(df.clone()).unwrap();
+            let out = xf.transform(df).unwrap();
+            for comp in ALL {
+                let expected = extract_component(&s, comp, "t").unwrap();
+                let actual = out.column(&format!("t_{}", comp.suffix())).unwrap();
+                assert!(
+                    actual.as_materialized_series().equals_missing(&expected),
+                    "{comp:?} of {}",
+                    s.dtype()
+                );
+            }
+        }
     }
 }
