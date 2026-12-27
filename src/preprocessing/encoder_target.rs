@@ -1314,7 +1314,7 @@ mod tests {
 
                 let expected = reference(&seen, alpha, PARTIAL_SCALE, &query);
                 proptest::prop_assert_eq!(enc.finalize_fit().is_ok(), expected.is_some());
-                proptest::prop_assert_eq!(encoded_bits(&enc, &query), expected.clone());
+                proptest::prop_assert_eq!(&encoded_bits(&enc, &query), &expected);
 
                 let (_, y) = frames(batch);
                 let x = df!("other" => vec!["a"; batch.len()]).unwrap();
