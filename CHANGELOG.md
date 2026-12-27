@@ -128,6 +128,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `AutoScaler` no longer chooses a different scaler when the same data is in
+  smaller units. It compared the standard deviation and the IQR with a fixed
+  `1e-12`; a column now counts as constant when its minimum equals its
+  maximum, as in `StandardScaler` (#742).
 - `CachedPipeline` names itself, not `Pipeline`, when a step returns the wrong
   number of rows or no columns (#745).
 - `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step

@@ -27,10 +27,6 @@ use crate::pipeline::column_transformer::{ColumnTransformer, Remainder};
 use crate::traits::FeatureNamesOut;
 use crate::traits::{Error, Fit, Result, Transform};
 
-/// Smallest IQR treated as a usable spread, and smallest standard deviation
-/// treated as non-degenerate. Below it the outlier severity has no meaningful
-/// denominator, and `StandardScaler` would reject the column anyway.
-const SPREAD_EPSILON: f64 = 1e-12;
 /// Fraction of exact zeros above which a column counts as sparse.
 const SPARSE_ZERO_FRACTION: f64 = 0.5;
 /// `max(|x - median|) / IQR` above which the column counts as outlier-heavy.
@@ -76,12 +72,13 @@ pub enum ScalingStrategy {
 ///
 /// # Fallback
 ///
-/// The heuristic only ever picks a delegate that can accept the column, with
-/// one exception: a right-skewed column can select
-/// [`PowerTransformer`] and then be rejected by it when the power transform
-/// collapses the column to a constant. Those columns are re-delegated to
-/// [`RobustScaler`], and to [`StandardScaler`] if they have no usable IQR
-/// either, rather than failing the whole `fit`.
+/// A delegate the heuristic picked can still reject the column: a right-skewed
+/// column can select [`PowerTransformer`] when the power transform collapses it
+/// to a constant, rounding can leave [`RobustScaler`] with a zero IQR, and
+/// dividing by a tiny IQR can overflow on far outliers.
+/// Such columns are re-delegated to [`RobustScaler`] (from Power), and to
+/// [`StandardScaler`] if it has no usable IQR either, rather than failing the
+/// whole `fit`.
 /// [`AutoScaler::chosen_name`] and [`AutoScaler::column_types`] report the
 /// scalers actually applied.
 ///
@@ -230,9 +227,11 @@ impl Fit<DataFrame> for AutoScaler {
         // columns therefore come out grouped by scaler, with the remainder
         // last.
         //
-        // A heuristic Power choice can fail when its transform cannot be
-        // standardized. Try Robust and then Standard for that column so
-        // healthy siblings can keep using Power.
+        // A heuristic choice can still be rejected by its scaler: a Power
+        // transform that cannot be standardized, or a Robust column whose IQR
+        // rounds to zero in `RobustScaler`'s own quantiles or is so small that
+        // the outliers overflow. Try Robust and then Standard for that column
+        // so healthy siblings keep theirs.
         //
         // A forced `ScalingStrategy` is left alone: the caller asked for that
         // scaler on every column, so the delegate's own rejection is reported
@@ -240,16 +239,16 @@ impl Fit<DataFrame> for AutoScaler {
         let mut applied = chosen_per_column;
         if self.strategy == ScalingStrategy::Auto {
             for (name, strat) in applied.iter_mut() {
-                if *strat != ScalingStrategy::Power
-                    || fits_alone(Box::new(PowerTransformer::new()), name, &x)
+                if *strat == ScalingStrategy::Power
+                    && !fits_alone(Box::new(PowerTransformer::new()), name, &x)
                 {
-                    continue;
+                    *strat = ScalingStrategy::Robust;
                 }
-                *strat = if fits_alone(Box::new(RobustScaler::new()), name, &x) {
-                    ScalingStrategy::Robust
-                } else {
-                    ScalingStrategy::Standard
-                };
+                if *strat == ScalingStrategy::Robust
+                    && !fits_alone(Box::new(RobustScaler::new()), name, &x)
+                {
+                    *strat = ScalingStrategy::Standard;
+                }
             }
         }
         let composite = fit_plan(&applied, &x)?;
@@ -277,17 +276,17 @@ impl Transform<DataFrame> for AutoScaler {
 /// whether the raw column also contained a `±Inf`.
 ///
 /// The checks are ordered most-specific-first: sparse columns keep their zeros
-/// under a max-abs scale, near-constant columns go to the only delegate that
+/// under a max-abs scale, constant columns go to the only delegate that
 /// tolerates zero variance, heavy-tailed outliers go to the IQR-based scaler,
 /// skewed columns are normalized by the power transform, and flat low-kurtosis
 /// ranges are mapped linearly to `[0, 1]`. Everything else — including
 /// near-Gaussian and thin-tailed data — falls back to the z-score scaler.
 ///
-/// The outlier test is skipped when the IQR is at or below
-/// [`SPREAD_EPSILON`]: with no usable spread the severity ratio is
-/// meaningless, and the IQR-based scaler would reject the column anyway. A
-/// column containing a `±Inf` never selects `MinMax`, whose fitted range
-/// collapses on it.
+/// Like the scalers themselves, the checks are exact rather than compared with a
+/// fixed threshold, so the units of the data do not change the choice: a column
+/// is constant when its minimum equals its maximum, and the outlier test is
+/// skipped only when the IQR is zero. A column containing a `±Inf` never selects `MinMax`,
+/// whose fitted range collapses on it.
 fn choose_strategy(vals: &[f64], has_infinite: bool) -> ScalingStrategy {
     let n = vals.len() as f64;
 
@@ -296,16 +295,20 @@ fn choose_strategy(vals: &[f64], has_infinite: bool) -> ScalingStrategy {
         return ScalingStrategy::MaxAbs;
     }
 
-    let mean = vals.iter().sum::<f64>() / n;
-    let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-    if variance <= SPREAD_EPSILON * SPREAD_EPSILON {
+    // Not the variance: rounding can leave a constant column with a small
+    // nonzero one.
+    if vals.iter().all(|v| *v == vals[0]) {
         return ScalingStrategy::MaxAbs;
     }
-    if !variance.is_finite() {
-        // Magnitudes large enough to overflow the second moment make the
-        // moment-based tests meaningless (skew and kurtosis come out `NaN`).
-        // MaxAbs only divides by `max|x|`, which stays finite for finite
-        // input, so it is the one scale-safe choice here.
+
+    let mean = vals.iter().sum::<f64>() / n;
+    let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    if variance == 0.0 || !variance.is_finite() {
+        // Magnitudes small or large enough to underflow or overflow the second
+        // moment make the moment-based tests meaningless (skew and kurtosis
+        // come out `NaN`), and `StandardScaler` rejects such a column. MaxAbs
+        // only divides by `max|x|`, which stays finite and nonzero here, so it
+        // is the one scale-safe choice.
         return ScalingStrategy::MaxAbs;
     }
 
@@ -313,7 +316,7 @@ fn choose_strategy(vals: &[f64], has_infinite: bool) -> ScalingStrategy {
     sorted.sort_by(|a, b| a.total_cmp(b));
     let median = percentile_sorted(&sorted, 50.0);
     let iqr = percentile_sorted(&sorted, 75.0) - percentile_sorted(&sorted, 25.0);
-    if iqr > SPREAD_EPSILON {
+    if iqr > 0.0 {
         let severity = vals
             .iter()
             .map(|v| (v - median).abs())
@@ -373,14 +376,14 @@ fn make_scaler(s: ScalingStrategy) -> Option<Box<dyn DataFrameTransformer>> {
     }
 }
 
-/// Try `scaler` on a single column of `x`, reporting whether its `fit` accepts
-/// it. Used to resolve columns the heuristic handed to a delegate that can
-/// reject them, so the check stays attributable to one column.
+/// Try `scaler` on a single column of `x`, reporting whether it can fit the
+/// column and transform it. Used to resolve columns the heuristic handed to a
+/// delegate that can reject them, so the check stays attributable to one column.
 fn fits_alone(scaler: Box<dyn DataFrameTransformer>, name: &str, x: &DataFrame) -> bool {
     match x.select(std::slice::from_ref(&name.to_string())) {
         Ok(subset) => {
             let mut scaler = scaler;
-            scaler.fit(subset).is_ok()
+            scaler.fit(subset.clone()).is_ok() && scaler.transform(subset).is_ok()
         }
         Err(_) => false,
     }
@@ -488,6 +491,44 @@ mod tests {
         let out = s.transform(df).unwrap();
         // (100 - median 3.5) / IQR 2.5
         assert_relative_eq!(f64_vals(&out, "x")[5], 38.6);
+    }
+
+    #[test]
+    fn test_iqr_rounding_to_zero_falls_back_to_standard() {
+        // The IQR is one rounding step here, and zero in `RobustScaler`.
+        let df = one_col(
+            "x",
+            &[
+                0.29999999999999993,
+                0.29999999999999993,
+                0.3,
+                0.3,
+                0.3,
+                0.3,
+                0.3,
+                0.30000000000009996,
+            ],
+        );
+        let mut s = AutoScaler::new();
+        s.fit(df.clone()).unwrap();
+        assert_eq!(s.chosen_name(), Some("StandardScaler"));
+        s.transform(df).unwrap();
+    }
+
+    #[test]
+    fn test_robust_overflow_falls_back_to_standard() {
+        // RobustScaler accepts the tiny IQR, but the outliers divided by it
+        // overflow.
+        let df = one_col(
+            "x",
+            &[
+                -1e150, -3e-200, -2e-200, -1e-200, 1e-200, 2e-200, 3e-200, 1e150,
+            ],
+        );
+        let mut s = AutoScaler::new();
+        s.fit(df.clone()).unwrap();
+        assert_eq!(s.chosen_name(), Some("StandardScaler"));
+        s.transform(df).unwrap();
     }
 
     #[test]
@@ -813,6 +854,42 @@ mod tests {
         let mut s = AutoScaler::new();
         s.fit(df).unwrap();
         assert_eq!(s.chosen_name(), Some("MinMaxScaler"));
+    }
+
+    #[test]
+    fn test_choice_does_not_depend_on_the_units() {
+        let normal: Vec<f64> = vec![
+            -2.0, -1.3, -0.9, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.9, 1.3, 2.0,
+        ];
+        let mut outlier = normal.clone();
+        outlier.push(500.0);
+        let skewed = vec![1.0, 1.1, 1.3, 1.6, 2.0, 2.7, 3.8, 5.5, 8.0, 12.0];
+        let flat: Vec<f64> = (1..=20).map(f64::from).collect();
+        let constant = vec![3.0; 7];
+        for (vals, expected) in [
+            (normal, ScalingStrategy::Standard),
+            (outlier, ScalingStrategy::Robust),
+            (skewed, ScalingStrategy::Power),
+            (flat, ScalingStrategy::MinMax),
+            (constant, ScalingStrategy::MaxAbs),
+        ] {
+            for scale in [1e-100, 1e-13, 1e-6, 1.0, 1e6, 1e13, 1e100] {
+                let scaled: Vec<f64> = vals.iter().map(|v| v * scale).collect();
+                assert_eq!(
+                    choose_strategy(&scaled, false),
+                    expected,
+                    "scale {scale:e}, data {vals:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_underflowing_variance_chooses_max_abs() {
+        let df = one_col("x", &[1e-300, 2e-300, 3e-300]);
+        let mut s = AutoScaler::new();
+        s.fit(df).unwrap();
+        assert_eq!(s.chosen_name(), Some("MaxAbsScaler"));
     }
 
     #[test]
