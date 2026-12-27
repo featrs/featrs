@@ -157,11 +157,10 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
         // `28.0 * 25.0 / 100.0` is exactly seven.
         let exact = f64::from(self.percentile) * n as f64 / 100.0;
         // An `f32` holds most decimals inexactly: `0.8` of 125 columns comes
-        // to `1.000000015`. Take a whole number that is within the rounding
-        // of the `f32` instead of keeping one more column (gh-741).
+        // to `1.000000015`. Take the whole number when its own percentage is
+        // the same `f32`, instead of keeping one more column (gh-741).
         let whole = exact.round();
-        let rounding = whole * f64::from(f32::EPSILON) / 2.0;
-        let keep = if (exact - whole).abs() <= rounding {
+        let keep = if (whole * 100.0 / n as f64) as f32 == self.percentile {
             whole
         } else {
             exact.ceil()
@@ -666,6 +665,7 @@ mod tests {
             ((100.0_f64 / 13.0) as f32, 13, 1),
             // Not a rounding matter: the next `f32` above 28 keeps one more.
             (28.0_f32.next_up(), 25, 8),
+            (((100.0_f64 / 7.0) as f32).next_up(), 7, 2),
             (28.4, 25, 8),
         ] {
             let cols = (0..n)
