@@ -624,10 +624,17 @@ impl TFIDFVectorizer {
 
 /// One dense output column per term of `idf`, holding the cells of `blocks`.
 fn weight_columns(blocks: &[WeightedDocuments], idf: &[f64], n_rows: usize) -> Vec<Vec<f64>> {
-    // The columns of the terms from `first` on, one per value of `idf`.
-    let fill = |first: usize, idf: &[f64]| {
-        // An absent term weighs `0.0 * idf`, which is `-0.0` for a negative idf.
-        let mut columns: Vec<Vec<f64>> = idf.iter().map(|idf| vec![0.0 * idf; n_rows]).collect();
+    // Reserve every column on this thread and leave only the writing to the
+    // pool. On Windows, freeing tens of thousands of columns that several
+    // threads allocated takes time quadratic in their number.
+    let mut columns: Vec<Vec<f64>> = idf.iter().map(|_| Vec::with_capacity(n_rows)).collect();
+    // Fill the columns of the terms from `first` on, one per value of `idf`.
+    let fill = |first: usize, idf: &[f64], columns: &mut [Vec<f64>]| {
+        for (column, idf) in columns.iter_mut().zip(idf) {
+            // An absent term weighs `0.0 * idf`, which is `-0.0` for a negative
+            // idf.
+            column.resize(n_rows, 0.0 * idf);
+        }
         let mut row = 0;
         for block in blocks {
             let mut start = 0;
@@ -645,18 +652,19 @@ fn weight_columns(blocks: &[WeightedDocuments], idf: &[f64], n_rows: usize) -> V
                 row += 1;
             }
         }
-        columns
     };
     #[cfg(feature = "parallel")]
     if n_rows.saturating_mul(idf.len()) >= MIN_PARALLEL_WORK {
         let width = idf.len().div_ceil(rayon::current_num_threads() * 2);
-        return idf
-            .par_chunks(width)
+        columns
+            .par_chunks_mut(width)
+            .zip(idf.par_chunks(width))
             .enumerate()
-            .flat_map_iter(|(chunk, idf)| fill(chunk * width, idf))
-            .collect();
+            .for_each(|(chunk, (columns, idf))| fill(chunk * width, idf, columns));
+        return columns;
     }
-    fill(0, idf)
+    fill(0, idf, &mut columns);
+    columns
 }
 
 /// One `Float64` column per name.
