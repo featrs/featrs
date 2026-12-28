@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python: NumPy output is always writeable and never shares memory with the
+  input. A selector that kept every column, such as `VarianceThreshold` or
+  `CorrelationThreshold`, returned a read-only array, and for Fortran-order
+  `float64` input that array was a view of the caller's data (#787).
 - `AutoScaler` no longer chooses a different scaler when the same data is in
   smaller units. It compared the standard deviation and the IQR with a fixed
   `1e-12`; a column now counts as constant when its minimum equals its
