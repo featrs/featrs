@@ -183,7 +183,7 @@ native_transformer! {
 native_transformer! {
     /// Native `featrs::LeaveOneOutEncoder`.
     class LeaveOneOutEncoder(featrs::LeaveOneOutEncoder) {
-        kind: supervised,
+        kind: leave_one_out,
         inverse: no,
         serde: yes,
         #[pyo3(signature = (alpha = 0.0))]

@@ -4,7 +4,9 @@ use approx::assert_relative_eq;
 use featrs::pipeline::{DataFrameTransformer, LazyPipeline, LazyTransformer, Pipeline};
 use featrs::prelude::{Binarizer, LogMethod, LogTransformer, MinMaxScaler, StandardScaler};
 use featrs::traits::{Error, FeatureNamesOut, Fit, FitLazy, Transform, TransformLazy};
-use polars::prelude::{Column, DataFrame, DataType, IntoLazy, NamedFrom, Series, col, lit};
+use polars::prelude::{
+    Column, DataFrame, DataType, IntoLazy, LazyFrame, NamedFrom, Series, col, lit,
+};
 
 const TOL: f64 = 1e-12;
 
@@ -461,4 +463,163 @@ fn lazy_scalers_reject_overflow_like_eager() {
         .collect()
         .unwrap();
     assert_frames_close(&lazy, &standard.transform(with_null).unwrap(), 0.0);
+}
+
+#[test]
+fn wide_lazy_steps_add_a_bounded_number_of_plan_nodes() {
+    // A step must not add a plan node per column: Polars plans a deep chain in
+    // quadratic time and walks it recursively. Each step gets its own plan
+    // here, because a debug build of Polars needs about 57 KiB of stack per
+    // node and can overflow a 2 MiB test thread from 32 nodes.
+    let df = wide_frame(100, |c| (0..7).map(|r| ((r * 3 + c) % 11) as f64).collect());
+    let steps: [(&str, Box<dyn LazyTransformer>); 4] = [
+        ("standard", Box::new(StandardScaler::new())),
+        ("min_max", Box::new(MinMaxScaler::new())),
+        ("log", Box::new(LogTransformer::new())),
+        ("binary", Box::new(Binarizer::new(0.2))),
+    ];
+    for (name, mut step) in steps {
+        step.fit(df.clone()).unwrap();
+        let plan = step.transform_lazy(df.clone().lazy()).unwrap();
+        let nodes = plan_nodes(&plan);
+        assert!((16..32).contains(&nodes), "{name}: {nodes} plan nodes");
+        let expected = step.transform(df.clone()).unwrap();
+        assert_frames_close(&plan.collect().unwrap(), &expected, 0.0);
+    }
+}
+
+/// `count` columns named `c0`, `c1`, ... with values made by `values`.
+fn wide_frame(count: usize, values: impl Fn(usize) -> Vec<f64>) -> DataFrame {
+    frame(
+        (0..count)
+            .map(|c| Column::from(Series::new(format!("c{c}").into(), values(c))))
+            .collect(),
+    )
+}
+
+/// The number of `WITH_COLUMNS` nodes in the plan.
+fn plan_nodes(plan: &LazyFrame) -> usize {
+    plan.describe_plan()
+        .unwrap()
+        .matches("WITH_COLUMNS")
+        .count()
+}
+
+#[test]
+fn filtered_out_rows_do_not_fail_a_wide_lazy_scaler() {
+    // `c1` overflows in row 0 only, and the filter on `c0` drops that row.
+    // Polars runs the filter before `c1` is scaled, as long as `c1` does not
+    // share a plan node with `c0`.
+    let train = wide_frame(40, |c| match c {
+        1 => vec![0.0, 1e-150],
+        _ => vec![0.0, 1.0],
+    });
+    let bad = wide_frame(40, |c| match c {
+        0 => vec![-5.0, 1.0, 1.0],
+        1 => vec![1e300, 0.0, 1e-150],
+        _ => vec![0.0, 0.5, 1.0],
+    });
+    let steps: [Box<dyn LazyTransformer>; 2] = [
+        Box::new(StandardScaler::new()),
+        Box::new(MinMaxScaler::new()),
+    ];
+    for mut step in steps {
+        step.fit(train.clone()).unwrap();
+        let scaled = step.transform_lazy(bad.clone().lazy()).unwrap();
+        assert!(scaled.clone().collect().is_err());
+        let kept = scaled.filter(col("c0").gt(lit(0.0))).collect().unwrap();
+        let expected = step.transform(bad.slice(1, 2)).unwrap();
+        assert_frames_close(&kept, &expected, 0.0);
+    }
+}
+
+#[test]
+fn lazy_scalers_share_plan_nodes_only_when_no_column_can_overflow() {
+    // A spread below 1 can take a value near `f64::MAX` out of range.
+    let train = wide_frame(40, |_| vec![0.0, 0.5]);
+    let mut scaler = StandardScaler::new();
+    scaler.fit(train.clone()).unwrap();
+    let nodes = |x: LazyFrame| plan_nodes(&scaler.transform_lazy(x).unwrap());
+
+    // The values are at hand and small, also after a filter or a slice.
+    assert_eq!(nodes(train.clone().lazy()), 20);
+    let filtered = train.clone().lazy().filter(col("c3").gt(lit(0.1)));
+    assert_eq!(nodes(filtered.slice(0, 1)), 20);
+    // One column holds a value that overflows, so it starts a node of its own.
+    let with_large = wide_frame(40, |c| vec![0.0, if c == 7 { f64::MAX } else { 0.5 }]);
+    assert_eq!(nodes(with_large.lazy()), 21);
+    // A long frame gains nothing from sharing, and a filter could run later.
+    let long = wide_frame(40, |_| vec![0.5; 40 * 256 + 1]);
+    assert_eq!(nodes(long.clone().lazy()), 40);
+    let mut unit = StandardScaler::new().with_std(false);
+    unit.fit(train.clone()).unwrap();
+    let twice = unit.transform_lazy(long.lazy()).unwrap();
+    assert_eq!(nodes(twice), 2 * 40);
+    // Nothing is known about a computed column.
+    let computed = train.clone().lazy().with_columns([col("c0") * lit(2.0)]);
+    assert_eq!(nodes(computed), 1 + 40);
+
+    // A pipeline carries the bounds from step to step.
+    let steps: Vec<(String, Box<dyn LazyTransformer>)> = vec![
+        ("standard".into(), Box::new(StandardScaler::new())),
+        ("min_max".into(), Box::new(MinMaxScaler::new())),
+        ("again".into(), Box::new(StandardScaler::new())),
+    ];
+    let mut pipeline = LazyPipeline::new(steps).unwrap();
+    pipeline.fit(train.clone()).unwrap();
+    let plan = pipeline.transform_lazy(train.lazy()).unwrap();
+    assert_eq!(plan_nodes(&plan), 3 * 20);
+}
+
+#[test]
+fn filter_moves_below_unrelated_lazy_columns() {
+    // The step stays split into several plan nodes, so Polars can apply a later
+    // filter on `a` before it scales `b`.
+    let df = sample_frame();
+    let mut scaler = StandardScaler::new();
+    scaler.fit(df.clone()).unwrap();
+    let plan = scaler
+        .transform_lazy(df.lazy())
+        .unwrap()
+        .filter(col("a").gt(lit(0.0)))
+        .describe_optimized_plan()
+        .unwrap();
+    let (above, below) = plan.split_once("FILTER").unwrap();
+    assert!(above.contains("WITH_COLUMNS"), "{plan}");
+    assert!(below.contains("WITH_COLUMNS"), "{plan}");
+}
+
+#[test]
+fn lazy_scalers_report_the_first_overflowing_column() {
+    // Every column overflows, the first one only in its last row, so a plan
+    // that evaluated the columns in parallel would report a later one.
+    let train = wide_frame(64, |_| vec![0.0, 1e-150]);
+    let bad = wide_frame(64, |c| {
+        let mut values = vec![if c == 0 { 0.0 } else { 1e300 }; 2000];
+        values[1999] = 1e300;
+        values
+    });
+    let mut standard = StandardScaler::new();
+    standard.fit(train.clone()).unwrap();
+    let mut min_max = MinMaxScaler::new();
+    min_max.fit(train.clone()).unwrap();
+    // Polars merges the scaler's other columns into the log step's plan node.
+    let log = LogTransformer::new().columns(&["c5"]);
+    let steps: Vec<(String, Box<dyn LazyTransformer>)> = vec![
+        ("log".into(), Box::new(log)),
+        ("scale".into(), Box::new(MinMaxScaler::new())),
+    ];
+    let mut pipeline = LazyPipeline::new(steps).unwrap();
+    pipeline.fit(train).unwrap();
+    for _ in 0..20 {
+        let plans = [
+            standard.transform_lazy(bad.clone().lazy()).unwrap(),
+            min_max.transform_lazy(bad.clone().lazy()).unwrap(),
+            pipeline.transform_lazy(bad.clone().lazy()).unwrap(),
+        ];
+        for plan in plans {
+            let err = plan.collect().unwrap_err().to_string();
+            assert!(err.contains("column 'c0'"), "{err}");
+        }
+    }
 }

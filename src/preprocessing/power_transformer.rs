@@ -25,6 +25,12 @@
 use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
 use crate::util::{f64_column, replace_f64_column, require_f64_columns};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+use std::borrow::Cow;
+use std::collections::HashMap;
+#[cfg(feature = "parallel")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
@@ -55,12 +61,27 @@ struct PowerParam {
     std: f64,
 }
 
+/// The rows of a column one parallel task transforms.
+#[cfg(feature = "parallel")]
+const SPLIT_ROWS: usize = 8192;
+/// Fewest cells worth fitting on the rayon pool.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_CELLS: usize = 1024;
+/// Above this height the columns are fitted one at a time, each split by rows,
+/// so that `fit` holds the scratch of one column rather than one per thread.
+#[cfg(feature = "parallel")]
+const TALL_ROWS: usize = 1 << 20;
+
 /// Apply a power transformation to make data more Gaussian-like.
 ///
 /// For each `Float64` column, estimates the optimal transformation parameter
 /// `lambda` via maximum likelihood, applies the Yeo-Johnson or Box-Cox
 /// transform, then optionally standardizes the result (zero mean, unit
 /// variance), mirroring scikit-learn's default behaviour.
+///
+/// With the `parallel` cargo feature, `fit` searches the columns, and splits
+/// tall ones, on the rayon thread pool. The fitted parameters are identical to
+/// the sequential build.
 ///
 /// # Example
 ///
@@ -98,6 +119,14 @@ impl PowerTransformer {
         }
     }
 
+    /// Append the columns `other` was fitted on, as if this transformer had
+    /// been fitted on them too. Both must have the same settings.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        let params = other.params.unwrap_or_default();
+        self.params.get_or_insert_default().extend(params);
+        self.fitted = true;
+    }
+
     /// Set the power transformation method (default: [`PowerMethod::YeoJohnson`]).
     pub fn method(mut self, m: PowerMethod) -> Self {
         self.method = m;
@@ -120,6 +149,148 @@ impl PowerTransformer {
     pub fn lambdas(&self) -> Option<Vec<(&str, f64)>> {
         let params = self.params.as_ref()?;
         Some(params.iter().map(|p| (p.name.as_str(), p.lambda)).collect())
+    }
+
+    /// Fit every column, or return the error of the first one rejected.
+    fn fit_columns(&self, x: &DataFrame, names: &[String]) -> Result<Vec<PowerParam>> {
+        #[cfg(feature = "parallel")]
+        if x.height() * names.len() >= MIN_PARALLEL_CELLS {
+            // Enough columns keep every thread busy without splitting them.
+            let split = x.height() > TALL_ROWS || names.len() < rayon::current_num_threads();
+            if x.height() <= TALL_ROWS && names.len() > 1 {
+                return self.fit_columns_in_parallel(x, names, split);
+            }
+            return names
+                .iter()
+                .map(|name| self.fit_column(x, name, split))
+                .collect();
+        }
+        names
+            .iter()
+            .map(|name| self.fit_column(x, name, false))
+            .collect()
+    }
+
+    /// [`Self::fit_columns`] with one rayon task per column.
+    #[cfg(feature = "parallel")]
+    fn fit_columns_in_parallel(
+        &self,
+        x: &DataFrame,
+        names: &[String],
+        split: bool,
+    ) -> Result<Vec<PowerParam>> {
+        // No column after the first rejected one is needed. Most rejections
+        // are cheap to find before any search starts.
+        let valid = names
+            .iter()
+            .take_while(|name| self.finite_values(x, name).is_ok())
+            .count();
+        let needed = &names[..names.len().min(valid + 1)];
+        let first_rejected = AtomicUsize::new(usize::MAX);
+        let fitted: Vec<Option<Result<PowerParam>>> = needed
+            .par_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                if first_rejected.load(Ordering::Relaxed) < i {
+                    return None;
+                }
+                let param = self.fit_column(x, name, split);
+                if param.is_err() {
+                    first_rejected.fetch_min(i, Ordering::Relaxed);
+                }
+                Some(param)
+            })
+            .collect();
+        // A skipped column always follows a rejected one, whose error ends
+        // this `collect` first.
+        fitted.into_iter().flatten().collect()
+    }
+
+    /// The finite values of a column, once `fit` can accept them.
+    fn finite_values<'a>(&self, x: &'a DataFrame, name: &str) -> Result<Cow<'a, [f64]>> {
+        let ca = f64_column(x, name, "PowerTransformer", "fit")?;
+        let vals = match ca.cont_slice() {
+            Ok(vals) if vals.iter().all(|v| v.is_finite()) => Cow::Borrowed(vals),
+            _ => Cow::Owned(ca.iter().flatten().filter(|v| v.is_finite()).collect()),
+        };
+
+        if vals.is_empty() {
+            return Err(Error::Computation(format!(
+                "PowerTransformer: column '{name}' has no non-null, finite values. \
+                 Cannot fit an all-null or all-NaN column. Impute first or drop the column."
+            )));
+        }
+
+        if self.method == PowerMethod::BoxCox {
+            // Check every non-null value, not only the finite ones fitted
+            // below: transform rejects -inf as well, so fit must too.
+            let bad_vals: Vec<f64> = ca.iter().flatten().filter(|v| *v <= 0.0).collect();
+            if !bad_vals.is_empty() {
+                let show: Vec<String> = bad_vals.iter().take(5).map(|v| format!("{v}")).collect();
+                let extra = bad_vals.len().saturating_sub(5);
+                return Err(Error::InvalidInput(format!(
+                    "PowerTransformer: Box-Cox requires strictly positive values, but \
+                     column '{name}' contains {} value(s) <= 0: [{}]{}. \
+                     Use PowerMethod::YeoJohnson instead, which supports non-positive values.",
+                    bad_vals.len(),
+                    show.join(", "),
+                    if extra > 0 {
+                        format!(" ... and {extra} more")
+                    } else {
+                        String::new()
+                    },
+                )));
+            }
+        }
+        Ok(vals)
+    }
+
+    /// Search one column's lambda, and the mean and standard deviation of its
+    /// transformed values.
+    fn fit_column(&self, x: &DataFrame, name: &str, split: bool) -> Result<PowerParam> {
+        let mut column = PowerColumn::new(self.finite_values(x, name)?, self.method, split);
+        let lambda = optimal_lambda(&mut column);
+        let transformed = column.transform(lambda);
+        let (mean, std) = if self.standardize {
+            let (mean, std, _) = mean_std_ln_var(transformed);
+            if !mean.is_finite() || !std.is_finite() {
+                return Err(Error::Computation(format!(
+                    "PowerTransformer: column '{name}' has non-finite mean or standard \
+                     deviation after the power transform (lambda={lambda})."
+                )));
+            }
+            let is_constant = transformed
+                .first()
+                .is_some_and(|&first| transformed.iter().all(|&v| v == first));
+            // The transform can also collapse a varying column to values a
+            // few ulps apart, such as four `1000`s and a `1262`. Judge that
+            // against their magnitude, so a small-scale column such as
+            // `[1e-20, 2e-20, 3e-20]` keeps its usable deviation (#641).
+            let max_abs = transformed.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            let rounding_noise = f64::EPSILON * (4.0 * max_abs).min(1.0);
+            if is_constant || std <= rounding_noise {
+                return Err(Error::Computation(format!(
+                    "PowerTransformer: column '{name}' has zero variance after the power \
+                     transform (lambda={lambda}). Cannot standardize a constant column. \
+                     Try standardize(false)."
+                )));
+            }
+            (mean, std)
+        } else {
+            if transformed.iter().any(|value| !value.is_finite()) {
+                return Err(Error::Computation(format!(
+                    "PowerTransformer: column '{name}' has non-finite values after the power \
+                     transform (lambda={lambda})."
+                )));
+            }
+            (0.0, 1.0)
+        };
+        Ok(PowerParam {
+            name: name.to_string(),
+            lambda,
+            mean,
+            std,
+        })
     }
 }
 
@@ -144,6 +315,13 @@ fn box_cox(x: f64, lambda: f64) -> f64 {
 /// not round away the magnitude of small inputs: for `|x|` below machine
 /// epsilon, `1.0 + x == 1.0`, which would collapse the result to zero.
 fn yeo_johnson(x: f64, lambda: f64) -> f64 {
+    yeo_johnson_with(x, lambda, f64::ln_1p)
+}
+
+/// [`yeo_johnson`] with `ln_1p` as a parameter, so that the search for `lambda`
+/// can pass the logarithm it already has.
+#[inline]
+fn yeo_johnson_with(x: f64, lambda: f64, ln_1p: impl Fn(f64) -> f64) -> f64 {
     // For subnormal `|x|` the product `lambda * ln_1p(|x|)` can round to zero
     // and collapse the result to `±0.0`, losing sign and magnitude. Both
     // branches are the identity to first order near zero, so return them
@@ -153,9 +331,9 @@ fn yeo_johnson(x: f64, lambda: f64) -> f64 {
     }
     if x >= 0.0 {
         if lambda.abs() < 1e-10 {
-            x.ln_1p()
+            ln_1p(x)
         } else {
-            let scaled = lambda * x.ln_1p();
+            let scaled = lambda * ln_1p(x);
             // A normal `x` can still make the intermediate product subnormal or
             // zero; dividing by `lambda` then amplifies that error enough to
             // reorder adjacent inputs across the subnormal boundary. The
@@ -167,10 +345,10 @@ fn yeo_johnson(x: f64, lambda: f64) -> f64 {
             scaled.exp_m1() / lambda
         }
     } else if (lambda - 2.0).abs() < 1e-10 {
-        -(-x).ln_1p()
+        -ln_1p(-x)
     } else {
         let two_minus_lambda = 2.0 - lambda;
-        let scaled = two_minus_lambda * (-x).ln_1p();
+        let scaled = two_minus_lambda * ln_1p(-x);
         if scaled.is_subnormal() || scaled == 0.0 {
             return x;
         }
@@ -259,42 +437,184 @@ fn forward_power(v: f64, method: PowerMethod, lambda: f64) -> f64 {
     }
 }
 
-/// Log-likelihood `lambda` under MLE criterion scikit-learn uses:
-/// maximize `-n/2 * ln(var(y)) + (lambda - 1) * sum(log_terms)`.
-fn log_likelihood(vals: &[f64], lambda: f64, method: PowerMethod) -> f64 {
-    let n = vals.len() as f64;
-    let transformed: Vec<f64> = vals
-        .iter()
-        .map(|&v| forward_power(v, method, lambda))
-        .collect();
+/// Most distinct values a column may hold to be fitted through them.
+const MAX_DISTINCT: usize = 1 << 16;
 
-    let (_, _, ln_var) = mean_std_ln_var(&transformed);
-    if !ln_var.is_finite() {
-        return f64::NEG_INFINITY;
+/// The distinct values of `vals`, and the index of each row's value among them.
+/// `None` when there are more than [`MAX_DISTINCT`], or one per four rows: then
+/// looking them up gains little.
+fn distinct_values(vals: &[f64]) -> Option<(Vec<f64>, Vec<u32>)> {
+    let max_distinct = MAX_DISTINCT.min(vals.len() / 4);
+    let mut index = HashMap::new();
+    let mut distinct = Vec::new();
+    let mut rows = Vec::new();
+    for &v in vals {
+        let row = *index.entry(v.to_bits()).or_insert_with(|| {
+            distinct.push(v);
+            distinct.len() as u32 - 1
+        });
+        if distinct.len() > max_distinct {
+            return None;
+        }
+        rows.push(row);
+    }
+    Some((distinct, rows))
+}
+
+/// Set every `out[i]` to `f(i)`. With the `parallel` feature and `split` set,
+/// a long `out` is filled on the rayon pool.
+fn fill(out: &mut [f64], split: bool, f: impl Fn(usize) -> f64 + Sync) {
+    #[cfg(feature = "parallel")]
+    if split && out.len() > SPLIT_ROWS {
+        out.par_chunks_mut(SPLIT_ROWS)
+            .enumerate()
+            .for_each(|(block, out)| {
+                for (i, y) in out.iter_mut().enumerate() {
+                    *y = f(block * SPLIT_ROWS + i);
+                }
+            });
+        return;
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = split;
+    for (i, y) in out.iter_mut().enumerate() {
+        *y = f(i);
+    }
+}
+
+/// One column during the search for its lambda: its values, and everything
+/// about them that is the same for each lambda tried.
+struct PowerColumn<'a> {
+    method: PowerMethod,
+    /// The values to transform: one per row, or the distinct ones when `rows`
+    /// is set.
+    vals: Cow<'a, [f64]>,
+    /// The index in `vals` of each row's value.
+    rows: Option<Vec<u32>>,
+    /// `ln_1p(|v|)` of each of `vals`, `-0.0` for `-0.0`; empty for Box-Cox.
+    logs: Vec<f64>,
+    /// The sum over the rows that the likelihood multiplies by `lambda - 1`.
+    log_terms: f64,
+    /// The last transform of `vals`.
+    transformed: Vec<f64>,
+    /// `transformed` for every row; empty unless `rows` is set.
+    row_transformed: Vec<f64>,
+    /// Whether [`fill`] may use the rayon pool.
+    split: bool,
+}
+
+impl<'a> PowerColumn<'a> {
+    fn new(vals: Cow<'a, [f64]>, method: PowerMethod, split: bool) -> Self {
+        let n_rows = vals.len();
+        let (vals, rows) = match distinct_values(&vals) {
+            Some((distinct, rows)) => (Cow::Owned(distinct), Some(rows)),
+            None => (vals, None),
+        };
+
+        let mut transformed = vec![0.0; vals.len()];
+        let mut logs = Vec::new();
+        match method {
+            PowerMethod::BoxCox => fill(&mut transformed, split, |i| vals[i].ln()),
+            // `ln_1p(|v|)` rather than `ln(|v| + 1)`: for tiny `|v|` the sum
+            // rounds to exactly 1.0 and the term collapses to 0 (see `yeo_johnson`).
+            PowerMethod::YeoJohnson => {
+                logs = vec![0.0; vals.len()];
+                fill(&mut logs, split, |i| {
+                    if vals[i] >= 0.0 {
+                        vals[i].ln_1p()
+                    } else {
+                        (-vals[i]).ln_1p()
+                    }
+                });
+                fill(&mut transformed, false, |i| {
+                    vals[i].signum() * logs[i].abs()
+                });
+            }
+        }
+        let row_transformed = vec![0.0; if rows.is_some() { n_rows } else { 0 }];
+        let mut column = Self {
+            method,
+            vals,
+            rows,
+            logs,
+            log_terms: 0.0,
+            transformed,
+            row_transformed,
+            split,
+        };
+        column.log_terms = column.gather().iter().sum();
+        column
     }
 
-    let log_terms: f64 = match method {
-        PowerMethod::BoxCox => vals.iter().map(|v| v.ln()).sum(),
-        // `ln_1p(|v|)` rather than `ln(|v| + 1)`: for tiny `|v|` the sum
-        // rounds to exactly 1.0 and the term collapses to 0 (see `yeo_johnson`).
-        PowerMethod::YeoJohnson => vals.iter().map(|v| v.signum() * v.abs().ln_1p()).sum(),
-    };
+    /// `transformed` with one value per row.
+    fn gather(&mut self) -> &[f64] {
+        let Some(rows) = &self.rows else {
+            return &self.transformed;
+        };
+        for (y, &row) in self.row_transformed.iter_mut().zip(rows) {
+            *y = self.transformed[row as usize];
+        }
+        &self.row_transformed
+    }
 
-    let ll = -0.5 * n * ln_var + (lambda - 1.0) * log_terms;
-    if ll.is_nan() { f64::NEG_INFINITY } else { ll }
+    /// The power transform of every row.
+    fn transform(&mut self, lambda: f64) -> &[f64] {
+        let (vals, logs) = (&self.vals, &self.logs);
+        match self.method {
+            PowerMethod::BoxCox => {
+                fill(&mut self.transformed, self.split, |i| {
+                    box_cox(vals[i], lambda)
+                });
+            }
+            PowerMethod::YeoJohnson => fill(&mut self.transformed, self.split, |i| {
+                yeo_johnson_with(vals[i], lambda, |_| logs[i])
+            }),
+        }
+        self.gather()
+    }
+
+    /// Log-likelihood `lambda` under MLE criterion scikit-learn uses:
+    /// maximize `-n/2 * ln(var(y)) + (lambda - 1) * sum(log_terms)`.
+    fn log_likelihood(&mut self, lambda: f64) -> f64 {
+        let transformed = self.transform(lambda);
+        let n = transformed.len() as f64;
+        let (_, _, ln_var) = mean_std_ln_var(transformed);
+        if !ln_var.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+
+        let ll = -0.5 * n * ln_var + (lambda - 1.0) * self.log_terms;
+        if ll.is_nan() { f64::NEG_INFINITY } else { ll }
+    }
 }
 
 /// Golden-section search for the lambda in `[LAMBDA_MIN, LAMBDA_MAX]` that
 /// maximizes the log-likelihood.
-fn optimal_lambda(vals: &[f64], method: PowerMethod) -> f64 {
+fn optimal_lambda(column: &mut PowerColumn) -> f64 {
+    // The interval shrinks to neighboring floats before the last iteration, so
+    // the later ones try the same few lambdas again.
+    let mut tried: Vec<(f64, f64)> = Vec::with_capacity(GOLDEN_ITERS + 2);
+    let mut log_likelihood = |lambda: f64| {
+        let seen = tried
+            .iter()
+            .rev()
+            .find(|(l, _)| l.to_bits() == lambda.to_bits());
+        if let Some(&(_, ll)) = seen {
+            return ll;
+        }
+        let ll = column.log_likelihood(lambda);
+        tried.push((lambda, ll));
+        ll
+    };
+
     let gr: f64 = (5.0_f64.sqrt() - 1.0) / 2.0; // ~0.618
 
     let mut a = LAMBDA_MIN;
     let mut b = LAMBDA_MAX;
     let mut c = b - gr * (b - a);
     let mut d = a + gr * (b - a);
-    let mut fc = log_likelihood(vals, c, method);
-    let mut fd = log_likelihood(vals, d, method);
+    let mut fc = log_likelihood(c);
+    let mut fd = log_likelihood(d);
 
     for _ in 0..GOLDEN_ITERS {
         if fc > fd {
@@ -302,13 +622,13 @@ fn optimal_lambda(vals: &[f64], method: PowerMethod) -> f64 {
             d = c;
             fd = fc;
             c = b - gr * (b - a);
-            fc = log_likelihood(vals, c, method);
+            fc = log_likelihood(c);
         } else {
             a = c;
             c = d;
             fc = fd;
             d = a + gr * (b - a);
-            fd = log_likelihood(vals, d, method);
+            fd = log_likelihood(d);
         }
     }
 
@@ -331,93 +651,7 @@ impl Fit<DataFrame> for PowerTransformer {
         }
 
         let col_names = require_f64_columns(&x, "PowerTransformer")?;
-        let mut params = Vec::with_capacity(col_names.len());
-
-        for name in &col_names {
-            let ca = f64_column(&x, name, "PowerTransformer", "fit")?;
-            let vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
-
-            if vals.is_empty() {
-                return Err(Error::Computation(format!(
-                    "PowerTransformer: column '{name}' has no non-null, finite values. \
-                     Cannot fit an all-null or all-NaN column. Impute first or drop the column."
-                )));
-            }
-
-            if self.method == PowerMethod::BoxCox {
-                // Check every non-null value, not only the finite ones fitted
-                // below: transform rejects -inf as well, so fit must too.
-                let bad_vals: Vec<f64> = ca.iter().flatten().filter(|v| *v <= 0.0).collect();
-                if !bad_vals.is_empty() {
-                    let show: Vec<String> =
-                        bad_vals.iter().take(5).map(|v| format!("{v}")).collect();
-                    let extra = bad_vals.len().saturating_sub(5);
-                    return Err(Error::InvalidInput(format!(
-                        "PowerTransformer: Box-Cox requires strictly positive values, but \
-                         column '{name}' contains {} value(s) <= 0: [{}]{}. \
-                         Use PowerMethod::YeoJohnson instead, which supports non-positive values.",
-                        bad_vals.len(),
-                        show.join(", "),
-                        if extra > 0 {
-                            format!(" ... and {extra} more")
-                        } else {
-                            String::new()
-                        },
-                    )));
-                }
-            }
-
-            let lambda = optimal_lambda(&vals, self.method);
-
-            let transformed: Vec<f64> = vals
-                .iter()
-                .map(|&v| forward_power(v, self.method, lambda))
-                .collect();
-
-            let (mean, std) = if self.standardize {
-                let (mean, std, _) = mean_std_ln_var(&transformed);
-                if !mean.is_finite() || !std.is_finite() {
-                    return Err(Error::Computation(format!(
-                        "PowerTransformer: column '{name}' has non-finite mean or standard \
-                         deviation after the power transform (lambda={lambda})."
-                    )));
-                }
-                let is_constant = transformed
-                    .first()
-                    .is_some_and(|&first| transformed.iter().all(|&v| v == first));
-                // The transform can also collapse a varying column to values a
-                // few ulps apart, such as four `1000`s and a `1262`. Judge that
-                // against their magnitude, so a small-scale column such as
-                // `[1e-20, 2e-20, 3e-20]` keeps its usable deviation (#641).
-                let max_abs = transformed.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-                let rounding_noise = f64::EPSILON * (4.0 * max_abs).min(1.0);
-                if is_constant || std <= rounding_noise {
-                    return Err(Error::Computation(format!(
-                        "PowerTransformer: column '{name}' has zero variance after the power \
-                         transform (lambda={lambda}). Cannot standardize a constant column. \
-                         Try standardize(false)."
-                    )));
-                }
-                (mean, std)
-            } else {
-                if transformed.iter().any(|value| !value.is_finite()) {
-                    return Err(Error::Computation(format!(
-                        "PowerTransformer: column '{name}' has non-finite values after the power \
-                         transform (lambda={lambda})."
-                    )));
-                }
-                (0.0, 1.0)
-            };
-
-            params.push(PowerParam {
-                name: name.clone(),
-                lambda,
-                mean,
-                std,
-            });
-        }
-
-        self.params = Some(params);
+        self.params = Some(self.fit_columns(&x, &col_names)?);
         self.fitted = true;
         Ok(())
     }
@@ -547,11 +781,143 @@ impl FeatureNamesOut for PowerTransformer {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+    use proptest::prelude::*;
 
     fn skewed_positive_df() -> DataFrame {
         let vals: Vec<f64> = (1..=30).map(|i| (i as f64).powi(3)).collect();
         let col = Column::from(Series::new("x".into(), &vals));
         DataFrame::new(vals.len(), vec![col]).unwrap()
+    }
+
+    /// The search as first written: every likelihood starts from the raw
+    /// values and nothing is remembered between them.
+    fn reference_lambda(vals: &[f64], method: PowerMethod) -> f64 {
+        let log_likelihood = |lambda: f64| {
+            let n = vals.len() as f64;
+            let transformed: Vec<f64> = vals
+                .iter()
+                .map(|&v| forward_power(v, method, lambda))
+                .collect();
+            let (_, _, ln_var) = mean_std_ln_var(&transformed);
+            if !ln_var.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let log_terms: f64 = match method {
+                PowerMethod::BoxCox => vals.iter().map(|v| v.ln()).sum(),
+                PowerMethod::YeoJohnson => vals.iter().map(|v| v.signum() * v.abs().ln_1p()).sum(),
+            };
+            let ll = -0.5 * n * ln_var + (lambda - 1.0) * log_terms;
+            if ll.is_nan() { f64::NEG_INFINITY } else { ll }
+        };
+        let gr: f64 = (5.0_f64.sqrt() - 1.0) / 2.0;
+        let (mut a, mut b) = (LAMBDA_MIN, LAMBDA_MAX);
+        let mut c = b - gr * (b - a);
+        let mut d = a + gr * (b - a);
+        let (mut fc, mut fd) = (log_likelihood(c), log_likelihood(d));
+        for _ in 0..GOLDEN_ITERS {
+            if fc > fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - gr * (b - a);
+                fc = log_likelihood(c);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + gr * (b - a);
+                fd = log_likelihood(d);
+            }
+        }
+        (a + b) / 2.0
+    }
+
+    /// Compare a column's search and transforms, bit for bit, with the
+    /// reference search and the transform of each value on its own.
+    fn assert_matches_reference(vals: &[f64], method: PowerMethod) {
+        let bits = |vals: &[f64]| vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let mut column = PowerColumn::new(Cow::Borrowed(vals), method, true);
+        let lambda = optimal_lambda(&mut column);
+        let expected = reference_lambda(vals, method);
+        assert_eq!(lambda.to_bits(), expected.to_bits(), "{method:?} {vals:?}");
+        for lambda in [lambda, 0.0, 1e-11, 1.0, 2.0, 2.0 - 1e-11] {
+            let each: Vec<f64> = vals
+                .iter()
+                .map(|&v| forward_power(v, method, lambda))
+                .collect();
+            assert_eq!(bits(column.transform(lambda)), bits(&each), "{lambda}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn property_search_matches_uncached_reference(
+            values in prop::collection::vec(
+                prop_oneof![
+                    4 => -50.0..50.0_f64,
+                    2 => prop::num::f64::NORMAL,
+                    1 => prop::num::f64::SUBNORMAL,
+                    1 => prop::sample::select(vec![0.0, -0.0, 1.0, 1e-160, f64::MAX]),
+                ],
+                1..40,
+            ),
+            // Repeating the values this often fits them through the distinct ones.
+            repeats in prop::sample::select(vec![1_usize, 5]),
+        ) {
+            let vals = values.repeat(repeats);
+            assert_matches_reference(&vals, PowerMethod::YeoJohnson);
+            let positive: Vec<f64> = vals.iter().map(|v| v.abs().max(1e-300)).collect();
+            assert_matches_reference(&positive, PowerMethod::BoxCox);
+        }
+    }
+
+    /// Long enough for the `parallel` build to split it into uneven blocks.
+    #[test]
+    fn search_of_a_long_column_matches_reference() {
+        let vals: Vec<f64> = (0..20_000_u32)
+            .map(|i| f64::from(i.wrapping_mul(2_654_435_761) >> 8) / 1e6 - 3.0)
+            .collect();
+        assert!(distinct_values(&vals).is_none());
+        assert_matches_reference(&vals, PowerMethod::YeoJohnson);
+    }
+
+    #[test]
+    fn repeated_values_are_fitted_through_the_distinct_ones() {
+        let vals = [2.0, 0.0, -0.0, 2.0].repeat(4);
+        let (distinct, rows) = distinct_values(&vals).unwrap();
+        assert_eq!(distinct.len(), 3, "-0.0 and 0.0 stay apart");
+        assert_eq!(rows[..4], [0, 1, 2, 0]);
+        assert!(distinct_values(&[1.0, 2.0, 1.0, 1.0]).is_none());
+    }
+
+    /// Wide enough for the `parallel` build to fit columns at once. The second
+    /// rejected column opens the half that another thread takes, so it is
+    /// usually rejected before the first one is reached.
+    #[test]
+    fn fit_reports_the_first_rejected_column() {
+        let fit_error = |first: &[Option<f64>], second: &[Option<f64>]| {
+            let mut columns: Vec<Column> = (0..300)
+                .map(|i| {
+                    let vals = [1.0, 2.0, 4.0, 5.0, 10.0 + f64::from(i)];
+                    Column::new(format!("good{i}").into(), vals)
+                })
+                .collect();
+            columns[149] = Column::new("first".into(), first);
+            columns[150] = Column::new("second".into(), second);
+            let mut pt = PowerTransformer::new();
+            let error = pt.fit(DataFrame::new(5, columns).unwrap()).unwrap_err();
+            assert!(pt.lambdas().is_none());
+            error.to_string()
+        };
+        // Overflows once transformed, which only shows after its search.
+        let huge = [-1e150, -1e150, -1e150, -1e150, 1e150].map(Some);
+        // Which columns run first varies, so try each case a few times.
+        for second in [[Some(3.0); 5], [None; 5]].repeat(15) {
+            let error = fit_error(&huge, &second);
+            assert!(error.contains("'first' has non-finite"), "{error}");
+            let error = fit_error(&[None; 5], &second);
+            assert!(error.contains("'first' has no non-null"), "{error}");
+        }
     }
 
     #[test]

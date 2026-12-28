@@ -17,6 +17,7 @@ use crate::traits::output_names::ensure_unique_names;
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use regex::Regex;
+use std::collections::HashSet;
 
 /// Condition that a column has to satisfy for a rule to claim it.
 ///
@@ -518,17 +519,18 @@ impl FeatureNamesOut for ConditionalPipeline {
                     .into(),
             )
         })?;
-        for columns in plan.by_rule.iter().flatten() {
-            if !input_columns.contains(columns) {
+        let input_columns: HashSet<&str> = input_columns.iter().map(String::as_str).collect();
+        for name in plan.by_rule.iter().flatten() {
+            if !input_columns.contains(name.as_str()) {
                 return Err(Error::InvalidInput(format!(
-                    "ConditionalPipeline.feature_names_out: routed column '{columns}' not found \
+                    "ConditionalPipeline.feature_names_out: routed column '{name}' not found \
                      in the input columns."
                 )));
             }
         }
         if self.fallback.is_some() {
             for name in &plan.unmatched {
-                if !input_columns.contains(name) {
+                if !input_columns.contains(name.as_str()) {
                     return Err(Error::InvalidInput(format!(
                         "ConditionalPipeline.feature_names_out: fallback column '{name}' not \
                          found in the input columns."

@@ -7,6 +7,9 @@
 //! - [`OrdinalEncoder`] — encode categorical features as integer columns
 //! - [`CountEncoder`] — replace categories with their raw occurrence counts
 //! - [`FrequencyEncoder`] — replace categories with their observed relative frequencies
+//!
+//! With the `parallel` cargo feature, large frames are fitted and transformed one
+//! column per task on the rayon thread pool. The output is the same.
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
@@ -19,8 +22,21 @@ use crate::util::{
     DEFAULT_MAX_OUTPUT_CELLS, DEFAULT_MAX_OUTPUT_NAME_BYTES, check_output_cells, str_values,
 };
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// A fitted value per category, under Polars' string hasher, which is several
+/// times faster than the standard one. The hasher is not part of the
+/// serialized state.
+type CategoryMap<V> = HashMap<String, V, PlRandomState>;
+
+/// The `String` columns of `x`, in frame order. Encoders ignore the others.
+fn string_columns(x: &DataFrame) -> Vec<&Column> {
+    let columns = x.columns().iter();
+    columns.filter(|c| c.dtype() == &DataType::String).collect()
+}
 
 /// The distinct non-null values of a `String` column, ascending by byte order.
 ///
@@ -38,16 +54,59 @@ fn column_unique_strings(col: &Column) -> Result<Vec<String>> {
             e
         ))
     })?;
-    let mut unique: Vec<String> = ca
-        .iter()
-        .flatten()
-        .map(|s| s.to_string())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-    unique.sort();
-    debug_assert!(unique.is_sorted(), "categories must stay sorted");
-    Ok(unique)
+    // Own only the distinct values, not one `String` per row.
+    let distinct: PlHashSet<&str> = ca.iter().flatten().collect();
+    let mut unique: Vec<&str> = distinct.into_iter().collect();
+    unique.sort_unstable();
+    Ok(unique.into_iter().map(str::to_owned).collect())
+}
+
+/// Each category at its index in the sorted `categories`.
+fn category_ids(categories: Vec<String>) -> CategoryMap<u32> {
+    categories.into_iter().zip(0..).collect()
+}
+
+/// How often each non-null value of `ca` occurs.
+fn category_counts(ca: &StringChunked) -> PlHashMap<&str, u32> {
+    let mut counts = PlHashMap::default();
+    for category in ca.iter().flatten() {
+        *counts.entry(category).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Look up every non-null value of `ca` once. A null, and a value without a
+/// `code`, become null.
+fn encode<T: PolarsNumericType>(
+    ca: &StringChunked,
+    name: &str,
+    code: impl Fn(&str) -> Option<T::Native>,
+) -> ChunkedArray<T> {
+    let codes: ChunkedArray<T> = ca.iter().map(|value| value.and_then(&code)).collect();
+    codes.with_name(name.into())
+}
+
+/// Below this many cells, handing the columns to rayon costs more than it saves.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_CELLS: usize = 1 << 15;
+
+/// Apply `f` to each of `columns`, which hold `rows` cells each, and return
+/// the results in column order, or the error of the first column that fails.
+///
+/// With the `parallel` feature, large inputs run on the rayon pool.
+#[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
+fn map_columns<C: Sync, R: Send>(
+    columns: &[C],
+    rows: usize,
+    f: impl Fn(&C) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    #[cfg(feature = "parallel")]
+    if columns.len() > 1 && columns.len().saturating_mul(rows) >= MIN_PARALLEL_CELLS {
+        // Rayon's own collect into a `Result` keeps any error, not the first.
+        let results: Vec<Result<R>> = columns.par_iter().map(&f).collect();
+        return results.into_iter().collect();
+    }
+    columns.iter().map(f).collect()
 }
 
 /// How [`OneHotEncoder`], [`LabelEncoder`] and [`OrdinalEncoder`] treat a
@@ -363,23 +422,13 @@ impl Fit<DataFrame> for OneHotEncoder {
                     .into(),
             ));
         }
-        let mut cats = Vec::new();
-
-        for col in x.columns() {
-            // Non-string columns are ignored; only String columns are encoded.
-            if col.dtype() != &DataType::String {
-                continue;
-            }
-            let name = col.name().to_string();
-            let unique = column_unique_strings(col)?;
-
-            if !unique.is_empty() {
-                cats.push(OneHotCategory {
-                    column: name,
-                    categories: unique,
-                });
-            }
-        }
+        let mut cats = map_columns(&string_columns(&x), x.height(), |col| {
+            Ok(OneHotCategory {
+                column: col.name().to_string(),
+                categories: column_unique_strings(col)?,
+            })
+        })?;
+        cats.retain(|cat| !cat.categories.is_empty());
 
         if cats.is_empty() {
             return Err(Error::InvalidInput(
@@ -552,7 +601,7 @@ pub struct LabelEncoder {
     fitted: bool,
     column: Option<String>,
     classes: Option<Vec<String>>,
-    mapping: Option<HashMap<String, usize>>,
+    mapping: Option<CategoryMap<usize>>,
     handle_unknown: HandleUnknown,
 }
 
@@ -640,7 +689,7 @@ impl Fit<DataFrame> for LabelEncoder {
             )));
         }
 
-        let mapping: HashMap<String, usize> = classes
+        let mapping: CategoryMap<usize> = classes
             .iter()
             .enumerate()
             .map(|(i, c)| (c.clone(), i))
@@ -676,7 +725,9 @@ impl Transform<DataFrame> for LabelEncoder {
             ))
         })?;
 
+        let encoded = encode::<UInt32Type>(ca, column, |v| mapping.get(v).map(|&i| i as u32));
         if self.handle_unknown == HandleUnknown::Error
+            && encoded.null_count() > ca.null_count()
             && let Some(unseen) = ca.iter().flatten().find(|v| !mapping.contains_key(*v))
         {
             return Err(Error::InvalidInput(format!(
@@ -685,14 +736,7 @@ impl Transform<DataFrame> for LabelEncoder {
                  .handle_unknown(HandleUnknown::Ignore) to encode unseen classes as null."
             )));
         }
-        let encoded: ChunkedArray<UInt32Type> = ca
-            .iter()
-            .map(|opt| opt.and_then(|v| mapping.get(v).copied().map(|x| x as u32)))
-            .collect();
-
-        let mut series = encoded.into_series();
-        series.rename(s.name().clone());
-        DataFrame::new(x.height(), vec![Column::from(series)])
+        DataFrame::new(x.height(), vec![encoded.into_column()])
             .map_err(|e| Error::Computation(e.to_string()))
     }
 }
@@ -725,7 +769,7 @@ impl Transform<DataFrame> for LabelEncoder {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrdinalEncoder {
     fitted: bool,
-    categories: Option<Vec<(String, HashMap<String, u32>)>>,
+    categories: Option<Vec<(String, CategoryMap<u32>)>>,
     handle_unknown: HandleUnknown,
 }
 
@@ -800,22 +844,12 @@ impl Fit<DataFrame> for OrdinalEncoder {
                     .into(),
             ));
         }
-        let mut cats = Vec::new();
-
-        for col in x.columns() {
-            let name = col.name().to_string();
-            let classes = column_unique_strings(col)?;
-            // An all-null column keeps an empty mapping, so it stays in the
-            // output (all null) instead of disappearing (issue #203).
-
-            let mapping: HashMap<String, u32> = classes
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.clone(), i as u32))
-                .collect();
-
-            cats.push((name, mapping));
-        }
+        // An all-null column keeps an empty mapping, so it stays in the
+        // output (all null) instead of disappearing (issue #203).
+        let cats = map_columns(x.columns(), x.height(), |col| {
+            let mapping = category_ids(column_unique_strings(col)?);
+            Ok((col.name().to_string(), mapping))
+        })?;
 
         self.categories = Some(cats);
         self.fitted = true;
@@ -827,8 +861,6 @@ impl Transform<DataFrame> for OrdinalEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let mut out_cols = Vec::new();
-
         let cats = fitted_state(
             self.fitted,
             self.categories.as_ref(),
@@ -837,10 +869,12 @@ impl Transform<DataFrame> for OrdinalEncoder {
         )?;
 
         let fitted_names: Vec<&String> = cats.iter().map(|(n, _)| n).collect();
-        for (name, mapping) in cats {
+        let out_cols = map_columns(cats, x.height(), |(name, mapping)| {
             let ca = fitted_strings(&x, name, &fitted_names, "OrdinalEncoder")?;
 
+            let encoded = encode::<UInt32Type>(ca, name, |v| mapping.get(v).copied());
             if self.handle_unknown == HandleUnknown::Error
+                && encoded.null_count() > ca.null_count()
                 && let Some(unseen) = ca.iter().flatten().find(|v| !mapping.contains_key(*v))
             {
                 return Err(Error::InvalidInput(format!(
@@ -850,15 +884,8 @@ impl Transform<DataFrame> for OrdinalEncoder {
                      categories as null."
                 )));
             }
-            let encoded: ChunkedArray<UInt32Type> = ca
-                .iter()
-                .map(|opt| opt.and_then(|v| mapping.get(v).copied()))
-                .collect();
-
-            let mut series = encoded.into_series();
-            series.rename(name.as_str().into());
-            out_cols.push(Column::from(series));
-        }
+            Ok(encoded.into_column())
+        })?;
 
         DataFrame::new(x.height(), out_cols).map_err(|e| Error::Computation(e.to_string()))
     }
@@ -899,7 +926,7 @@ impl Transform<DataFrame> for OrdinalEncoder {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CountEncoder {
     fitted: bool,
-    counts: Option<Vec<(String, HashMap<String, u32>)>>,
+    counts: Option<Vec<(String, CategoryMap<u32>)>>,
 }
 
 impl CountEncoder {
@@ -934,24 +961,14 @@ impl Fit<DataFrame> for CountEncoder {
                     .into(),
             ));
         }
-        let mut counts = Vec::new();
-
-        for col in x.columns() {
-            // Non-string columns are ignored; only String columns are counted.
-            let Some(ca) = str_values(col) else {
-                continue;
-            };
-            let name = col.name().to_string();
-
-            let mut mapping: HashMap<String, u32> = HashMap::new();
-            for opt in ca.iter().flatten() {
-                *mapping.entry(opt.to_string()).or_insert(0) += 1;
-            }
-
-            // An all-null column keeps an empty mapping, so it stays in the
-            // output (all null) instead of disappearing (issue #203).
-            counts.push((name, mapping));
-        }
+        // An all-null column keeps an empty mapping, so it stays in the
+        // output (all null) instead of disappearing (issue #203).
+        let columns: Vec<_> = x.columns().iter().filter_map(str_values).collect();
+        let counts = map_columns(&columns, x.height(), |ca| {
+            let counts = category_counts(ca).into_iter();
+            let mapping = counts.map(|(category, n)| (category.to_string(), n));
+            Ok((ca.name().to_string(), mapping.collect()))
+        })?;
 
         if counts.is_empty() {
             return Err(Error::InvalidInput(
@@ -971,8 +988,6 @@ impl Transform<DataFrame> for CountEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let mut out_cols = Vec::new();
-
         let counts = fitted_state(
             self.fitted,
             self.counts.as_ref(),
@@ -981,18 +996,11 @@ impl Transform<DataFrame> for CountEncoder {
         )?;
 
         let fitted_names: Vec<&String> = counts.iter().map(|(n, _)| n).collect();
-        for (name, mapping) in counts {
+        let out_cols = map_columns(counts, x.height(), |(name, mapping)| {
             let ca = fitted_strings(&x, name, &fitted_names, "CountEncoder")?;
-
-            let encoded: ChunkedArray<UInt32Type> = ca
-                .iter()
-                .map(|opt| opt.map(|v| mapping.get(v).copied().unwrap_or(0)))
-                .collect();
-
-            let mut series = encoded.into_series();
-            series.rename(name.as_str().into());
-            out_cols.push(Column::from(series));
-        }
+            let count = |v: &str| Some(mapping.get(v).copied().unwrap_or(0));
+            Ok(encode::<UInt32Type>(ca, name, count).into_column())
+        })?;
 
         DataFrame::new(x.height(), out_cols).map_err(|e| Error::Computation(e.to_string()))
     }
@@ -1031,7 +1039,7 @@ impl Transform<DataFrame> for CountEncoder {
 pub struct FrequencyEncoder {
     fitted: bool,
     column_names: Option<Vec<String>>,
-    mappings: Option<Vec<HashMap<String, f64>>>,
+    mappings: Option<Vec<CategoryMap<f64>>>,
 }
 
 impl FrequencyEncoder {
@@ -1069,36 +1077,18 @@ impl Fit<DataFrame> for FrequencyEncoder {
             ));
         }
 
-        let mut names = Vec::new();
-        let mut mappings = Vec::new();
-
-        for col in x.columns() {
-            // Non-string columns are ignored; only String columns are encoded.
-            let Some(ca) = str_values(col) else {
-                continue;
-            };
-            let name = col.name().to_string();
-
-            let mut mapping: HashMap<String, f64> = HashMap::new();
-            let mut total: u64 = 0;
-            for opt in ca.iter().flatten() {
-                *mapping.entry(opt.to_string()).or_insert(0.0) += 1.0;
-                total += 1;
-            }
-
-            // An all-null column keeps an empty mapping, so it stays in the
-            // output (all null) instead of disappearing (issue #203).
-            // Normalize counts to relative frequencies (proportions in [0, 1]).
+        // An all-null column keeps an empty mapping, so it stays in the output
+        // (all null) instead of disappearing (issue #203).
+        let columns: Vec<_> = x.columns().iter().filter_map(str_values).collect();
+        let names: Vec<String> = columns.iter().map(|c| c.name().to_string()).collect();
+        let mappings = map_columns(&columns, x.height(), |ca| {
             // The denominator is the number of non-null observations, so the
             // frequencies of a column sum to 1.0 even when nulls are present.
-            let total_f = total as f64;
-            for v in mapping.values_mut() {
-                *v /= total_f;
-            }
-
-            names.push(name);
-            mappings.push(mapping);
-        }
+            let total = (ca.len() - ca.null_count()) as f64;
+            let counts = category_counts(ca).into_iter();
+            let mapping = counts.map(|(category, n)| (category.to_string(), f64::from(n) / total));
+            Ok(mapping.collect())
+        })?;
 
         if names.is_empty() {
             return Err(Error::InvalidInput(
@@ -1119,8 +1109,6 @@ impl Transform<DataFrame> for FrequencyEncoder {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let mut out_cols = Vec::new();
-
         let names = fitted_state(
             self.fitted,
             self.column_names.as_ref(),
@@ -1135,18 +1123,12 @@ impl Transform<DataFrame> for FrequencyEncoder {
         )?;
         ensure_consistent(names.len() == mappings.len(), "FrequencyEncoder")?;
 
-        for (name, mapping) in names.iter().zip(mappings.iter()) {
+        let fitted: Vec<_> = names.iter().zip(mappings).collect();
+        let out_cols = map_columns(&fitted, x.height(), |(name, mapping)| {
             let ca = fitted_strings(&x, name, names, "FrequencyEncoder")?;
-
-            let encoded: ChunkedArray<Float64Type> = ca
-                .iter()
-                .map(|opt| opt.map(|v| mapping.get(v).copied().unwrap_or(0.0)))
-                .collect();
-
-            let mut series = encoded.into_series();
-            series.rename(name.as_str().into());
-            out_cols.push(Column::from(series));
-        }
+            let frequency = |v: &str| Some(mapping.get(v).copied().unwrap_or(0.0));
+            Ok(encode::<Float64Type>(ca, name, frequency).into_column())
+        })?;
 
         DataFrame::new(x.height(), out_cols).map_err(|e| Error::Computation(e.to_string()))
     }
@@ -1202,7 +1184,7 @@ impl Transform<DataFrame> for FrequencyEncoder {
 pub struct BinaryEncoder {
     fitted: bool,
     column_names: Option<Vec<String>>,
-    category_ids: Option<Vec<HashMap<String, u32>>>,
+    category_ids: Option<Vec<CategoryMap<u32>>>,
     n_bits: Option<Vec<usize>>,
 }
 
@@ -1298,23 +1280,20 @@ impl Fit<DataFrame> for BinaryEncoder {
         let mut ids = Vec::new();
         let mut bits = Vec::new();
 
-        for col in x.columns() {
-            // Non-string columns are ignored; only String columns are encoded.
-            if col.dtype() != &DataType::String {
-                continue;
-            }
-            let name = col.name().to_string();
-            let unique = column_unique_strings(col)?;
-
+        let columns = string_columns(&x);
+        let categories = map_columns(&columns, x.height(), |col| {
+            Ok(category_ids(column_unique_strings(col)?))
+        })?;
+        for (col, mapping) in columns.iter().zip(categories) {
             // Skip columns with no observed (non-null) category.
-            if unique.is_empty() {
+            if mapping.is_empty() {
                 continue;
             }
 
-            // Smallest number of bits that can represent `unique.len()`
+            // Smallest number of bits that can represent `mapping.len()`
             // distinct IDs; a single category still gets one (all-zero) bit
             // column. Integer arithmetic keeps this exact.
-            let n_categories = unique.len();
+            let n_categories = mapping.len();
             debug_assert!(
                 n_categories <= u32::MAX as usize,
                 "BinaryEncoder: too many categories to assign u32 IDs"
@@ -1326,13 +1305,7 @@ impl Fit<DataFrame> for BinaryEncoder {
                 n_bits += 1;
             }
 
-            let mapping: HashMap<String, u32> = unique
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.clone(), i as u32))
-                .collect();
-
-            names.push(name);
+            names.push(col.name().to_string());
             ids.push(mapping);
             bits.push(n_bits);
         }
@@ -1406,42 +1379,34 @@ impl Transform<DataFrame> for BinaryEncoder {
             .enumerate()
             .map(|(i, n)| (n.as_str(), i))
             .collect();
-        let mut out_cols: Vec<Column> = Vec::new();
-
-        for col in x.columns() {
+        let out_cols = map_columns(x.columns(), x.height(), |col| {
             let name = col.name();
-            match fitted_idx.get(name.as_str()) {
-                Some(&i) => {
-                    let ca = col.as_materialized_series().str().map_err(|e| {
-                        Error::InvalidInput(format!(
-                            "BinaryEncoder.transform: column '{}' has dtype {}; expected String. {}",
-                            name,
-                            col.dtype(),
-                            e
-                        ))
-                    })?;
-                    let mapping = &ids[i];
-                    let n_bits = bits[i];
-
-                    for j in 0..n_bits {
-                        let bit_name = format!("{name}_bit_{j}");
-                        // Bit `j` is the `2^j`-place bit of the fitted category ID.
-                        let encoded: ChunkedArray<UInt32Type> = ca
-                            .iter()
-                            .map(|value| {
-                                value
-                                    .and_then(|category| mapping.get(category).copied())
-                                    .map(|id| (id >> j as u32) & 1)
-                            })
-                            .collect();
-                        let mut series = encoded.into_series();
-                        series.rename(bit_name.as_str().into());
-                        out_cols.push(Column::from(series));
-                    }
-                }
-                None => out_cols.push(col.clone()),
-            }
-        }
+            let Some(&i) = fitted_idx.get(name.as_str()) else {
+                return Ok(vec![col.clone()]);
+            };
+            let ca = col.as_materialized_series().str().map_err(|e| {
+                Error::InvalidInput(format!(
+                    "BinaryEncoder.transform: column '{}' has dtype {}; expected String. {}",
+                    name,
+                    col.dtype(),
+                    e
+                ))
+            })?;
+            // Look each row up once. Every bit column then only shifts the IDs
+            // and shares their validity.
+            let ids = encode::<UInt32Type>(ca, name, |v| ids[i].get(v).copied());
+            let positions: Vec<usize> = (0..bits[i]).collect();
+            map_columns(&positions, x.height(), |&j| {
+                // Bit `j` is the `2^j`-place bit of the fitted category ID.
+                let bit = ids.apply_values(|id| (id >> j as u32) & 1);
+                Ok(bit
+                    .with_name(format!("{name}_bit_{j}").into())
+                    .into_column())
+            })
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
 
         DataFrame::new(x.height(), out_cols).map_err(|e| Error::Computation(e.to_string()))
     }
@@ -1604,7 +1569,88 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        /// Every encoder that looks a row up once matches a direct search of
+        /// the training rows, for repeated, unseen, empty and null values.
+        #[test]
+        fn prop_category_lookups_match_a_direct_search(
+            train in proptest::collection::vec(proptest::option::of("[a-c]{0,2}"), 1..60),
+            test in proptest::collection::vec(proptest::option::of("[a-d]{0,2}"), 0..60),
+        ) {
+            let seen: Vec<&str> = train.iter().flatten().map(String::as_str).collect();
+            proptest::prop_assume!(!seen.is_empty());
+            let sorted: std::collections::BTreeSet<&str> = seen.iter().copied().collect();
+            let count = |v: &str| seen.iter().filter(|s| **s == v).count() as u32;
+            let expected = |f: &dyn Fn(&str) -> Option<u32>| -> Vec<Option<u32>> {
+                test.iter().map(|v| v.as_deref().and_then(f)).collect()
+            };
+            let id = |v: &str| sorted.iter().position(|c| *c == v).map(|i| i as u32);
+
+            let frame = |rows: &[Option<String>]| {
+                let rows: Vec<Option<&str>> = rows.iter().map(Option::as_deref).collect();
+                opt_str_frame("x", &rows)
+            };
+            let (train, test) = (frame(&train), frame(&test));
+
+            let mut binary = BinaryEncoder::new();
+            binary.fit(train.clone()).unwrap();
+            let out = binary.transform(test.clone()).unwrap();
+            for j in 0..out.width() {
+                proptest::prop_assert_eq!(
+                    u32_values(&out, &format!("x_bit_{j}")),
+                    expected(&|v| id(v).map(|id| (id >> j) & 1))
+                );
+            }
+
+            let mut ordinal = OrdinalEncoder::new().handle_unknown(HandleUnknown::Ignore);
+            ordinal.fit(train.clone()).unwrap();
+            let out = ordinal.transform(test.clone()).unwrap();
+            proptest::prop_assert_eq!(u32_values(&out, "x"), expected(&id));
+
+            let mut counts = CountEncoder::new();
+            counts.fit(train.clone()).unwrap();
+            let out = counts.transform(test.clone()).unwrap();
+            proptest::prop_assert_eq!(u32_values(&out, "x"), expected(&|v| Some(count(v))));
+
+            let mut frequencies = FrequencyEncoder::new();
+            frequencies.fit(train).unwrap();
+            let out = frequencies.transform(test.clone()).unwrap();
+            let frequency = |v: &str| f64::from(count(v)) / seen.len() as f64;
+            let test = test.column("x").unwrap().str().unwrap();
+            let expected: Vec<Option<f64>> = test.iter().map(|v| v.map(frequency)).collect();
+            let out: Vec<Option<f64>> = out.column("x").unwrap().f64().unwrap().iter().collect();
+            proptest::prop_assert_eq!(out, expected);
+        }
+    }
+
     use super::*;
+
+    /// The frame is large enough for rayon with `--features parallel`, and the
+    /// first bad column is the slowest one to fail.
+    #[test]
+    fn the_first_failing_column_decides_the_error() {
+        let rows = 4_000;
+        let column = |name: usize, last: &str| {
+            let mut values = vec!["seen"; rows];
+            values[rows - 1] = last;
+            Column::from(Series::new(name.to_string().into(), values))
+        };
+        let train: Vec<Column> = (0..32).map(|i| column(i, "seen")).collect();
+        let mut enc = OrdinalEncoder::new();
+        enc.fit(DataFrame::new(rows, train.clone()).unwrap())
+            .unwrap();
+
+        let mut test = train;
+        test[3] = column(3, "new");
+        for bad in &mut test[4..] {
+            *bad = Column::new(bad.name().clone(), vec![0i32; rows]);
+        }
+        let test = DataFrame::new(rows, test).unwrap();
+        let err = enc.transform(test.clone()).unwrap_err().to_string();
+        assert!(err.contains("column '3' has category 'new'"), "got: {err}");
+        let err = enc.fit(test).unwrap_err().to_string();
+        assert!(err.contains("column '4' has dtype i32"), "got: {err}");
+    }
 
     #[test]
     fn encoders_report_their_fitted_categories() {

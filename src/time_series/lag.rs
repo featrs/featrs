@@ -6,6 +6,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 use std::collections::HashSet;
 
@@ -133,7 +134,7 @@ impl Transform<DataFrame> for Lagger {
         if !self.fitted {
             return Err(Error::NotFitted("Lagger has not been fitted.".into()));
         }
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         for col in &self.columns {
             let s = out.column(col.as_str()).map_err(|e| {
@@ -152,7 +153,7 @@ impl Transform<DataFrame> for Lagger {
             }
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 

@@ -9,8 +9,12 @@
 //! column are never considered duplicates, even when their values coincide.
 //! `NaN` follows polars' total-order semantics: `NaN` is equal to `NaN`.
 //!
-//! Complexity: the naive pairwise comparison is O(rows × columns²), which is
-//! fine for typical column counts; hash-based grouping is not used.
+//! Complexity: `fit` hashes a few sampled rows of every column and compares only
+//! columns whose samples tie. When many tie, it hashes all their rows too and
+//! compares only columns that share that hash. That is O(rows × columns) for
+//! flat dtypes. Nested dtypes, and columns holding nulls under
+//! `consider_nulls(true)`, are still compared pair by pair, which is
+//! O(rows × columns²) at worst.
 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{fitted_state, subset_names};
@@ -130,6 +134,130 @@ fn columns_are_duplicates(a: &Column, b: &Column, consider_nulls: bool) -> Resul
     }
 }
 
+/// How many rows of each column are hashed before any columns are compared.
+const SAMPLE_ROWS: usize = 64;
+
+/// How many distinct columns of one sample a column is compared with before its
+/// rows are hashed, since a few comparisons cost less than a hash.
+const DIRECT_COMPARISONS: usize = 4;
+
+/// How many rows [`hash_column`] hashes at a time, which bounds its buffer.
+const HASH_BLOCK_ROWS: usize = 1 << 16;
+
+/// Marks a null in a row sample. A value that happens to hash to it only costs
+/// an extra comparison.
+const NULL_HASH: u64 = 0;
+
+/// Whether `dtype` stores one plain value per row.
+///
+/// For these dtypes polars hashes two rows alike whenever it compares them as
+/// equal: all `NaN` payloads are one value, and so are both zeros.
+pub(super) fn is_flat(dtype: &DataType) -> bool {
+    dtype.is_primitive()
+        || dtype.is_decimal()
+        || dtype.is_temporal()
+        || dtype.is_categorical()
+        || dtype.is_enum()
+}
+
+/// Hash each row of `col` into `hashes`, or return `None` for a dtype that is
+/// left to pairwise comparison.
+fn hash_rows(col: &Column, hashes: &mut Vec<u64>) -> Option<()> {
+    if !is_flat(col.dtype()) {
+        return None;
+    }
+    col.vec_hash(PlSeedableRandomStateQuality::fixed(), hashes)
+        .ok()
+}
+
+/// Hash the given rows of `col`, with [`NULL_HASH`] for nulls.
+fn sample_hashes(col: &Column, rows: &IdxCa) -> Option<Vec<u64>> {
+    let sample = col.take(rows).ok()?;
+    let mut hashes = Vec::new();
+    hash_rows(&sample, &mut hashes)?;
+    if sample.null_count() > 0 {
+        for (hash, is_null) in hashes.iter_mut().zip(sample.is_null().no_null_iter()) {
+            if is_null {
+                *hash = NULL_HASH;
+            }
+        }
+    }
+    Some(hashes)
+}
+
+/// Hash every row of `col` into one value.
+fn hash_column(col: &Column) -> Option<u64> {
+    let mut digest = 0u64;
+    let mut hashes = Vec::new();
+    for start in (0..col.len()).step_by(HASH_BLOCK_ROWS) {
+        hash_rows(&col.slice(start as i64, HASH_BLOCK_ROWS), &mut hashes)?;
+        digest = hashes.iter().fold(digest, |digest, hash| {
+            digest
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(*hash)
+        });
+    }
+    Some(digest)
+}
+
+/// Mark in `dropped` each hashable column that strictly duplicates an earlier
+/// hashable one. `samples` holds `None` for the columns to leave alone.
+///
+/// Hashes only rule pairs out: a column is dropped only after
+/// [`columns_are_duplicates`] confirms it, so a collision cannot drop one.
+fn drop_strict_duplicates(
+    cols: &[Column],
+    samples: &[Option<&[u64]>],
+    dropped: &mut [bool],
+) -> Result<()> {
+    let mut groups: PlHashMap<&[u64], Vec<usize>> = PlHashMap::new();
+    for (i, sample) in samples.iter().enumerate() {
+        if let Some(sample) = sample {
+            groups.entry(sample).or_default().push(i);
+        }
+    }
+    let is_duplicate_of_any = |earlier: &[usize], i: usize| -> Result<bool> {
+        for &j in earlier {
+            if columns_are_duplicates(&cols[j], &cols[i], false)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    for group in groups.into_values() {
+        // Strict equality is transitive for flat dtypes, so a kept column
+        // stands in for the ones it already replaced.
+        let mut kept: Vec<usize> = Vec::new();
+        let mut kept_by_hash: PlHashMap<Option<u64>, Vec<usize>> = PlHashMap::new();
+        for i in group {
+            if is_duplicate_of_any(&kept, i)? {
+                dropped[i] = true;
+            } else if kept.len() < DIRECT_COMPARISONS {
+                kept.push(i);
+            } else {
+                let same_hash = kept_by_hash.entry(hash_column(&cols[i])).or_default();
+                if is_duplicate_of_any(same_hash, i)? {
+                    dropped[i] = true;
+                } else {
+                    same_hash.push(i);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether two row samples prove their columns different even when a null
+/// equals any value.
+fn samples_differ(a: Option<&[u64]>, b: Option<&[u64]>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    a.iter()
+        .zip(b)
+        .any(|(a, b)| a != b && *a != NULL_HASH && *b != NULL_HASH)
+}
+
 impl Fit<DataFrame> for DuplicateColumnRemover {
     type Output = ();
 
@@ -155,24 +283,46 @@ impl Fit<DataFrame> for DuplicateColumnRemover {
         }
 
         let cols = x.columns();
-        // Keep the leftmost column of each duplicate group. Permissive null
-        // equality is not transitive, so every column is compared against ALL
-        // earlier input columns (not just survivors): a column that duplicates
-        // any earlier column is removed, keeping only the first. The first
-        // column always survives, so `selected` can never be empty.
-        let mut survivors: Vec<usize> = Vec::new();
-        'columns: for i in 0..cols.len() {
-            for j in 0..i {
-                if columns_are_duplicates(&cols[j], &cols[i], self.consider_nulls)? {
-                    continue 'columns;
+        let rows: IdxCa = (0..x.height() as IdxSize)
+            .step_by(x.height().div_ceil(SAMPLE_ROWS))
+            .collect_ca(PlSmallStr::EMPTY);
+        let samples: Vec<_> = cols.iter().map(|c| sample_hashes(c, &rows)).collect();
+
+        // Keep the leftmost column of each duplicate group: a column that
+        // duplicates any earlier column is removed. The first column always
+        // survives, so `selected` can never be empty.
+        let mut dropped = vec![false; cols.len()];
+        // Permissive null equality is the strict one for columns without
+        // nulls, but with them it is neither hashable nor transitive.
+        let hashed: Vec<Option<&[u64]>> = samples
+            .iter()
+            .zip(cols)
+            .map(|(s, col)| {
+                s.as_deref()
+                    .filter(|_| !(self.consider_nulls && col.has_nulls()))
+            })
+            .collect();
+        drop_strict_duplicates(cols, &hashed, &mut dropped)?;
+        if hashed.contains(&None) {
+            // Compare the other pairs one by one, against ALL earlier columns
+            // and not just the survivors.
+            for i in 0..cols.len() {
+                for j in 0..i {
+                    if dropped[i] {
+                        break;
+                    }
+                    dropped[i] = (hashed[i].is_none() || hashed[j].is_none())
+                        && !samples_differ(samples[j].as_deref(), samples[i].as_deref())
+                        && columns_are_duplicates(&cols[j], &cols[i], self.consider_nulls)?;
                 }
             }
-            survivors.push(i);
         }
 
-        let selected = survivors
+        let selected = cols
             .iter()
-            .map(|&i| cols[i].name().to_string())
+            .zip(dropped)
+            .filter(|(_, dropped)| !dropped)
+            .map(|(col, _)| col.name().to_string())
             .collect();
         self.selected_columns = Some(selected);
         self.fitted = true;
@@ -211,6 +361,78 @@ impl FeatureNamesOut for DuplicateColumnRemover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cells that polars compares as equal in several bit patterns, plus nulls.
+    fn cell() -> impl proptest::strategy::Strategy<Value = Option<f64>> {
+        let other_nan = f64::from_bits(0xfff8_0000_0000_1234);
+        proptest::sample::select(vec![
+            None,
+            Some(0.0),
+            Some(-0.0),
+            Some(f64::NAN),
+            Some(other_nan),
+            Some(1.0),
+        ])
+    }
+
+    proptest::proptest! {
+        /// Hashing must select what comparing every pair of columns selects.
+        /// Every column is `base` with up to two cells replaced. Rows 1 and
+        /// 199 are not sampled, so many distinct columns share a sample.
+        #[test]
+        fn prop_matches_pairwise_comparison(
+            base in proptest::collection::vec(cell(), 200),
+            fill_nulls: bool,
+            edits in proptest::collection::vec(
+                proptest::collection::vec(
+                    (proptest::sample::select(vec![0usize, 1, 199]), cell()),
+                    0..3,
+                ),
+                2..24,
+            ),
+        ) {
+            let cols: Vec<Column> = edits
+                .iter()
+                .enumerate()
+                .map(|(i, edits)| {
+                    let mut values = base.clone();
+                    if fill_nulls {
+                        values.iter_mut().for_each(|v| *v = v.or(Some(2.0)));
+                    }
+                    for &(row, value) in edits {
+                        values[row] = value;
+                    }
+                    let name = PlSmallStr::from(format!("c{i}"));
+                    match i % 4 {
+                        // A second dtype, and one that is not hashed.
+                        2 => Series::new(name, values).cast(&DataType::Float32).unwrap(),
+                        3 => values
+                            .iter()
+                            .map(|v| v.map(|v| Series::new("".into(), [v])))
+                            .collect::<ListChunked>()
+                            .with_name(name)
+                            .into_series(),
+                        _ => Series::new(name, values),
+                    }
+                    .into()
+                })
+                .collect();
+            for consider_nulls in [false, true] {
+                let mut expected = Vec::new();
+                for (i, col) in cols.iter().enumerate() {
+                    let duplicate = cols[..i]
+                        .iter()
+                        .any(|c| columns_are_duplicates(c, col, consider_nulls).unwrap());
+                    if !duplicate {
+                        expected.push(col.name().to_string());
+                    }
+                }
+                let mut remover = DuplicateColumnRemover::new().consider_nulls(consider_nulls);
+                remover.fit(DataFrame::new(200, cols.clone()).unwrap()).unwrap();
+                proptest::prop_assert_eq!(remover.selected_columns.unwrap(), expected);
+            }
+        }
+    }
 
     fn make_df() -> DataFrame {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0]));

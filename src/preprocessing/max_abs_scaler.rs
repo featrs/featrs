@@ -12,8 +12,7 @@ use crate::util::{
 };
 use polars::prelude::*;
 
-use crate::streaming::online_stats::PerColumnOnlineStatistics;
-use crate::streaming::partial_fit::require_started;
+use crate::streaming::batch_columns::{BatchColumns, batch_column, for_each_task};
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 use crate::traits::streaming::FitPartial;
@@ -58,9 +57,53 @@ pub struct MaxAbsScaler {
     fitted: bool,
     max_abs: Option<Vec<f64>>,
     column_names: Option<Vec<String>>,
-    /// Running statistics of a batched fit ([`FitPartial`]).
+    /// Running maxima of a batched fit ([`FitPartial`]).
     #[cfg_attr(feature = "serde", serde(skip))]
-    partial: Option<PerColumnOnlineStatistics>,
+    partial: Option<MaxAbsPartial>,
+}
+
+/// Per-column largest finite absolute value over the batches of a batched
+/// fit. `None` until a batch holds a non-null, finite value.
+struct MaxAbsPartial {
+    columns: BatchColumns,
+    max_abs: Vec<Option<f64>>,
+}
+
+/// The largest of `seen` and the absolute values of the non-null, finite
+/// values of `ca`: NaN and ±Inf must not poison the learned maximum
+/// (NaN-checked aggregation, cf. issue #35).
+fn max_finite_abs(seen: Option<f64>, ca: &Float64Chunked) -> Option<f64> {
+    /// Below every absolute value.
+    const NONE: f64 = -1.0;
+    // Two selects rather than one condition: scattered NaN would make a branch
+    // unpredictable.
+    let larger = |seen: f64, v: f64| {
+        let abs = if v.is_finite() { v.abs() } else { NONE };
+        if abs > seen { abs } else { seen }
+    };
+    // Independent maxima, which the compiler can turn into SIMD code.
+    let mut lanes = [seen.unwrap_or(NONE); 8];
+    for arr in ca.downcast_iter() {
+        let values = arr.values().as_slice();
+        match arr.validity().filter(|valid| valid.unset_bits() > 0) {
+            Some(valid) => {
+                for (&v, ok) in values.iter().zip(valid) {
+                    lanes[0] = larger(lanes[0], if ok { v } else { f64::NAN });
+                }
+            }
+            None => {
+                let (rows, rest) = values.as_chunks::<8>();
+                for row in rows {
+                    for (seen, &v) in lanes.iter_mut().zip(row) {
+                        *seen = larger(*seen, v);
+                    }
+                }
+                lanes[0] = rest.iter().fold(lanes[0], |seen, &v| larger(seen, v));
+            }
+        }
+    }
+    let max = lanes.into_iter().fold(NONE, f64::max);
+    (max != NONE).then_some(max)
 }
 
 impl MaxAbsScaler {
@@ -138,15 +181,7 @@ impl Fit<DataFrame> for MaxAbsScaler {
 
         for name in &col_names {
             let ca = f64_column(&x, name, "MaxAbsScaler", "fit")?;
-            // Non-null, finite values only: NaN and ±Inf must not poison the
-            // learned maximum (NaN-checked aggregation, cf. issue #35).
-            let col_max_abs = ca
-                .iter()
-                .flatten()
-                .filter(|v| v.is_finite())
-                .map(f64::abs)
-                .reduce(f64::max);
-            max_abs.push(Self::checked_max_abs(name, col_max_abs)?);
+            max_abs.push(Self::checked_max_abs(name, max_finite_abs(None, ca))?);
         }
 
         self.max_abs = Some(max_abs);
@@ -161,12 +196,27 @@ impl Fit<DataFrame> for MaxAbsScaler {
 /// bit.
 impl FitPartial<DataFrame> for MaxAbsScaler {
     fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+        const WHO: &str = "MaxAbsScaler.partial_fit";
         if x.height() == 0 {
             return Ok(());
         }
-        self.partial
-            .get_or_insert_with(PerColumnOnlineStatistics::new)
-            .add_batch(&x, "MaxAbsScaler.partial_fit")?;
+        // Everything that can fail comes before the first update, so a
+        // rejected batch changes nothing.
+        if let Some(partial) = &self.partial {
+            partial.columns.check(&x, WHO)?;
+        } else {
+            let columns = BatchColumns::from_first_batch(&x, WHO)?;
+            let max_abs = vec![None; columns.names().len()];
+            self.partial = Some(MaxAbsPartial { columns, max_abs });
+        }
+        if let Some(MaxAbsPartial { columns, max_abs }) = &mut self.partial {
+            let cells = x.height().saturating_mul(max_abs.len());
+            let tasks = columns.names().iter().zip(max_abs);
+            for_each_task(tasks, cells, |(name, seen)| {
+                *seen = max_finite_abs(*seen, batch_column(&x, name, WHO)?);
+                Ok(())
+            })?;
+        }
         self.fitted = false;
         self.max_abs = None;
         self.column_names = None;
@@ -177,16 +227,19 @@ impl FitPartial<DataFrame> for MaxAbsScaler {
         self.fitted = false;
         self.max_abs = None;
         self.column_names = None;
-        let stats = require_started(self.partial.as_ref(), "MaxAbsScaler")?;
-        let mut names = Vec::new();
-        let mut max_abs = Vec::new();
-        for (name, col) in stats.iter() {
-            let col_max_abs = (col.count() > 0).then(|| col.min().abs().max(col.max().abs()));
-            max_abs.push(Self::checked_max_abs(name, col_max_abs)?);
-            names.push(name.to_owned());
-        }
+        let partial = self.partial.as_ref().ok_or_else(|| {
+            Error::InvalidInput(
+                "MaxAbsScaler.finalize_fit: no batch with rows was passed to partial_fit.".into(),
+            )
+        })?;
+        let names = partial.columns.names();
+        let max_abs = names
+            .iter()
+            .zip(&partial.max_abs)
+            .map(|(name, &max_abs)| Self::checked_max_abs(name, max_abs))
+            .collect::<Result<Vec<_>>>()?;
         self.max_abs = Some(max_abs);
-        self.column_names = Some(names);
+        self.column_names = Some(names.to_vec());
         self.fitted = true;
         Ok(())
     }
@@ -658,5 +711,44 @@ mod tests {
     #[test]
     fn test_reports_invertible() {
         assert!(MaxAbsScaler::new().is_invertible());
+    }
+
+    proptest::proptest! {
+        /// The largest absolute value, over any chunks and starting point, is
+        /// the one a plain fold over the non-null, finite values finds.
+        #[test]
+        fn prop_max_finite_abs_matches_a_plain_fold(
+            chunks in proptest::collection::vec(
+                proptest::collection::vec((0usize..12, -1e3f64..1e3), 0..40),
+                1..4,
+            ),
+            seen in proptest::option::of(0.0f64..1e3),
+        ) {
+            let mut ca = Float64Chunked::from_vec("x".into(), Vec::new());
+            for chunk in &chunks {
+                let values = chunk.iter().map(|&(pick, v)| match pick {
+                    0 => f64::NAN,
+                    1 => f64::NEG_INFINITY,
+                    2 => -0.0,
+                    3 => -f64::MAX,
+                    // Garbage under a null must not count.
+                    4 => f64::MAX,
+                    _ => v,
+                });
+                let has_nulls = chunk.len() % 2 == 0;
+                let validity = has_nulls.then(|| chunk.iter().map(|&(pick, _)| pick != 4).collect());
+                let chunk = Float64Chunked::from_vec_validity("x".into(), values.collect(), validity);
+                ca.append(&chunk).unwrap();
+            }
+            let expected = ca
+                .iter()
+                .flatten()
+                .filter(|v| v.is_finite())
+                .map(f64::abs)
+                .chain(seen)
+                .reduce(f64::max);
+            let got = max_finite_abs(seen, &ca);
+            proptest::prop_assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
+        }
     }
 }

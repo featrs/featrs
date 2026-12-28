@@ -66,7 +66,7 @@ against `main` at `0b36a7e`.
 |---|---|---|---|
 | `replace_f64_column`: StandardScaler, MinMaxScaler, RobustScaler and other element-wise transforms | #628 | 4.2–5.4 ms | 0.9–1.9 ms (2.5–4.9x) |
 | `RollingAggregator` min/max, 100k rows, window 1000 | #629 | 136 ms | 2.0 ms (~70x) |
-| `RollingAggregator` mean/sum (std) | #629 | 79 (137) ms | 57 (116) ms |
+| `RollingAggregator` mean/sum (std) | #629 | 79 (137) ms | 57 (116) ms, faster again since #767 |
 | `OneHotEncoder.transform`, 10k rows × 50 categories | #627 | 4.3 ms | 1.4 ms (3.1x) |
 | `KBinsDiscretizer` one-hot, 10k × 10 cols × 20 bins | #627 | 18.1 ms | 3.0 ms (6.0x) |
 | `Normalizer` L2, 10k × 100 | #630 | 11.8 ms | 3.8 ms (3.1x) |
@@ -143,34 +143,8 @@ at random columns) and to one xxh3 per cell. Options, from safest:
 - Offer a sparse output (CSR or a list of `(row, bucket, sign)`). This is a new
   API, not a drop-in change.
 
-### RobustScaler.fit (8.9 ms for 10k × 100)
-
-Each column calls Polars' `median()` and `quantile()` twice, and each call
-copies and selects again. Copy the finite values once and use
-`select_nth_unstable` for the three ranks. The catch: Polars interpolates as
-`lower + fraction * (upper - lower)`, and the result must use that exact
-formula (not `percentile_sorted`'s weighted form) to stay bit-identical. It
-must also keep the existing overflow fallback.
-
-### Rolling mean, sum and std (57–116 ms for 100k rows, window 1000)
-
-These remain O(n·w) because each window is summed from scratch. A sliding sum
-is O(n) but rounds differently, and with large values it can lose the
-residuals that #419 protects. Exact options:
-
-- A sliding exact accumulator, such as a two-sum with an error term or a
-  superaccumulator, rounded once per window. Check it bit for bit against
-  `window_mean` before replacing it.
-- Otherwise, offer the faster approximate kernels (Polars' `rolling_*`) behind
-  an explicit opt-in.
+### Rolling min and max with tied signed zeros
 
 Rolling min over data where both signed zeros tie as the extreme still uses the
 O(w) fold (116 ms on the worst case). Keeping the deque's choice of zero in line
 with `f64::min` on each target would remove that fallback.
-
-### `replace_f64_column_opt`
-
-This helper still collects an `Option` iterator. Its one production caller is
-`Binarizer`, whose mapping can emit a null. Build the values and a
-`BitmapBuilder` in one pass, then combine with the input validity, for the same
-kind of win as #628.

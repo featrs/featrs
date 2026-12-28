@@ -59,7 +59,7 @@
 //! subnormal mean. The minimum and maximum of a zero and a negative zero keep
 //! whichever was added first.
 
-use super::batch_columns::BatchColumns;
+use super::batch_columns::{BatchColumns, batch_column, for_each_task};
 use crate::traits::{Error, Result};
 use polars::prelude::*;
 #[cfg(feature = "quantiles")]
@@ -143,6 +143,14 @@ impl OnlineStatistics {
         }
     }
 
+    /// Whether this accumulator keeps a t-digest, which reads every value.
+    fn has_digest(&self) -> bool {
+        #[cfg(feature = "quantiles")]
+        return self.digest.is_some();
+        #[cfg(not(feature = "quantiles"))]
+        false
+    }
+
     /// Add one value. `NaN` and `±Inf` are counted by
     /// [`non_finite_count`](Self::non_finite_count) and otherwise skipped.
     pub fn add(&mut self, x: f64) {
@@ -164,9 +172,12 @@ impl OnlineStatistics {
         // Both terms are at most `f64::MAX / 4` in magnitude, so `y`, the
         // deltas and the mean below stay finite.
         let y = x * 0.25 - self.origin * 0.25;
-        let delta = y - self.quarter_mean;
-        self.quarter_mean += delta / self.count as f64;
-        self.quarter_m2 += delta * (y - self.quarter_mean);
+        welford(
+            &mut self.quarter_mean,
+            &mut self.quarter_m2,
+            self.count as f64,
+            y,
+        );
 
         #[cfg(feature = "quantiles")]
         if let Some(digest) = self.digest.as_mut() {
@@ -195,10 +206,21 @@ impl OnlineStatistics {
                 s.dtype()
             ))
         })?;
-        for x in ca.iter().flatten() {
-            self.add(x);
-        }
+        self.extend_chunked(ca);
         Ok(())
+    }
+
+    /// Add every non-null value of a column.
+    fn extend_chunked(&mut self, ca: &Float64Chunked) {
+        for arr in ca.downcast_iter() {
+            if arr.validity().is_none_or(|valid| valid.unset_bits() == 0) {
+                self.extend(arr.values().as_slice());
+            } else {
+                for &x in arr.iter().flatten() {
+                    self.add(x);
+                }
+            }
+        }
     }
 
     /// Merge the statistics of `other`, accumulated over different values,
@@ -451,6 +473,9 @@ impl PerColumnOnlineStatistics {
 
     /// Add every `Float64` column of a batch to its accumulator.
     ///
+    /// With the `parallel` cargo feature, the columns of a large batch are
+    /// spread over the rayon thread pool. The result is identical.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidInput`] if the first batch has no `Float64` column, or
@@ -473,13 +498,37 @@ impl PerColumnOnlineStatistics {
             }
         }
         let names = self.columns.as_ref().map_or(&[][..], BatchColumns::names);
-        for (name, stats) in names.iter().zip(&mut self.stats) {
-            let column = df.column(name).map_err(|e| {
-                Error::InvalidInput(format!("{who}: column '{name}' not found. {e}"))
-            })?;
-            stats.extend_series(column.as_materialized_series())?;
+        let columns = names.iter().zip(&mut self.stats);
+        let rows = df.height();
+        let cells = rows.saturating_mul(names.len());
+        if rows < MIN_LANE_ROWS || names.len() < MIN_LANE_COLUMNS {
+            return for_each_task(columns, cells, |(name, stats)| {
+                stats.extend_chunked(batch_column(df, name, who)?);
+                Ok(())
+            });
         }
-        Ok(())
+
+        // One accumulator spends its time waiting for the previous value's
+        // division. Columns do not depend on each other, so the plain ones are
+        // added several at a time.
+        let mut side_by_side = Vec::with_capacity(names.len());
+        let mut one_by_one = Vec::new();
+        for (name, stats) in columns {
+            let ca = batch_column(df, name, who)?;
+            if ca.null_count() == 0 && ca.chunks().len() == 1 && !stats.has_digest() {
+                side_by_side.push((stats, ca.downcast_as_array().values().as_slice()));
+            } else {
+                one_by_one.push((stats, ca));
+            }
+        }
+        for_each_task(side_by_side.chunks_mut(LANES), cells, |group| {
+            extend_group(group);
+            Ok(())
+        })?;
+        for_each_task(one_by_one.into_iter(), cells, |(stats, ca)| {
+            stats.extend_chunked(ca);
+            Ok(())
+        })
     }
 
     /// Whether a first batch has fixed the tracked columns.
@@ -503,6 +552,25 @@ impl PerColumnOnlineStatistics {
     }
 }
 
+/// Welford's update of a running mean and sum of squared deviations with `y`,
+/// the `count`-th value.
+#[inline(always)]
+fn welford(mean: &mut f64, m2: &mut f64, count: f64, y: f64) {
+    let delta = y - *mean;
+    *mean += delta / count;
+    *m2 += delta * (y - *mean);
+}
+
+/// Whether the origin, given as a quarter of it, is more than twice both the
+/// mean and `near`.
+#[inline(always)]
+fn is_stale(quarter_origin: f64, quarter_mean: f64, near: f64) -> bool {
+    let mean_quarter = quarter_origin + quarter_mean;
+    let quarter_origin = quarter_origin.abs();
+    // `&` and two comparisons compile to better SIMD code than `max`.
+    (quarter_origin > 2.0 * mean_quarter.abs()) & (quarter_origin > 2.0 * (near.abs() * 0.25))
+}
+
 /// Move `origin` to the mean when it is more than twice both the mean and
 /// `near`, the value about to be combined. Such a value is rounded away by
 /// `x / 4 - origin / 4`: after `1e16, -1e16`, a later `1.0` was lost (issue
@@ -510,13 +578,126 @@ impl PerColumnOnlineStatistics {
 fn rebased(origin: f64, quarter_mean: f64, near: f64) -> (f64, f64) {
     let mean_quarter = origin * 0.25 + quarter_mean;
     let new_origin = mean_quarter * 4.0;
-    let stale = origin.abs() * 0.25 > 2.0 * mean_quarter.abs().max(near.abs() * 0.25);
-    if !stale || !new_origin.is_finite() {
+    if !is_stale(origin * 0.25, quarter_mean, near) || !new_origin.is_finite() {
         return (origin, quarter_mean);
     }
     // `mean_quarter - origin / 4` is close to `quarter_mean`, so the
     // subtraction keeps what the rounded mean left out.
     (new_origin, quarter_mean - (mean_quarter - origin * 0.25))
+}
+
+/// Accumulators updated side by side in [`Lanes`].
+const LANES: usize = 8;
+
+/// The fewest columns, and rows, for which [`Lanes`] beats one column at a
+/// time.
+const MIN_LANE_COLUMNS: usize = 3;
+const MIN_LANE_ROWS: usize = 16;
+
+/// Add up to [`LANES`] columns of one length to their accumulators, exactly as
+/// [`OnlineStatistics::add`] adds each value.
+fn extend_group(group: &mut [(&mut OnlineStatistics, &[f64])]) {
+    if group.len() < MIN_LANE_COLUMNS {
+        for (stats, values) in group {
+            stats.extend(values);
+        }
+        return;
+    }
+    let rows = group[0].1.len();
+    // A short group repeats its columns. The repeats are computed, not stored.
+    let columns: [&[f64]; LANES] = std::array::from_fn(|l| &group[l % group.len()].1[..rows]);
+    let mut row = 0;
+    while row < rows {
+        if group.iter().all(|(stats, _)| stats.count > 0) {
+            let mut lanes = Lanes::load(group);
+            let start = row;
+            while row < rows && lanes.add(std::array::from_fn(|l| columns[l][row])) {
+                row += 1;
+            }
+            lanes.store(group, (row - start) as u64);
+        }
+        // A first value, or one that moves an origin. Moves are few: each one
+        // at least halves the origin.
+        if row < rows {
+            for (stats, values) in group.iter_mut() {
+                stats.add(values[row]);
+            }
+            row += 1;
+        }
+    }
+}
+
+/// The fields of [`LANES`] accumulators as arrays, which the compiler can turn
+/// into SIMD code. Every accumulator already holds a finite value.
+struct Lanes {
+    /// Exact: a column holds far fewer than `2^53` values.
+    count: [f64; LANES],
+    quarter_origin: [f64; LANES],
+    quarter_mean: [f64; LANES],
+    quarter_m2: [f64; LANES],
+    min: [f64; LANES],
+    max: [f64; LANES],
+}
+
+impl Lanes {
+    /// The accumulators of `group`, repeated to fill the lanes.
+    fn load(group: &[(&mut OnlineStatistics, &[f64])]) -> Self {
+        let field = |get: fn(&OnlineStatistics) -> f64| {
+            std::array::from_fn(|l| get(&*group[l % group.len()].0))
+        };
+        Self {
+            count: field(|s| s.count as f64),
+            quarter_origin: field(|s| s.origin * 0.25),
+            quarter_mean: field(|s| s.quarter_mean),
+            quarter_m2: field(|s| s.quarter_m2),
+            min: field(|s| s.min),
+            max: field(|s| s.max),
+        }
+    }
+
+    /// Write the state back after `rows` rows. The origins have not moved.
+    fn store(&self, group: &mut [(&mut OnlineStatistics, &[f64])], rows: u64) {
+        for (l, (stats, _)) in group.iter_mut().enumerate() {
+            let count = self.count[l] as u64;
+            stats.non_finite += rows - (count - stats.count);
+            stats.count = count;
+            stats.quarter_mean = self.quarter_mean[l];
+            stats.quarter_m2 = self.quarter_m2[l];
+            stats.min = self.min[l];
+            stats.max = self.max[l];
+        }
+    }
+
+    /// Add one value to each lane as [`OnlineStatistics::add`] does, or change
+    /// nothing and return `false` when a lane has to move its origin first.
+    #[inline(always)]
+    fn add(&mut self, row: [f64; LANES]) -> bool {
+        let mut stale = false;
+        for (l, &x) in row.iter().enumerate() {
+            stale |= is_stale(self.quarter_origin[l], self.quarter_mean[l], x);
+        }
+        if stale {
+            return false;
+        }
+        for (l, &x) in row.iter().enumerate() {
+            // A value equal to the mean, the minimum or the maximum changes
+            // none of them, so it stands in for a skipped one.
+            let or = |neutral: f64, value: f64| if x.is_finite() { value } else { neutral };
+            self.count[l] += or(0.0, 1.0);
+            let y = or(self.quarter_mean[l], x * 0.25 - self.quarter_origin[l]);
+            welford(
+                &mut self.quarter_mean[l],
+                &mut self.quarter_m2[l],
+                self.count[l],
+                y,
+            );
+            // The same calls as in `add`, so that a tie of both zeros keeps the
+            // same one.
+            self.min[l] = self.min[l].min(or(self.min[l], x));
+            self.max[l] = self.max[l].max(or(self.max[l], x));
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -820,7 +1001,129 @@ mod tests {
         assert_eq!(stats.column_stats("x").unwrap().count(), 1);
     }
 
+    /// Finite and other values that take every path of `add`: ties of both
+    /// zeros, subnormals, overflow, and origins at and past the point where
+    /// they move.
+    const HARD_VALUES: [f64; 16] = [
+        0.0,
+        -0.0,
+        1.0,
+        -2.5,
+        4.0,
+        8.0,
+        -8.0,
+        1e16,
+        -1e16,
+        f64::MAX,
+        f64::MIN,
+        1.5e-323,
+        -4e-323,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+
+    /// Add `batches`, each a list of columns, and compare every accumulator
+    /// bit for bit with one that got its values one at a time.
+    fn assert_matches_add(batches: &[Vec<Column>]) {
+        let mut stats = PerColumnOnlineStatistics::new();
+        let mut expected = vec![OnlineStatistics::new(); batches[0].len()];
+        for columns in batches {
+            for (expected, column) in expected.iter_mut().zip(columns) {
+                for x in column.f64().unwrap().iter().flatten() {
+                    expected.add(x);
+                }
+            }
+            let batch = DataFrame::new(columns[0].len(), columns.clone()).unwrap();
+            stats.add_dataframe(&batch).unwrap();
+            // `{:?}` shows every field and tells the zeros apart.
+            let got: Vec<_> = stats.iter().map(|(_, s)| format!("{s:?}")).collect();
+            let expected: Vec<_> = expected.iter().map(|s| format!("{s:?}")).collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    /// Large enough for the rayon pool with the `parallel` feature, with
+    /// columns that have nulls or several chunks among the plain ones.
+    #[test]
+    fn test_large_batches_match_adding_each_value() {
+        let batch = |seed: usize| -> Vec<Column> {
+            (0..21)
+                .map(|c| {
+                    let value = |i: usize| ((i * 7_919 + c * 31 + seed) % 1_009) as f64 * 0.37;
+                    let name = format!("c{c}");
+                    let mut ca = Float64Chunked::from_vec("".into(), (0..500).map(value).collect());
+                    ca.append(&Float64Chunked::from_iter_options(
+                        "".into(),
+                        (500..1_000).map(|i| (c % 9 != 4 || i % 7 != 0).then(|| value(i))),
+                    ))
+                    .unwrap();
+                    let ca = if c % 9 == 2 {
+                        ca
+                    } else {
+                        ca.rechunk().into_owned()
+                    };
+                    ca.with_name(name.as_str().into()).into_column()
+                })
+                .collect()
+        };
+        assert_matches_add(&[batch(0), batch(5)]);
+    }
+
+    /// Which of two tied zeros becomes the minimum or maximum must not depend
+    /// on how the columns are added.
+    #[test]
+    fn test_tied_zeros_keep_the_sign_add_keeps() {
+        for rows in MIN_LANE_ROWS..MIN_LANE_ROWS + 6 {
+            let columns = (0..LANES)
+                .map(|c| {
+                    let zero = |i| if i % (c + 2) == 0 { -0.0 } else { 0.0 };
+                    let zeros: Vec<f64> = (0..rows).map(zero).collect();
+                    Column::new(format!("c{c}").into(), zeros)
+                })
+                .collect();
+            assert_matches_add(&[columns]);
+        }
+    }
+
     proptest::proptest! {
+        /// Columns added side by side end in the state `add` gives each alone.
+        #[test]
+        fn prop_batches_match_adding_each_value(
+            width in 1usize..20,
+            rows in proptest::collection::vec(1usize..60, 1..4),
+            hard in 0.0f64..0.5,
+            seed in proptest::prelude::any::<u64>(),
+        ) {
+            let mut state = seed | 1;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut value = |_| {
+                let unit = (next() >> 11) as f64 / (1u64 << 53) as f64;
+                if unit < hard {
+                    HARD_VALUES[next() as usize % HARD_VALUES.len()]
+                } else {
+                    (unit - 0.5) * 1e3
+                }
+            };
+            let batches: Vec<Vec<Column>> = rows
+                .iter()
+                .map(|&rows| {
+                    (0..width)
+                        .map(|c| {
+                            let values: Vec<f64> = (0..rows).map(&mut value).collect();
+                            Column::new(format!("c{c}").into(), values)
+                        })
+                        .collect()
+                })
+                .collect();
+            assert_matches_add(&batches);
+        }
+
         /// Any split into two merged halves agrees with the two-pass
         /// reference, across magnitudes.
         #[test]
