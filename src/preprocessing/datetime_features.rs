@@ -547,6 +547,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_a_date_outside_the_calendar_keeps_its_clock_and_has_no_year() {
+        let days = Int32Chunked::new("t".into(), &[D0, i32::MAX]);
+        let df = DataFrame::new(2, vec![days.into_date().into_series().into_column()]).unwrap();
+        let components = [DatetimeComponent::Hour, DatetimeComponent::Year];
+        let mut dt = DatetimeFeatures::new().components(&components);
+        dt.fit(df.clone()).unwrap();
+        let out = dt.transform(df).unwrap();
+        let column = |name: &str| out.column(name).unwrap().i32().unwrap().to_vec();
+        assert_eq!(column("t_hour"), [Some(0), Some(0)]);
+        assert_eq!(column("t_year"), [Some(2024), None]);
+    }
+
     fn datetime_col(name: &str, vals: &[Option<i64>]) -> Column {
         Series::new(name.into(), vals)
             .cast(&DataType::Datetime(TimeUnit::Microseconds, None))
