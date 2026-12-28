@@ -36,6 +36,9 @@ use crate::util::{
 /// For each column `x`, computes `(x - mean) / std` where `mean` and `std`
 /// are learned from the training data.
 ///
+/// With the `parallel` cargo feature, `fit` spreads the columns of a large
+/// frame over the rayon thread pool. The result is identical.
+///
 /// # Example
 ///
 /// ```rust
@@ -220,6 +223,16 @@ impl Default for StandardScaler {
     }
 }
 
+/// Whether the finite values of `ca` are all equal, as when it has none.
+/// Stops at the first one that differs.
+fn is_constant(ca: &Float64Chunked) -> bool {
+    let mut finite = ca
+        .downcast_iter()
+        .flat_map(|arr| arr.non_null_values_iter())
+        .filter(|v| v.is_finite());
+    finite.next().is_none_or(|first| finite.all(|v| v == first))
+}
+
 impl Fit<DataFrame> for StandardScaler {
     type Output = ();
 
@@ -237,16 +250,23 @@ impl Fit<DataFrame> for StandardScaler {
 
         let col_names = require_f64_columns(&x, "StandardScaler")?;
 
-        let mut params = Vec::with_capacity(col_names.len());
-
+        let mut columns = Vec::with_capacity(col_names.len());
+        let mut constant = None;
         for name in &col_names {
             let ca = f64_column(&x, name, "StandardScaler", "fit")?;
-
-            let finite = finite_f64_values(ca, "StandardScaler")?;
-
-            let constant = finite.min() == finite.max();
-            params.push(self.param_from_stats(name, finite.mean(), constant, || finite.var(0))?);
+            columns.push(ca);
+            if self.with_std && is_constant(ca) {
+                // An error, so the columns after this one are not needed.
+                constant = Some(ca.name());
+                break;
+            }
         }
+        let params = crate::util::map_columns(&columns, |ca, _| {
+            // Polars sums chunk by chunk, so the finite values keep the chunks.
+            let finite = finite_f64_values(ca, "StandardScaler")?;
+            let constant = constant == Some(ca.name());
+            self.param_from_stats(ca.name(), finite.mean(), constant, || finite.var(0))
+        })?;
 
         self.params = Some(params);
         self.fitted = true;
@@ -1054,6 +1074,14 @@ impl RobustScaler {
             #[cfg(feature = "quantiles")]
             partial: None,
         }
+    }
+
+    /// Append the columns `other` was fitted on, as if this scaler had been
+    /// fitted on them too. Both must have the same settings.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        let params = other.params.unwrap_or_default();
+        self.params.get_or_insert_default().extend(params);
+        self.fitted = true;
     }
 
     /// Whether to center by subtracting the median (default: `true`).
@@ -2936,5 +2964,59 @@ mod tests {
         assert!(StandardScaler::new().is_invertible());
         assert!(MinMaxScaler::new().is_invertible());
         assert!(RobustScaler::new().is_invertible());
+    }
+
+    /// The statistics are Polars' own, over the finite values and in the same
+    /// chunks, and the error names the first column with a problem.
+    #[test]
+    fn test_standard_fit_matches_polars_per_column() {
+        let cells = |c: i32| {
+            (0..9000).map(move |i| match i % 97 {
+                5 => None,
+                11 => Some(f64::NAN),
+                13 => Some(f64::NEG_INFINITY),
+                _ => Some(f64::from((i * 31 + c * 17) % 1009).powf(1.3) / 7.0 - 40.0),
+            })
+        };
+        let columns = (0..6).map(|c| {
+            let mut ca: Float64Chunked = cells(c).take(1234).collect();
+            ca.append(&cells(c).skip(1234).collect()).unwrap();
+            ca.with_name(format!("x{c}").into()).into_column()
+        });
+        let mut df = DataFrame::new(9000, columns.collect()).unwrap();
+        let mut scaler = StandardScaler::new();
+        scaler.fit(df.clone()).unwrap();
+        let (means, stds) = (scaler.mean().unwrap(), scaler.std().unwrap());
+        assert_eq!(means.len(), 6);
+        for (column, ((name, mean), (_, std))) in df.columns().iter().zip(means.iter().zip(&stds)) {
+            let ca = column.f64().unwrap();
+            let finite = ca.filter(&ca.is_finite()).unwrap();
+            assert_eq!(column.name().as_str(), *name);
+            assert_eq!(mean.to_bits(), finite.mean().unwrap().to_bits());
+            assert_eq!(std.to_bits(), finite.var(0).unwrap().sqrt().to_bits());
+        }
+
+        // Rounding gives these equal values a nonzero variance.
+        let mut constant = vec![Some(0.1); 9000];
+        let equal: Float64Chunked = constant.iter().skip(1).copied().collect();
+        assert_ne!(equal.var(0), Some(0.0));
+        constant[7] = Some(f64::INFINITY);
+        let bad = [
+            Column::new("constant".into(), constant),
+            Column::new("empty".into(), vec![None::<f64>; 9000]),
+        ];
+        for (first, second, message) in [
+            (0, 1, "column 'constant' has zero variance"),
+            (1, 0, "column 'empty' has no non-null"),
+        ] {
+            df.replace("x2", bad[first].clone().with_name("x2".into()))
+                .unwrap();
+            df.replace("x4", bad[second].clone().with_name("x4".into()))
+                .unwrap();
+            let error = scaler.fit(df.clone()).unwrap_err().to_string();
+            let message = message.replace(["constant", "empty"][first], "x2");
+            assert!(error.contains(&message), "{error}");
+            assert!(scaler.mean().is_none());
+        }
     }
 }

@@ -119,6 +119,14 @@ impl PowerTransformer {
         }
     }
 
+    /// Append the columns `other` was fitted on, as if this transformer had
+    /// been fitted on them too. Both must have the same settings.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        let params = other.params.unwrap_or_default();
+        self.params.get_or_insert_default().extend(params);
+        self.fitted = true;
+    }
+
     /// Set the power transformation method (default: [`PowerMethod::YeoJohnson`]).
     pub fn method(mut self, m: PowerMethod) -> Self {
         self.method = m;

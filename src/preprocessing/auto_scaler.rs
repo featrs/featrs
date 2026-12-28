@@ -16,12 +16,17 @@
 //! [`PowerTransformer`]: crate::preprocessing::power_transformer::PowerTransformer
 
 use crate::traits::output_names::fitted_state;
-use crate::util::{f64_column, joined_names, require_f64_columns};
+use crate::util::{
+    copy_sort_keys, f64_column, from_sort_key, has_finite_value, interpolate_ranks, joined_names,
+    map_columns, require_f64_columns,
+};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use super::max_abs_scaler::MaxAbsScaler;
 use super::power_transformer::PowerTransformer;
-use super::scaler::{MinMaxScaler, RobustScaler, StandardScaler, percentile_sorted};
+use super::scaler::{MinMaxScaler, RobustScaler, StandardScaler};
 use crate::pipeline::DataFrameTransformer;
 use crate::pipeline::column_transformer::{ColumnTransformer, Remainder};
 use crate::traits::FeatureNamesOut;
@@ -37,6 +42,14 @@ const SKEW_THRESHOLD: f64 = 1.0;
 /// flat/bounded. Gaussian data has raw kurtosis 3.0 and a uniform distribution
 /// 1.8, so 2.0 separates the thin-tailed shapes.
 const FLAT_KURTOSIS: f64 = 2.0;
+
+/// Fewest cells worth trying a delegate on over the rayon pool.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_CELLS: usize = 1024;
+/// The cells of the columns resolved at once, unless one alone has more. A
+/// delegate holds a few numbers of scratch space per cell while it fits.
+#[cfg(feature = "parallel")]
+const MAX_CELLS_AT_ONCE: usize = 1 << 26;
 
 /// Scaling strategy applied to a column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +74,9 @@ pub enum ScalingStrategy {
 /// that matches its distribution. Columns delegated to the same scaler are
 /// scaled together; all other columns (non-`Float64`, and `Float64` columns
 /// with no finite value) pass through untouched.
+///
+/// With the `parallel` cargo feature, `fit` inspects the columns of a large
+/// frame on the rayon thread pool. The result is identical.
 ///
 /// # Output layout
 ///
@@ -184,74 +200,52 @@ impl Fit<DataFrame> for AutoScaler {
 
         let col_names = require_f64_columns(&x, "AutoScaler")?;
 
-        // Columns that get a scaler, in frame order. A Float64 column with no
-        // finite value (all-null or NaN/Inf-only) cannot be scaled by any
-        // delegate, so it is left out and passes through unchanged.
-        let mut chosen_per_column: Vec<(String, ScalingStrategy)> = Vec::new();
+        let columns = col_names
+            .iter()
+            .map(|name| f64_column(&x, name, "AutoScaler", "fit"))
+            .collect::<Result<Vec<_>>>()?;
 
-        for name in &col_names {
-            let ca = f64_column(&x, name, "AutoScaler", "fit")?;
-            // One pass over the column: collect its finite values and note
-            // whether it also carried a `±Inf`. `MinMaxScaler` derives its
-            // min/max from non-NaN values only, so a single `±Inf` anywhere in
-            // the column makes its fitted range collapse and every value map to
-            // NaN or 0; no other delegate has that weakness, so a column
-            // containing an infinity never goes to `MinMaxScaler` under the
-            // heuristic. A plain `NaN` is harmless here — `MinMaxScaler` skips
-            // it when fitting.
-            let mut vals: Vec<f64> = Vec::with_capacity(ca.len());
-            let mut has_infinite = false;
-            for v in ca.iter().flatten() {
-                if v.is_finite() {
-                    vals.push(v);
-                } else if v.is_infinite() {
-                    has_infinite = true;
-                }
-            }
-            if vals.is_empty() {
-                continue;
-            }
-
-            let strat = if self.strategy == ScalingStrategy::Auto {
-                choose_strategy(&vals, has_infinite)
+        // `None` for a Float64 column with no finite value (all-null or
+        // NaN/Inf-only). No delegate can scale it, so it is left out and
+        // passes through unchanged.
+        let strategies = map_columns(&columns, |ca, keys| {
+            Ok(if self.strategy == ScalingStrategy::Auto {
+                choose_strategy(ca, keys)
             } else {
-                self.strategy
-            };
+                has_finite_value(ca).then_some(self.strategy)
+            })
+        })?;
+        // The columns that get a scaler, in frame order.
+        let chosen: Vec<(&Float64Chunked, ScalingStrategy)> = columns
+            .into_iter()
+            .zip(strategies)
+            .filter_map(|(ca, strategy)| Some((ca, strategy?)))
+            .collect();
 
-            chosen_per_column.push((name.clone(), strat));
-        }
+        // A heuristic choice can still be rejected by its scaler, so those
+        // that can be are resolved column by column, and healthy siblings keep
+        // theirs.
+        //
+        // A forced `ScalingStrategy` is left alone: the caller asked for that
+        // scaler on every column, so the delegate's own rejection is reported
+        // rather than silently overridden.
+        let delegates = if self.strategy == ScalingStrategy::Auto {
+            resolve_delegates(&chosen)
+        } else {
+            chosen.iter().map(|&(_, s)| Delegate::Unfitted(s)).collect()
+        };
+        let applied: Vec<(String, ScalingStrategy)> = chosen
+            .iter()
+            .zip(&delegates)
+            .map(|((ca, _), delegate)| (ca.name().to_string(), delegate.strategy()))
+            .collect();
 
         // Delegation goes through `ColumnTransformer`: one scaler per strategy
         // subset, and `Remainder::Passthrough` keeps the columns this scaler
         // left alone (non-Float64, and Float64 with no finite value). Output
         // columns therefore come out grouped by scaler, with the remainder
         // last.
-        //
-        // A heuristic choice can still be rejected by its scaler: a Power
-        // transform that cannot be standardized, or a Robust column whose IQR
-        // rounds to zero in `RobustScaler`'s own quantiles or is so small that
-        // the outliers overflow. Try Robust and then Standard for that column
-        // so healthy siblings keep theirs.
-        //
-        // A forced `ScalingStrategy` is left alone: the caller asked for that
-        // scaler on every column, so the delegate's own rejection is reported
-        // rather than silently overridden.
-        let mut applied = chosen_per_column;
-        if self.strategy == ScalingStrategy::Auto {
-            for (name, strat) in applied.iter_mut() {
-                if *strat == ScalingStrategy::Power
-                    && !fits_alone(Box::new(PowerTransformer::new()), name, &x)
-                {
-                    *strat = ScalingStrategy::Robust;
-                }
-                if *strat == ScalingStrategy::Robust
-                    && !fits_alone(Box::new(RobustScaler::new()), name, &x)
-                {
-                    *strat = ScalingStrategy::Standard;
-                }
-            }
-        }
-        let composite = fit_plan(&applied, &x)?;
+        let composite = fit_plan(&applied, delegates, &x)?;
 
         self.chosen_name = joined_names(applied.iter().map(|(_, s)| strategy_name(*s)));
         self.column_types = Some(applied);
@@ -270,10 +264,8 @@ impl Transform<DataFrame> for AutoScaler {
     }
 }
 
-/// Pick a strategy from the column's own statistics.
-///
-/// `vals` holds the column's non-null, finite values; `has_infinite` records
-/// whether the raw column also contained a `±Inf`.
+/// Pick a strategy from the statistics of the column's non-null, finite values,
+/// or `None` when it has none. `keys` is scratch space.
 ///
 /// The checks are ordered most-specific-first: sparse columns keep their zeros
 /// under a max-abs scale, constant columns go to the only delegate that
@@ -287,68 +279,84 @@ impl Transform<DataFrame> for AutoScaler {
 /// is constant when its minimum equals its maximum, and the outlier test is
 /// skipped only when the IQR is zero. A column containing a `±Inf` never selects `MinMax`,
 /// whose fitted range collapses on it.
-fn choose_strategy(vals: &[f64], has_infinite: bool) -> ScalingStrategy {
-    let n = vals.len() as f64;
+fn choose_strategy(ca: &Float64Chunked, keys: &mut Vec<i64>) -> Option<ScalingStrategy> {
+    copy_sort_keys(ca, f64::is_finite, keys);
+    let first = from_sort_key(*keys.first()?);
+    let vals = || keys.iter().map(|&key| from_sort_key(key));
+    let n = keys.len() as f64;
 
-    let zeros = vals.iter().filter(|v| **v == 0.0).count() as f64;
+    let zeros = vals().filter(|v| *v == 0.0).count() as f64;
     if zeros / n > SPARSE_ZERO_FRACTION {
-        return ScalingStrategy::MaxAbs;
+        return Some(ScalingStrategy::MaxAbs);
     }
 
     // Not the variance: rounding can leave a constant column with a small
     // nonzero one.
-    if vals.iter().all(|v| *v == vals[0]) {
-        return ScalingStrategy::MaxAbs;
+    if vals().all(|v| v == first) {
+        return Some(ScalingStrategy::MaxAbs);
     }
 
-    let mean = vals.iter().sum::<f64>() / n;
-    let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    // The sums run in row order, since another order rounds differently.
+    let mean = vals().sum::<f64>() / n;
+    let variance = vals().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
     if variance == 0.0 || !variance.is_finite() {
         // Magnitudes small or large enough to underflow or overflow the second
         // moment make the moment-based tests meaningless (skew and kurtosis
         // come out `NaN`), and `StandardScaler` rejects such a column. MaxAbs
         // only divides by `max|x|`, which stays finite and nonzero here, so it
         // is the one scale-safe choice.
-        return ScalingStrategy::MaxAbs;
-    }
-
-    let mut sorted = vals.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let median = percentile_sorted(&sorted, 50.0);
-    let iqr = percentile_sorted(&sorted, 75.0) - percentile_sorted(&sorted, 25.0);
-    if iqr > 0.0 {
-        let severity = vals
-            .iter()
-            .map(|v| (v - median).abs())
-            .fold(0.0f64, f64::max)
-            / iqr;
-        if severity > OUTLIER_SEVERITY {
-            return ScalingStrategy::Robust;
-        }
+        return Some(ScalingStrategy::MaxAbs);
     }
 
     // Standardize before raising to powers so the moments stay finite when
     // raw third and fourth powers would overflow.
     let std_dev = variance.sqrt();
-    let skew = vals
-        .iter()
-        .map(|v| ((v - mean) / std_dev).powi(3))
-        .sum::<f64>()
-        / n;
+    let (mut skew, mut kurtosis) = (0.0, 0.0);
+    for v in vals() {
+        let z = (v - mean) / std_dev;
+        skew += z.powi(3);
+        kurtosis += z.powi(4);
+    }
+    skew /= n;
+    kurtosis /= n;
+
+    // Last, because the selection reorders the values.
+    if outlier_severity(keys).is_some_and(|severity| severity > OUTLIER_SEVERITY) {
+        return Some(ScalingStrategy::Robust);
+    }
     if skew.is_finite() && skew.abs() > SKEW_THRESHOLD {
-        return ScalingStrategy::Power;
+        return Some(ScalingStrategy::Power);
     }
-
-    let kurtosis = vals
-        .iter()
-        .map(|v| ((v - mean) / std_dev).powi(4))
-        .sum::<f64>()
-        / n;
-    if kurtosis.is_finite() && kurtosis < FLAT_KURTOSIS && !has_infinite {
-        return ScalingStrategy::MinMax;
+    // `MinMaxScaler` derives its min/max from non-NaN values only, so a single
+    // `±Inf` makes its fitted range collapse and every value map to NaN or 0.
+    // No other delegate has that weakness. A plain `NaN` is harmless here.
+    let has_infinite = || {
+        ca.downcast_iter()
+            .any(|arr| arr.non_null_values_iter().any(f64::is_infinite))
+    };
+    if kurtosis.is_finite() && kurtosis < FLAT_KURTOSIS && !has_infinite() {
+        return Some(ScalingStrategy::MinMax);
     }
+    Some(ScalingStrategy::Standard)
+}
 
-    ScalingStrategy::Standard
+/// `max(|x - median|) / IQR` of the nonempty values with the given sort keys,
+/// or `None` when the IQR is zero. Reorders `keys`.
+fn outlier_severity(keys: &mut [i64]) -> Option<f64> {
+    let last = (keys.len() - 1) as f64;
+    let [q1, median, q3] = interpolate_ranks(keys, [0.25 * last, 0.5 * last, 0.75 * last]);
+    let iqr = q3 - q1;
+    if iqr > 0.0 {
+        // Rounding keeps the order, so an extreme value is the farthest.
+        let farthest = [keys.iter().min(), keys.iter().max()]
+            .into_iter()
+            .flatten()
+            .map(|&key| (from_sort_key(key) - median).abs())
+            .fold(0.0, f64::max);
+        Some(farthest / iqr)
+    } else {
+        None
+    }
 }
 
 /// Human-readable name of a strategy, matching the scaler type it selects.
@@ -376,16 +384,107 @@ fn make_scaler(s: ScalingStrategy) -> Option<Box<dyn DataFrameTransformer>> {
     }
 }
 
-/// Try `scaler` on a single column of `x`, reporting whether it can fit the
-/// column and transform it. Used to resolve columns the heuristic handed to a
-/// delegate that can reject them, so the check stays attributable to one column.
-fn fits_alone(scaler: Box<dyn DataFrameTransformer>, name: &str, x: &DataFrame) -> bool {
-    match x.select(std::slice::from_ref(&name.to_string())) {
-        Ok(subset) => {
-            let mut scaler = scaler;
-            scaler.fit(subset.clone()).is_ok() && scaler.transform(subset).is_ok()
+/// The scaler a column is delegated to.
+enum Delegate {
+    /// Fitted together with the other columns of the same strategy.
+    Unfitted(ScalingStrategy),
+    /// Fitted on this column alone, to know that it accepts the column.
+    Robust(RobustScaler),
+    /// As `Robust`.
+    Power(PowerTransformer),
+}
+
+impl Delegate {
+    fn strategy(&self) -> ScalingStrategy {
+        match self {
+            Self::Unfitted(strategy) => *strategy,
+            Self::Robust(_) => ScalingStrategy::Robust,
+            Self::Power(_) => ScalingStrategy::Power,
         }
-        Err(_) => false,
+    }
+}
+
+/// [`resolve_delegate`] for each column.
+fn resolve_delegates(chosen: &[(&Float64Chunked, ScalingStrategy)]) -> Vec<Delegate> {
+    #[cfg(feature = "parallel")]
+    {
+        let rows = chosen.first().map_or(0, |(ca, _)| ca.len()).max(1);
+        let tried = chosen
+            .iter()
+            .filter(|(_, s)| matches!(s, ScalingStrategy::Robust | ScalingStrategy::Power))
+            .count();
+        if tried > 1 && rows.saturating_mul(tried) >= MIN_PARALLEL_CELLS {
+            return chosen
+                .chunks((MAX_CELLS_AT_ONCE / rows).max(1))
+                .flat_map(|group| {
+                    let group = group.par_iter();
+                    group
+                        .map(|&(ca, strategy)| resolve_delegate(ca, strategy))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+    }
+    chosen
+        .iter()
+        .map(|&(ca, strategy)| resolve_delegate(ca, strategy))
+        .collect()
+}
+
+/// The scaler for a column the heuristic chose `strategy` for, or its fallback.
+///
+/// A column can be rejected by a Power transform that cannot be standardized,
+/// or by Robust when the IQR rounds to zero in `RobustScaler`'s own quantiles
+/// or is so small that the outliers overflow. Power falls back to Robust, and
+/// Robust to Standard.
+fn resolve_delegate(ca: &Float64Chunked, strategy: ScalingStrategy) -> Delegate {
+    if strategy == ScalingStrategy::Power {
+        if let Some(scaler) = fit_alone(PowerTransformer::new(), ca) {
+            return Delegate::Power(scaler);
+        }
+    } else if strategy != ScalingStrategy::Robust {
+        return Delegate::Unfitted(strategy);
+    }
+    match fit_alone(RobustScaler::new(), ca) {
+        Some(scaler) => Delegate::Robust(scaler),
+        None => Delegate::Unfitted(ScalingStrategy::Standard),
+    }
+}
+
+/// `scaler` fitted on the column `ca`, if it can both fit and transform it.
+fn fit_alone<T: DataFrameTransformer>(mut scaler: T, ca: &Float64Chunked) -> Option<T> {
+    let column = DataFrame::new(ca.len(), vec![ca.clone().into_column()]).ok()?;
+    scaler.fit(column.clone()).ok()?;
+    scaler.transform(column).ok()?;
+    Some(scaler)
+}
+
+/// A scaler that is already fitted on the columns [`fit_plan`] gives it.
+struct Fitted<T>(T);
+
+impl<T> Fit<DataFrame> for Fitted<T> {
+    type Output = ();
+
+    fn fit(&mut self, _: DataFrame) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<T: DataFrameTransformer> Transform<DataFrame> for Fitted<T> {
+    type Output = DataFrame;
+
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        self.0.transform(x)
+    }
+
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.0.transform_batch(x)
+    }
+}
+
+impl<T: FeatureNamesOut> FeatureNamesOut for Fitted<T> {
+    fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
+        self.0.feature_names_out(input_columns)
     }
 }
 
@@ -394,21 +493,42 @@ fn fits_alone(scaler: Box<dyn DataFrameTransformer>, name: &str, x: &DataFrame) 
 ///
 /// One scaler per distinct strategy, each bound to the columns that chose it,
 /// plus [`Remainder::Passthrough`] for the columns `AutoScaler` leaves alone.
-fn fit_plan(plan: &[(String, ScalingStrategy)], x: &DataFrame) -> Result<ColumnTransformer> {
+/// The `delegates` of the plan that are already fitted are not fitted again.
+fn fit_plan(
+    plan: &[(String, ScalingStrategy)],
+    delegates: Vec<Delegate>,
+    x: &DataFrame,
+) -> Result<ColumnTransformer> {
+    let mut robust = None;
+    let mut power = None;
+    for delegate in delegates {
+        match delegate {
+            Delegate::Unfitted(_) => {}
+            Delegate::Robust(s) => robust.get_or_insert_with(RobustScaler::new).absorb(s),
+            Delegate::Power(s) => power.get_or_insert_with(PowerTransformer::new).absorb(s),
+        }
+    }
+
     let mut entries: Vec<(String, Box<dyn DataFrameTransformer>, Vec<String>)> = Vec::new();
     for (name, strat) in plan {
-        if let Some(scaler) = make_scaler(*strat) {
-            match entries
-                .iter_mut()
-                .find(|(n, _, _)| n.as_str() == strategy_name(*strat))
-            {
-                Some((_, _, cols)) => cols.push(name.clone()),
-                None => entries.push((
-                    strategy_name(*strat).to_string(),
-                    scaler,
-                    vec![name.clone()],
-                )),
-            }
+        if let Some((_, _, cols)) = entries
+            .iter_mut()
+            .find(|(n, _, _)| n.as_str() == strategy_name(*strat))
+        {
+            cols.push(name.clone());
+            continue;
+        }
+        let fitted: Option<Box<dyn DataFrameTransformer>> = match strat {
+            ScalingStrategy::Robust => robust.take().map(|s| Box::new(Fitted(s)) as _),
+            ScalingStrategy::Power => power.take().map(|s| Box::new(Fitted(s)) as _),
+            _ => None,
+        };
+        if let Some(scaler) = fitted.or_else(|| make_scaler(*strat)) {
+            entries.push((
+                strategy_name(*strat).to_string(),
+                scaler,
+                vec![name.clone()],
+            ));
         }
     }
     let mut composite = ColumnTransformer::new(entries, Remainder::Passthrough);
@@ -437,6 +557,147 @@ mod tests {
     fn one_col(name: &str, vals: &[f64]) -> DataFrame {
         let col = Column::from(Series::new(name.into(), vals));
         DataFrame::new(vals.len(), vec![col]).unwrap()
+    }
+
+    /// The heuristic as first written, with a full sort for the quartiles.
+    fn reference_strategy(ca: &Float64Chunked) -> Option<ScalingStrategy> {
+        let vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
+        let n = vals.len() as f64;
+        if vals.is_empty() {
+            return None;
+        }
+        let zeros = vals.iter().filter(|v| **v == 0.0).count() as f64;
+        let mean = vals.iter().sum::<f64>() / n;
+        let variance = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+        if zeros / n > SPARSE_ZERO_FRACTION
+            || vals.iter().all(|v| *v == vals[0])
+            || variance == 0.0
+            || !variance.is_finite()
+        {
+            return Some(ScalingStrategy::MaxAbs);
+        }
+        let mut sorted = vals.clone();
+        sorted.sort_by(f64::total_cmp);
+        let at = |p| crate::preprocessing::scaler::percentile_sorted(&sorted, p);
+        let iqr = at(75.0) - at(25.0);
+        let distances = vals.iter().map(|v| (v - at(50.0)).abs());
+        if iqr > 0.0 && distances.fold(0.0, f64::max) / iqr > OUTLIER_SEVERITY {
+            return Some(ScalingStrategy::Robust);
+        }
+        let moment = |power| {
+            let terms = vals
+                .iter()
+                .map(|v| ((v - mean) / variance.sqrt()).powi(power));
+            terms.sum::<f64>() / n
+        };
+        let has_infinite = ca.iter().flatten().any(f64::is_infinite);
+        Some(if moment(3).abs() > SKEW_THRESHOLD {
+            ScalingStrategy::Power
+        } else if moment(4) < FLAT_KURTOSIS && !has_infinite {
+            ScalingStrategy::MinMax
+        } else {
+            ScalingStrategy::Standard
+        })
+    }
+
+    proptest::proptest! {
+        /// The powers spread the values over every strategy. `ulps` puts the
+        /// largest value of a fixed column around an outlier severity of 10.
+        #[test]
+        fn prop_strategy_matches_a_full_sort(
+            picks in proptest::collection::vec((0usize..40, -1.0f64..1.0), 1..80),
+            power in 0i32..8,
+            split in 0usize..80,
+            ulps in proptest::option::of(-2i64..3),
+        ) {
+            let special = [f64::NAN, f64::INFINITY, -0.0, 0.0, 1.0, -1.0];
+            let mut cells: Vec<Option<f64>> = picks.iter().map(|&(i, v)| match i {
+                0 => None,
+                i => Some(special.get(i - 1).copied().unwrap_or(v.powi(power))),
+            }).collect();
+            if let Some(ulps) = ulps {
+                // Quartiles 1 and 3, median 2.
+                cells = [1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0].map(Some).to_vec();
+                cells[7] = Some(f64::from_bits((22.0f64.to_bits() as i64 + ulps) as u64));
+            }
+            let (head, tail) = cells.split_at(split.min(cells.len()));
+            let mut ca: Float64Chunked = head.iter().copied().collect();
+            ca.append(&tail.iter().copied().collect()).unwrap();
+            proptest::prop_assert_eq!(
+                choose_strategy(&ca, &mut Vec::new()),
+                reference_strategy(&ca)
+            );
+        }
+    }
+
+    /// The sums must run in row order. Another order rounds differently, which
+    /// shows only on columns whose skewness is within rounding of its limit.
+    #[test]
+    fn test_strategy_at_the_skewness_limit_uses_row_order() {
+        for n in 20..100_u32 {
+            let column = |spread: f64| {
+                let cells = (0..n).map(|i| (spread * f64::from(i * 7919 % 101) / 101.0).exp());
+                Float64Chunked::from_vec("x".into(), cells.collect())
+            };
+            let is_power =
+                |spread| reference_strategy(&column(spread)) == Some(ScalingStrategy::Power);
+            let (mut below, mut above) = (0.1, 4.0);
+            assert!(!is_power(below) && is_power(above), "{n} rows");
+            for _ in 0..60 {
+                let middle = below + (above - below) / 2.0;
+                if is_power(middle) {
+                    above = middle;
+                } else {
+                    below = middle;
+                }
+            }
+            for spread in [below.next_down(), below, above, above.next_up()] {
+                let ca = column(spread);
+                let found = choose_strategy(&ca, &mut Vec::new());
+                assert_eq!(found, reference_strategy(&ca), "{n} rows, {spread}");
+            }
+        }
+    }
+
+    /// The columns are resolved one by one, but transform as if one delegate
+    /// had been fitted on all the columns that share a strategy.
+    #[test]
+    fn test_resolved_columns_transform_as_one_group() {
+        let rows = 600;
+        let columns = (0..12).map(|c| {
+            let cells = (0..rows).map(|i| {
+                let v = f64::from((i * 37 + c * 11) % 101) / 101.0 - 0.5;
+                match c % 3 {
+                    0 if i % 200 == 5 => 1e3 + f64::from(c),
+                    1 => (4.0 * v + f64::from(c) / 10.0).exp(),
+                    _ => v,
+                }
+            });
+            Column::new(format!("x{c}").into(), cells.collect::<Vec<f64>>())
+        });
+        let df = DataFrame::new(rows as usize, columns.collect()).unwrap();
+        let mut auto = AutoScaler::new();
+        auto.fit(df.clone()).unwrap();
+        let out = auto.transform(df.clone()).unwrap();
+        for (c, delegate, scaler) in [
+            (0, ScalingStrategy::Robust, "RobustScaler"),
+            (1, ScalingStrategy::Power, "PowerTransformer"),
+            (2, ScalingStrategy::MinMax, "MinMaxScaler"),
+        ] {
+            let names: Vec<String> = (c..12).step_by(3).map(|c| format!("x{c}")).collect();
+            let types = auto.column_types().unwrap();
+            for name in &names {
+                assert!(types.contains(&(name.clone(), delegate)), "{name} {scaler}");
+            }
+            let mut group = make_scaler(delegate).unwrap();
+            let subset = df.select(&names).unwrap();
+            group.fit(subset.clone()).unwrap();
+            let expected = group.transform(subset).unwrap();
+            for name in &names {
+                let bits = |df| f64_vals(df, name).into_iter().map(f64::to_bits);
+                assert!(bits(&out).eq(bits(&expected)), "{name} {scaler}");
+            }
+        }
     }
 
     fn f64_vals(df: &DataFrame, name: &str) -> Vec<f64> {
@@ -876,8 +1137,8 @@ mod tests {
             for scale in [1e-100, 1e-13, 1e-6, 1.0, 1e6, 1e13, 1e100] {
                 let scaled: Vec<f64> = vals.iter().map(|v| v * scale).collect();
                 assert_eq!(
-                    choose_strategy(&scaled, false),
-                    expected,
+                    choose_strategy(&Float64Chunked::from_vec("x".into(), scaled), &mut vec![]),
+                    Some(expected),
                     "scale {scale:e}, data {vals:?}"
                 );
             }

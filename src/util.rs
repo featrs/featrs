@@ -492,7 +492,13 @@ pub(crate) fn finite_f64_values(
     ca: &ChunkedArray<Float64Type>,
     who: &str,
 ) -> Result<ChunkedArray<Float64Type>> {
-    if ca.iter().all(|v| v.is_some_and(f64::is_finite)) {
+    // Whole blocks without an early exit, so that the test vectorizes.
+    let all_finite = |block: &[f64]| block.iter().fold(true, |all, v| all & v.is_finite());
+    if ca.null_count() == 0
+        && ca
+            .downcast_iter()
+            .all(|arr| arr.values().as_slice().chunks(1024).all(all_finite))
+    {
         return Ok(ca.clone());
     }
     ca.filter(&ca.is_finite())
