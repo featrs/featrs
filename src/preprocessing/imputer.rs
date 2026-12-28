@@ -13,8 +13,12 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{require_f64_columns, require_finite};
+use crate::util::{
+    copy_sort_keys, f64_values, from_sort_key, map_columns, require_f64_columns, require_finite,
+    select_with_next,
+};
 use polars::prelude::*;
+use polars::series::IsSorted;
 use std::collections::{BTreeSet, HashMap};
 
 /// Strategy for computing imputation values.
@@ -138,6 +142,26 @@ pub(crate) fn compensated_mean(values: &[f64]) -> f64 {
     sum.mean(values.len() as f64)
 }
 
+/// The sum and count of the non-null, non-`NaN` values of `ca`.
+fn sum_present(ca: &Float64Chunked) -> (CompensatedSum, usize) {
+    let mut sum = CompensatedSum::new();
+    let mut count = 0;
+    let mut add = |v: f64, valid: bool| {
+        if valid && !v.is_nan() {
+            sum.add(v);
+            count += 1;
+        }
+    };
+    for arr in ca.downcast_iter() {
+        let values = arr.values().iter();
+        match arr.validity() {
+            None => values.for_each(|&v| add(v, true)),
+            Some(bits) => values.zip(bits).for_each(|(&v, valid)| add(v, valid)),
+        }
+    }
+    (sum, count)
+}
+
 /// Compute the median of a nonempty, sorted slice.
 pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
     let mid = values.len() / 2;
@@ -173,6 +197,9 @@ pub(crate) fn median_of_sorted(values: &[f64]) -> f64 {
 /// `inf`, cannot fill anything. `fit` rejects it if the column has a missing
 /// value. Otherwise `Transform` returns the column as it is, and fails only if
 /// a missing value has appeared in it.
+///
+/// With the `parallel` cargo feature, `fit` and `transform` spread the columns
+/// of a large frame over the rayon thread pool. The results are identical.
 ///
 /// # Example
 ///
@@ -229,7 +256,7 @@ enum ValueStats {
     /// The count of each value, keyed on the bits of the value with both
     /// zeros mapped to `+0.0`, and whether a `+0.0` was seen.
     MostFrequent {
-        counts: HashMap<u64, u64>,
+        counts: ValueCounts,
         has_pos_zero: bool,
     },
     /// A t-digest of the finite values, and the number of infinite ones,
@@ -251,7 +278,7 @@ impl ValueStats {
                 count: 0,
             },
             Strategy::MostFrequent => Self::MostFrequent {
-                counts: HashMap::new(),
+                counts: ValueCounts::default(),
                 has_pos_zero: false,
             },
             #[cfg(feature = "quantiles")]
@@ -301,6 +328,9 @@ impl ValueStats {
     }
 }
 
+/// The count of each [`mode_key`], hashed with Polars' fast seeded hasher.
+type ValueCounts = HashMap<u64, u64, PlRandomState>;
+
 /// The frequency key of a value, with `-0.0` and `+0.0` sharing one count
 /// (issue #438), and whether the value is `+0.0`.
 fn mode_key(v: f64) -> (u64, bool) {
@@ -312,7 +342,7 @@ fn mode_key(v: f64) -> (u64, bool) {
 /// The most frequent value of a nonempty count map, the smallest by
 /// [`f64::total_cmp`] on a tie. A zero keeps the sign it was observed with:
 /// `-0.0` only if no `+0.0` was.
-fn mode_of(counts: &HashMap<u64, u64>, has_pos_zero: bool) -> Option<f64> {
+fn mode_of(counts: &ValueCounts, has_pos_zero: bool) -> Option<f64> {
     let (&max_key, _) = counts
         .iter()
         .min_by(|(a_bits, a_count), (b_bits, b_count)| {
@@ -328,6 +358,76 @@ fn mode_of(counts: &HashMap<u64, u64>, has_pos_zero: bool) -> Option<f64> {
     } else {
         f64::from_bits(max_key)
     })
+}
+
+/// The median of the values with the given sort keys, or `None` for no values.
+fn median_of_keys(keys: &mut [i64]) -> Option<f64> {
+    let (lower, next) = select_with_next(keys, keys.len().checked_sub(1)? / 2);
+    Some(match next {
+        Some(upper) if keys.len().is_multiple_of(2) => median_of_sorted(&[lower, upper]),
+        _ => lower,
+    })
+}
+
+/// The most frequent value of the ones with the given sort keys, as
+/// [`mode_of`] picks it, or `None` for no values.
+///
+/// Counting in a hash map is fastest while it is small and its values repeat.
+/// With more distinct values, sorting and measuring the runs is.
+fn mode_of_keys(keys: &mut [i64]) -> Option<f64> {
+    let max_distinct = (keys.len() / 16).min(1 << 16);
+    let mut counts = ValueCounts::default();
+    let mut has_pos_zero = false;
+    for &key in &*keys {
+        let (key, pos_zero) = mode_key(from_sort_key(key));
+        has_pos_zero |= pos_zero;
+        *counts.entry(key).or_default() += 1;
+        if counts.len() > max_distinct {
+            return longest_run(keys);
+        }
+    }
+    mode_of(&counts, has_pos_zero)
+}
+
+/// [`mode_of_keys`] by sorting. Both zeros are one run, which ends in `+0.0`
+/// if there is one, and the first of the longest runs has the smallest value.
+fn longest_run(keys: &mut [i64]) -> Option<f64> {
+    keys.sort_unstable();
+    let mut longest: &[i64] = &[];
+    for run in keys.chunk_by(|&a, &b| from_sort_key(a) == from_sort_key(b)) {
+        if run.len() > longest.len() {
+            longest = run;
+        }
+    }
+    longest.last().map(|&key| from_sort_key(key))
+}
+
+/// `ca` as one chunk, with `fill` in its null and `NaN` cells.
+///
+/// A column with nothing missing shares its buffer with the result. It is
+/// still rechunked, since Polars sums chunk by chunk and a later step would
+/// round differently, and it loses its sorted flag, which only a copy without
+/// one would match.
+fn fill_missing(ca: &Float64Chunked, fill: f64) -> Float64Chunked {
+    let has_nan = ca
+        .downcast_iter()
+        .any(|arr| arr.values().iter().fold(false, |any, v| any | v.is_nan()));
+    if ca.null_count() == 0 && !has_nan {
+        return ca.rechunk().with_sorted_flag(IsSorted::Not);
+    }
+    let mut filled: Vec<f64> = Vec::with_capacity(ca.len());
+    for arr in ca.downcast_iter() {
+        let start = filled.len();
+        let values = arr.values().iter();
+        filled.extend(values.map(|&v| if v.is_nan() { fill } else { v }));
+        if let Some(validity) = arr.validity().filter(|bits| bits.unset_bits() > 0) {
+            for (cell, valid) in filled[start..].iter_mut().zip(validity) {
+                // Indexing instead of branching: nulls are unpredictable.
+                *cell = [fill, *cell][usize::from(valid)];
+            }
+        }
+    }
+    Float64Chunked::from_vec(ca.name().clone(), filled)
 }
 
 impl SimpleImputer {
@@ -449,65 +549,40 @@ impl Fit<DataFrame> for SimpleImputer {
         // reject it like `AutoImputer` instead of fitting an empty plan that
         // leaves every null in place (issue #302).
         require_f64_columns(&x, "SimpleImputer")?;
-        let mut fills = Vec::new();
-
-        for col in x.columns() {
-            let name = col.name().to_string();
-            if col.dtype() != &DataType::Float64 {
-                continue;
-            }
-            let ca = col.f64().map_err(|e| {
-                Error::InvalidInput(format!(
-                    "SimpleImputer.fit: column '{}' has dtype {}; expected Float64. {}",
-                    name,
-                    col.dtype(),
-                    e
-                ))
-            })?;
-            // `NaN` counts as missing, matching the crate convention used by
-            // the scalers: statistic inputs exclude `NaN`, so an all-`NaN`
-            // column is rejected like an all-null one instead of producing a
-            // `NaN` fill statistic that silently keeps the column broken.
-            let all_vals: Vec<f64> = ca.iter().flatten().filter(|v| !v.is_nan()).collect();
-            let has_missing = all_vals.len() < ca.len();
-
-            let fill = match self.strategy {
-                Strategy::Mean => {
-                    if all_vals.is_empty() {
-                        return Err(self.all_missing_error(&name, "mean"));
-                    }
-                    compensated_mean(&all_vals)
-                }
-                Strategy::Median => {
-                    let mut sorted = all_vals;
-                    sorted.sort_by(|a, b| a.total_cmp(b));
-                    if sorted.is_empty() {
-                        return Err(self.all_missing_error(&name, "median"));
-                    }
-                    median_of_sorted(&sorted)
-                }
-                Strategy::MostFrequent => {
-                    let mut counts: HashMap<u64, u64> = HashMap::new();
-                    let mut has_pos_zero = false;
-                    for &v in &all_vals {
-                        let (key, pos_zero) = mode_key(v);
-                        has_pos_zero |= pos_zero;
-                        *counts.entry(key).or_default() += 1;
-                    }
-                    mode_of(&counts, has_pos_zero)
-                        .ok_or_else(|| self.all_missing_error(&name, "mode"))?
-                }
-                Strategy::Constant(v) => v,
-            };
-
-            fills.push((name, has_missing, fill));
-        }
+        let columns: Vec<_> = x.columns().iter().filter_map(f64_values).collect();
+        let fills = map_columns(&columns, |ca, keys| self.column_fill(ca, keys))?;
 
         self.set_fills(fills)
     }
 }
 
 impl SimpleImputer {
+    /// The name of a column, whether it has a missing cell, and its fill value.
+    ///
+    /// `NaN` counts as missing, matching the crate convention used by the
+    /// scalers: statistic inputs exclude `NaN`, so an all-`NaN` column is
+    /// rejected like an all-null one instead of producing a `NaN` fill
+    /// statistic that silently keeps the column broken.
+    fn column_fill(&self, ca: &Float64Chunked, keys: &mut Vec<i64>) -> Result<(String, bool, f64)> {
+        let (count, fill, what) = match self.strategy {
+            Strategy::Constant(v) => (ca.len(), Some(v), "constant"),
+            Strategy::Mean => {
+                let (sum, count) = sum_present(ca);
+                (count, (count > 0).then(|| sum.mean(count as f64)), "mean")
+            }
+            Strategy::Median => {
+                copy_sort_keys(ca, |v| !v.is_nan(), keys);
+                (keys.len(), median_of_keys(keys), "median")
+            }
+            Strategy::MostFrequent => {
+                copy_sort_keys(ca, |v| !v.is_nan(), keys);
+                (keys.len(), mode_of_keys(keys), "mode")
+            }
+        };
+        let fill = fill.ok_or_else(|| self.all_missing_error(ca.name(), what))?;
+        Ok((ca.name().to_string(), count < ca.len(), fill))
+    }
+
     /// The fill value of a column from its running statistics.
     fn partial_fill(&self, name: &str, stats: &ColumnStats) -> Result<f64> {
         let fill = match &stats.values {
@@ -744,15 +819,15 @@ impl Transform<DataFrame> for SimpleImputer {
             }
         }
 
+        let mut columns = Vec::with_capacity(fill_values.len());
+        for name in fill_values.keys() {
+            columns.push(float_column(name)?);
+        }
+        let filled = map_columns(&columns, |ca, _| {
+            Ok(fill_missing(ca, fill_values[ca.name().as_str()]))
+        })?;
         let mut out = x.clone();
-        for (name, fill) in fill_values {
-            let ca = float_column(name)?;
-            // `NaN` cells are missing too (fit excluded them from the
-            // statistics), so they are filled alongside null cells.
-            let filled: ChunkedArray<Float64Type> = ca
-                .iter()
-                .map(|opt| opt.filter(|v| !v.is_nan()).or(Some(*fill)))
-                .collect();
+        for (name, filled) in fill_values.keys().zip(filled) {
             out.replace(name.as_str(), filled.into_series().into())
                 .map_err(|e| {
                     Error::Computation(format!(
@@ -794,10 +869,128 @@ mod tests {
                 proptest::prop_assert_eq!(col.null_count(), 0);
             }
         }
+
+        /// The mean is the one of the non-missing values alone, and the median
+        /// and the mode are the ones a stable sort of them gives, bit for bit. The few distinct values tie
+        /// often, and long columns of them are counted instead of sorted.
+        #[test]
+        fn prop_statistics_match_a_full_sort(
+            cells in proptest::collection::vec(tricky_cell(), 1..60),
+            repeats in 1usize..12,
+            split in 0usize..200,
+        ) {
+            let cells = cells.repeat(repeats);
+            let ca = in_two_chunks(&cells, split);
+            let mut sorted: Vec<f64> = cells.into_iter().flatten().filter(|v| !v.is_nan()).collect();
+            sorted.sort_by(f64::total_cmp);
+            let median = (!sorted.is_empty()).then(|| median_of_sorted(&sorted));
+            let count = |v: f64| sorted.iter().filter(|&&w| w == v).count();
+            let mode = sorted
+                .iter()
+                .rev()
+                .max_by_key(|&&v| count(v))
+                .map(|&v| sorted.iter().rfind(|&&w| w == v).copied().unwrap());
+
+            let present: Vec<f64> = ca.iter().flatten().filter(|v| !v.is_nan()).collect();
+            let (sum, count) = sum_present(&ca);
+            proptest::prop_assert_eq!(count, present.len());
+            if count > 0 {
+                let mean = sum.mean(count as f64);
+                proptest::prop_assert_eq!(mean.to_bits(), compensated_mean(&present).to_bits());
+            }
+
+            let mut keys = Vec::new();
+            copy_sort_keys(&ca, |v| !v.is_nan(), &mut keys);
+            let bits = |v: Option<f64>| v.map(f64::to_bits);
+            proptest::prop_assert_eq!(bits(median_of_keys(&mut keys)), bits(median));
+            proptest::prop_assert_eq!(bits(mode_of_keys(&mut keys)), bits(mode));
+            proptest::prop_assert_eq!(bits(longest_run(&mut keys)), bits(mode));
+        }
+
+        /// A fill changes the null and `NaN` cells and nothing else.
+        #[test]
+        fn prop_fill_missing_matches_a_fill_by_row(
+            cells in proptest::collection::vec(tricky_cell(), 1..200),
+            split in 0usize..200,
+        ) {
+            let filled = fill_missing(&in_two_chunks(&cells, split), -0.0);
+            let expected = cells.iter().map(|v| v.filter(|v| !v.is_nan()).unwrap_or(-0.0).to_bits());
+            proptest::prop_assert_eq!(filled.chunks().len(), 1);
+            proptest::prop_assert!(filled.iter().map(|v| v.unwrap().to_bits()).eq(expected));
+        }
     }
 
     use super::*;
     use approx::assert_relative_eq;
+    use proptest::prelude::Strategy as _;
+
+    /// A null, a `NaN`, or one of a few values that tie, order by sign only,
+    /// or overflow when added.
+    fn tricky_cell() -> impl proptest::strategy::Strategy<Value = Option<f64>> {
+        proptest::sample::select(vec![
+            None,
+            Some(f64::NAN),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            Some(-1.0),
+            Some(f64::MAX),
+            Some(f64::MIN),
+            Some(f64::INFINITY),
+            Some(5e-324),
+        ])
+        .prop_flat_map(|cell| {
+            let other = proptest::num::f64::NORMAL.prop_map(Some);
+            proptest::prop_oneof![9 => proptest::strategy::Just(cell), 1 => other]
+        })
+    }
+
+    /// `cells` as a column of two chunks, the first of up to `split` rows.
+    fn in_two_chunks(cells: &[Option<f64>], split: usize) -> Float64Chunked {
+        let (head, tail) = cells.split_at(split.min(cells.len()));
+        let mut ca: Float64Chunked = head.iter().copied().collect();
+        ca.append(&tail.iter().copied().collect()).unwrap();
+        ca
+    }
+
+    /// A column with nothing missing shares its values, but not its chunks or
+    /// its sorted flag: a scaler after the imputer rounds by chunk.
+    #[test]
+    fn transform_returns_a_complete_column_as_one_plain_chunk() {
+        let mut x = Column::new("x".into(), [1.0f64, 2.0, 3.0]);
+        let mut imp = SimpleImputer::mean();
+        imp.fit(x.clone().into_frame()).unwrap();
+        x.set_sorted_flag(IsSorted::Ascending);
+        let one = x.clone().into_frame();
+        let mut two = one.clone();
+        two.vstack_mut(&one).unwrap();
+        for df in [one.clone(), two] {
+            let out = imp.transform(df).unwrap();
+            let out = out.column("x").unwrap().as_materialized_series();
+            assert_eq!(out.n_chunks(), 1);
+            assert_eq!(out.is_sorted_flag(), IsSorted::Not);
+        }
+        let values = |df: &DataFrame| {
+            let ca = df.column("x").unwrap().f64().unwrap();
+            ca.cont_slice().unwrap().as_ptr()
+        };
+        assert_eq!(values(&imp.transform(one.clone()).unwrap()), values(&one));
+    }
+
+    /// Large enough for the rayon pool with `--features parallel`.
+    #[test]
+    fn fit_reports_the_first_all_missing_column() {
+        let rows = 20_000;
+        let columns = (0..8).map(|c| {
+            let cell = if c % 3 == 2 { None } else { Some(c as f64) };
+            Column::new(format!("c{c}").into(), vec![cell; rows])
+        });
+        let df = DataFrame::new(rows, columns.collect()).unwrap();
+        for mut imp in [SimpleImputer::median(), SimpleImputer::mean()] {
+            let error = imp.fit(df.clone()).unwrap_err().to_string();
+            assert!(error.contains("column 'c2'"), "{error}");
+        }
+    }
 
     #[test]
     fn simple_imputer_reports_its_fitted_fill_values() {

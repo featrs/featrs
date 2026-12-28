@@ -143,15 +143,6 @@ at random columns) and to one xxh3 per cell. Options, from safest:
 - Offer a sparse output (CSR or a list of `(row, bucket, sign)`). This is a new
   API, not a drop-in change.
 
-### RobustScaler.fit (8.9 ms for 10k × 100)
-
-Each column calls Polars' `median()` and `quantile()` twice, and each call
-copies and selects again. Copy the finite values once and use
-`select_nth_unstable` for the three ranks. The catch: Polars interpolates as
-`lower + fraction * (upper - lower)`, and the result must use that exact
-formula (not `percentile_sorted`'s weighted form) to stay bit-identical. It
-must also keep the existing overflow fallback.
-
 ### Rolling mean, sum and std (57–116 ms for 100k rows, window 1000)
 
 These remain O(n·w) because each window is summed from scratch. A sliding sum

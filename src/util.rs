@@ -9,6 +9,8 @@ use polars::prelude::{
     ChunkApply, ChunkFilter, ChunkedArray, Column, DataFrame, DataType, Float64Type, IntoSeries,
     PlHashMap, PlSmallStr, PolarsResult, Series, StringChunked, polars_ensure, polars_err,
 };
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use crate::traits::{Error, Result};
 
@@ -473,6 +475,101 @@ pub(crate) fn finite_f64_values(
     }
     ca.filter(&ca.is_finite())
         .map_err(|e| Error::Computation(format!("{who}: failed to filter non-finite values. {e}")))
+}
+
+/// The bits of `v` as an integer that sorts as [`f64::total_cmp`] does.
+/// Integers sort up to twice as fast as floats compared with `total_cmp`.
+fn sort_key(v: f64) -> i64 {
+    let bits = v.to_bits() as i64;
+    // Flip the magnitude bits of a negative value.
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+/// The value whose [`sort_key`] is `key`.
+pub(crate) fn from_sort_key(key: i64) -> f64 {
+    f64::from_bits((key ^ (((key >> 63) as u64) >> 1) as i64) as u64)
+}
+
+/// Overwrite `keys` with the [`sort_key`]s of the non-null values of `ca` that
+/// pass `keep`, in row order.
+pub(crate) fn copy_sort_keys(
+    ca: &ChunkedArray<Float64Type>,
+    keep: impl Fn(f64) -> bool,
+    keys: &mut Vec<i64>,
+) {
+    keys.clear();
+    keys.reserve(ca.len());
+    for arr in ca.downcast_iter() {
+        let values = arr.values().as_slice();
+        let validity = arr.validity().filter(|bits| bits.unset_bits() > 0);
+        if validity.is_none() && values.iter().fold(true, |all, &v| all & keep(v)) {
+            keys.extend(values.iter().map(|&v| sort_key(v)));
+            continue;
+        }
+        // Write every key and step past the kept ones, so that scattered
+        // missing cells cost no branch mispredictions.
+        let mut end = keys.len();
+        keys.resize(end + values.len(), 0);
+        let mut push = |v: f64, valid: bool| {
+            keys[end] = sort_key(v);
+            end += usize::from(valid & keep(v));
+        };
+        match validity {
+            None => values.iter().for_each(|&v| push(v, true)),
+            Some(bits) => values.iter().zip(bits).for_each(|(&v, ok)| push(v, ok)),
+        }
+        keys.truncate(end);
+    }
+}
+
+/// The value at position `rank` of the sorted `keys`, and the next one, if
+/// any. Reorders `keys` so that everything from `rank` on follows it, which
+/// lets a caller select ascending ranks from ever shorter tails.
+pub(crate) fn select_with_next(keys: &mut [i64], rank: usize) -> (f64, Option<f64>) {
+    let (_, &mut key, rest) = keys.select_nth_unstable(rank);
+    let next = rest.iter().min().map(|&next| from_sort_key(next));
+    (from_sort_key(key), next)
+}
+
+/// The fewest cells worth a task of their own in [`map_columns`].
+#[cfg(feature = "parallel")]
+const MIN_TASK_CELLS: usize = 1 << 14;
+
+/// The keys the tasks of [`map_columns`] may hold together (512 MiB), unless
+/// one column alone has more.
+#[cfg(feature = "parallel")]
+const MAX_SCRATCH_KEYS: usize = 1 << 26;
+
+/// Apply `f` to each of `columns`, which have the same length, and return the
+/// results in order, or the error of the first column that fails.
+///
+/// `f` also gets a buffer for [`copy_sort_keys`], reused from column to column.
+/// With the `parallel` feature the columns of a large enough frame are spread
+/// over the rayon pool.
+pub(crate) fn map_columns<T: Send>(
+    columns: &[&ChunkedArray<Float64Type>],
+    f: impl Fn(&ChunkedArray<Float64Type>, &mut Vec<i64>) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    #[cfg(feature = "parallel")]
+    {
+        let rows = columns.first().map_or(0, |ca| ca.len()).max(1);
+        if rows.saturating_mul(columns.len()) >= 2 * MIN_TASK_CELLS {
+            let mut out = Vec::with_capacity(columns.len());
+            for group in columns.chunks((MAX_SCRATCH_KEYS / rows).max(1)) {
+                let results: Vec<Result<T>> = group
+                    .par_iter()
+                    .with_min_len((MIN_TASK_CELLS / rows).max(1))
+                    .map_init(Vec::new, |keys, ca| f(ca, keys))
+                    .collect();
+                for result in results {
+                    out.push(result?);
+                }
+            }
+            return Ok(out);
+        }
+    }
+    let mut keys = Vec::new();
+    columns.iter().map(|ca| f(ca, &mut keys)).collect()
 }
 
 /// Apply a per-element f64 transform to a single named column of `df`,
