@@ -4,6 +4,9 @@
 //! mean of a supervised target variable, following scikit-learn's
 //! `TargetEncoder` design. It is the only encoder in this crate that
 //! implements [`FitSupervised`] (it needs the target `y` at fit time).
+//!
+//! With the `parallel` cargo feature, large frames are fitted one column per
+//! task on the rayon thread pool. The output is the same.
 
 use crate::streaming::string_columns::{StringColumns, target_values};
 use crate::traits::FeatureNamesOut;
@@ -12,7 +15,11 @@ use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use crate::util::ColumnMap;
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+#[cfg(feature = "serde")]
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Encode categorical string values with the smoothed mean of a target.
 ///
@@ -79,7 +86,7 @@ pub struct TargetEncoder {
     fitted: bool,
     alpha: f64,
     column_names: Option<Vec<String>>,
-    encodings: Option<Vec<HashMap<String, f64>>>,
+    encodings: Option<Vec<CategoryMeans>>,
     global_mean: Option<f64>,
     /// Running statistics of a batched fit ([`FitPartial`]).
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -91,14 +98,14 @@ struct PartialFit {
     columns: StringColumns,
     /// The usable targets of every row.
     global: TargetStats,
-    /// One map per tracked column, in the same order: the usable targets of
-    /// each category.
-    stats: Vec<HashMap<String, TargetStats>>,
+    /// One entry per tracked column, in the same order.
+    stats: Vec<CategoryStats>,
 }
 
 impl PartialFit {
     fn new(columns: StringColumns) -> Self {
-        let stats = columns.names().iter().map(|_| HashMap::new()).collect();
+        let names = columns.names().iter();
+        let stats = names.map(|_| CategoryStats::default()).collect();
         Self {
             columns,
             global: TargetStats::default(),
@@ -107,8 +114,118 @@ impl PartialFit {
     }
 }
 
+/// The categories of a column, each with its position in a list of statistics
+/// or means. Uses Polars' string hasher, which is several times faster than
+/// the standard one.
+type CategoryIndex = PlHashMap<String, usize>;
+
+/// The usable targets of each category of a column.
+#[derive(Default)]
+struct CategoryStats {
+    /// Shared with the [`CategoryMeans`] of the last `finalize_fit`, so that
+    /// finalizing does not copy every category.
+    index: Arc<CategoryIndex>,
+    stats: Vec<TargetStats>,
+}
+
+impl CategoryStats {
+    /// Add the rows that hold a category and a usable target.
+    fn add(&mut self, categories: &StringChunked, targets: &Float64Chunked, scale: f64) {
+        // Copies the categories if fitted means still share them, so that
+        // those never see a later batch. `partial_fit` drops them first.
+        let index = Arc::make_mut(&mut self.index);
+        for (category, target) in categories.iter().zip(targets.iter()) {
+            let (Some(category), Some(target)) = (category, target) else {
+                continue;
+            };
+            if !target.is_finite() {
+                continue;
+            }
+            let position = *index.entry_ref(category).or_insert_with(|| {
+                self.stats.push(TargetStats::default());
+                self.stats.len() - 1
+            });
+            self.stats[position].push(target, scale);
+        }
+    }
+}
+
+/// The fitted encoding of each category of a column. Serialized as a map from
+/// category to encoding.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "HashMap<String, f64, PlRandomState>"))]
+struct CategoryMeans {
+    index: Arc<CategoryIndex>,
+    means: Vec<f64>,
+}
+
+impl CategoryMeans {
+    fn get(&self, category: &str) -> Option<f64> {
+        self.index.get(category).map(|&i| self.means[i])
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for CategoryMeans {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.index.iter().map(|(c, &i)| (c, self.means[i])))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<HashMap<String, f64, PlRandomState>> for CategoryMeans {
+    fn from(encodings: HashMap<String, f64, PlRandomState>) -> Self {
+        let mut means = Vec::with_capacity(encodings.len());
+        let index = encodings
+            .into_iter()
+            .enumerate()
+            .map(|(i, (category, mean))| {
+                means.push(mean);
+                (category, i)
+            })
+            .collect();
+        Self {
+            index: Arc::new(index),
+            means,
+        }
+    }
+}
+
+/// Below this many cells, handing the columns to rayon costs more than it saves.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_CELLS: usize = 1 << 15;
+
+/// Add the rows of each of `columns` to the statistics at the same position.
+///
+/// With the `parallel` feature, large batches run on the rayon pool. Each
+/// column still adds its targets in row order, so the sums are the same.
+fn add_rows(
+    columns: &[&StringChunked],
+    stats: &mut [CategoryStats],
+    targets: &Float64Chunked,
+    scale: f64,
+) {
+    #[cfg(feature = "parallel")]
+    if columns.len() > 1 && columns.len().saturating_mul(targets.len()) >= MIN_PARALLEL_CELLS {
+        let pairs = columns.par_iter().zip(stats);
+        pairs.for_each(|(column, stats)| stats.add(column, targets, scale));
+        return;
+    }
+    for (column, stats) in columns.iter().zip(stats) {
+        stats.add(column, targets, scale);
+    }
+}
+
+/// The non-null, finite targets, in row order.
+fn usable_targets(targets: &Float64Chunked) -> impl Iterator<Item = f64> + '_ {
+    targets.iter().flatten().filter(|v| v.is_finite())
+}
+
 /// The fitted column names, their category encodings, and the global mean.
-type Encodings = (Vec<String>, Vec<HashMap<String, f64>>, f64);
+type Encodings = (Vec<String>, Vec<CategoryMeans>, f64);
 
 /// The unit the running sums of a batched fit are scaled by when a target is
 /// too large to add without overflow. `fit` scales by twice the number of
@@ -187,7 +304,7 @@ impl TargetEncoder {
         who: &str,
         scale: f64,
         global: &TargetStats,
-        columns: impl Iterator<Item = (&'a str, &'a HashMap<String, TargetStats>)>,
+        columns: impl Iterator<Item = (&'a str, &'a CategoryStats)>,
     ) -> Result<Encodings> {
         if global.count == 0 {
             return Err(Error::InvalidInput(format!(
@@ -199,22 +316,20 @@ impl TargetEncoder {
 
         let mut names = Vec::new();
         let mut encodings = Vec::new();
-        for (name, stats) in columns {
+        for (name, CategoryStats { index, stats }) in columns {
             // Skip columns with no observed (non-null, usable-target) category.
             if stats.is_empty() {
                 continue;
             }
-            let mapping = stats
+            let means = stats
                 .iter()
-                .map(|(category, stats)| {
-                    (
-                        category.clone(),
-                        stats.smoothed_mean(scale, self.alpha, global_mean),
-                    )
-                })
+                .map(|stats| stats.smoothed_mean(scale, self.alpha, global_mean))
                 .collect();
             names.push(name.to_owned());
-            encodings.push(mapping);
+            encodings.push(CategoryMeans {
+                index: Arc::clone(index),
+                means,
+            });
         }
 
         if names.is_empty() {
@@ -347,44 +462,28 @@ impl FitSupervised<DataFrame, DataFrame> for TargetEncoder {
         // preserves the significand when the result stays normal.
         let scale = 2.0 * y_ca.len().next_power_of_two() as f64;
         let large_target = f64::MAX / scale;
-        let mut has_large_target = false;
-        let y_vals: Vec<_> = y_ca
-            .iter()
-            .map(|value| value.filter(|v| v.is_finite()))
-            .inspect(|value| has_large_target |= value.is_some_and(|v| v.abs() >= large_target))
-            .collect();
+        let has_large_target = usable_targets(y_ca).any(|v| v.abs() >= large_target);
         let scale = if has_large_target { scale } else { 1.0 };
 
         let mut global = TargetStats::default();
-        for &value in y_vals.iter().flatten() {
+        for value in usable_targets(y_ca) {
             global.push(value, scale);
         }
 
-        let mut columns = Vec::new();
-        for col in x.columns() {
-            // Non-string columns are ignored; only String columns are encoded.
-            let Some(ca) = crate::util::str_values(col) else {
-                continue;
-            };
-            let name = col.name().to_string();
-
-            let mut stats: HashMap<String, TargetStats> = HashMap::new();
-            for (opt_cat, opt_y) in ca.iter().zip(y_vals.iter()) {
-                let (Some(cat), Some(v)) = (opt_cat, opt_y) else {
-                    continue;
-                };
-                stats.entry(cat.to_string()).or_default().push(*v, scale);
-            }
-            columns.push((name, stats));
-        }
+        // Non-string columns are ignored; only String columns are encoded.
+        let columns: Vec<_> = x
+            .columns()
+            .iter()
+            .filter_map(crate::util::str_values)
+            .collect();
+        let mut stats: Vec<_> = columns.iter().map(|_| CategoryStats::default()).collect();
+        add_rows(&columns, &mut stats, y_ca, scale);
 
         let (names, encodings, global_mean) = self.smoothed_encodings(
             "TargetEncoder.fit",
             scale,
             &global,
-            columns
-                .iter()
-                .map(|(name, stats): &(String, _)| (name.as_str(), stats)),
+            columns.iter().map(|ca| ca.name().as_str()).zip(&stats),
         )?;
 
         self.column_names = Some(names);
@@ -452,26 +551,14 @@ impl FitPartial<(DataFrame, DataFrame)> for TargetEncoder {
         // untouched.
         let selected = state.columns.select(&x, WHO)?;
 
-        for value in targets.iter().flatten().filter(|v| v.is_finite()) {
+        // The fitted encodings share the category index. Drop them now, or the
+        // update would copy it.
+        self.encodings = None;
+
+        for value in usable_targets(targets) {
             state.global.push(value, PARTIAL_SCALE);
         }
-        for (ca, stats) in selected.iter().zip(&mut state.stats) {
-            for (cat, value) in ca.iter().zip(targets.iter()) {
-                let (Some(cat), Some(value)) = (cat, value) else {
-                    continue;
-                };
-                if !value.is_finite() {
-                    continue;
-                }
-                match stats.get_mut(cat) {
-                    Some(category) => category.push(value, PARTIAL_SCALE),
-                    None => stats
-                        .entry(cat.to_owned())
-                        .or_default()
-                        .push(value, PARTIAL_SCALE),
-                }
-            }
-        }
+        add_rows(&selected, &mut state.stats, targets, PARTIAL_SCALE);
         self.clear_fitted();
         Ok(())
     }
@@ -540,7 +627,7 @@ impl Transform<DataFrame> for TargetEncoder {
 
                 let encoded: ChunkedArray<Float64Type> = ca
                     .iter()
-                    .map(|opt| opt.map(|v| mapping.get(v).copied().unwrap_or(global_mean)))
+                    .map(|opt| opt.map(|v| mapping.get(v).unwrap_or(global_mean)))
                     .collect();
                 let mut series = encoded.into_series();
                 series.rename(name.as_str().into());
@@ -1148,5 +1235,165 @@ mod tests {
             (tiny * (f64::MAX / 3.0)) / 2.0,
             epsilon = 0.0
         );
+    }
+
+    fn frames(rows: &[(Option<u8>, Option<f64>)]) -> (DataFrame, DataFrame) {
+        let categories: Vec<_> = rows.iter().map(|r| r.0.map(|c| format!("c{c}"))).collect();
+        let targets: Vec<_> = rows.iter().map(|r| r.1).collect();
+        (
+            df!("cat" => categories).unwrap(),
+            df!("y" => targets).unwrap(),
+        )
+    }
+
+    /// The encodings computed with one map lookup per row and one map per
+    /// fit, by bits. `None` without a usable row.
+    fn reference(
+        rows: &[(Option<u8>, Option<f64>)],
+        alpha: f64,
+        scale: f64,
+        query: &[Option<u8>],
+    ) -> Option<Vec<Option<u64>>> {
+        let mut global = TargetStats::default();
+        let mut stats: std::collections::HashMap<u8, TargetStats> = Default::default();
+        for &(category, target) in rows {
+            let Some(target) = target.filter(|t| t.is_finite()) else {
+                continue;
+            };
+            global.push(target, scale);
+            if let Some(category) = category {
+                stats.entry(category).or_default().push(target, scale);
+            }
+        }
+        if stats.is_empty() {
+            return None;
+        }
+        let global = global.mean(scale);
+        let encode = |c: &u8| {
+            let stats = stats.get(c);
+            stats.map_or(global, |s| s.smoothed_mean(scale, alpha, global))
+        };
+        let encoded = query.iter().map(|c| c.as_ref().map(encode));
+        Some(encoded.map(|v| v.map(f64::to_bits)).collect())
+    }
+
+    fn encoded_bits(enc: &TargetEncoder, query: &[Option<u8>]) -> Option<Vec<Option<u64>>> {
+        let rows: Vec<_> = query.iter().map(|&c| (c, None)).collect();
+        let out = enc.transform(frames(&rows).0).ok()?;
+        let ca = out.column("cat").unwrap().f64().unwrap();
+        Some(ca.iter().map(|v| v.map(f64::to_bits)).collect())
+    }
+
+    proptest::proptest! {
+        /// Finalizing after every batch, and a rejected batch in between,
+        /// give the encodings of the rows seen so far.
+        #[test]
+        fn prop_finalize_after_each_batch_matches_reference(
+            batches in proptest::collection::vec(
+                proptest::collection::vec(
+                    (
+                        proptest::option::weighted(0.9, 0u8..12),
+                        proptest::option::weighted(0.9, proptest::sample::select(vec![
+                            0.0, -0.0, 1.0, 0.1, -3.7, 1e16, -1e16, 1e-300, 5e-324, 1e300,
+                            -1e300, f64::MAX, -f64::MAX, f64::NAN, f64::INFINITY,
+                        ])),
+                    ),
+                    1..20,
+                ),
+                1..6,
+            ),
+            alpha in proptest::sample::select(vec![0.0, 5e-324, 0.5, 1.0, 1e16, 1e300, f64::MAX]),
+        ) {
+            // Category 12 is never seen.
+            let query: Vec<_> = (0..13).map(Some).chain([None]).collect();
+            let mut enc = TargetEncoder::new().alpha(alpha);
+            let mut seen = Vec::new();
+            for batch in &batches {
+                enc.partial_fit(frames(batch)).unwrap();
+                proptest::prop_assert!(encoded_bits(&enc, &query).is_none());
+                seen.extend_from_slice(batch);
+
+                let expected = reference(&seen, alpha, PARTIAL_SCALE, &query);
+                proptest::prop_assert_eq!(enc.finalize_fit().is_ok(), expected.is_some());
+                proptest::prop_assert_eq!(&encoded_bits(&enc, &query), &expected);
+
+                let (_, y) = frames(batch);
+                let x = df!("other" => vec!["a"; batch.len()]).unwrap();
+                proptest::prop_assert!(enc.partial_fit((x, y)).is_err());
+                proptest::prop_assert_eq!(encoded_bits(&enc, &query), expected);
+            }
+
+            let (x, y) = frames(&seen);
+            let fit_scale = 2.0 * seen.len().next_power_of_two() as f64;
+            let large = |t: f64| t.is_finite() && t.abs() >= f64::MAX / fit_scale;
+            let scaled = seen.iter().any(|r| r.1.is_some_and(large));
+            let expected = reference(&seen, alpha, if scaled { fit_scale } else { 1.0 }, &query);
+            proptest::prop_assert_eq!(enc.fit(x, y).is_ok(), expected.is_some());
+            proptest::prop_assert_eq!(encoded_bits(&enc, &query), expected);
+        }
+    }
+
+    /// Finalizing after every batch must not cost a copy of every category.
+    #[test]
+    fn test_finalize_and_next_batch_do_not_copy_the_categories() {
+        let index = |enc: &TargetEncoder| {
+            let state = enc.partial.as_ref().unwrap();
+            Arc::as_ptr(&state.stats[0].index)
+        };
+        let mut enc = TargetEncoder::new();
+        enc.partial_fit(make_data()).unwrap();
+        let first = index(&enc);
+        for _ in 0..3 {
+            enc.finalize_fit().unwrap();
+            assert_eq!(
+                Arc::as_ptr(&enc.encodings.as_ref().unwrap()[0].index),
+                first
+            );
+            enc.partial_fit(make_data()).unwrap();
+            assert_eq!(index(&enc), first);
+        }
+    }
+
+    /// The state is a plain map per column, whatever the encoder keeps in memory.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serialized_encodings_are_one_map_per_column() {
+        let saved = serde_json::json!({
+            "fitted": true,
+            "alpha": 0.0,
+            "column_names": ["cat"],
+            "encodings": [{"a": 1.0, "b": 0.0}],
+            "global_mean": 2.0 / 3.0,
+        });
+        let (x, y) = make_data();
+        let mut enc = TargetEncoder::new().alpha(0.0);
+        enc.fit(x.clone(), y).unwrap();
+        assert_eq!(serde_json::to_value(&enc).unwrap(), saved);
+
+        let loaded: TargetEncoder = serde_json::from_value(saved).unwrap();
+        let expected = enc.transform(x.clone()).unwrap();
+        assert!(loaded.transform(x).unwrap().equals_missing(&expected));
+    }
+
+    /// Large enough for the rayon path. Each column keeps its own statistics.
+    #[test]
+    fn test_wide_frame_encodes_every_column_by_itself() {
+        let rows = 5000;
+        let column = |c: usize| {
+            let values: Vec<String> = (0..rows).map(|i| (i % (c + 2)).to_string()).collect();
+            Column::new(format!("c{c}").into(), values)
+        };
+        let x = DataFrame::new(rows, (0..8).map(column).collect()).unwrap();
+        let y = df!("y" => (0..rows).map(|i| (i as f64).sin()).collect::<Vec<_>>()).unwrap();
+
+        let mut enc = TargetEncoder::new();
+        enc.fit(x.clone(), y.clone()).unwrap();
+        let whole = enc.transform(x.clone()).unwrap();
+        for c in x.columns() {
+            let one = DataFrame::new(rows, vec![c.clone()]).unwrap();
+            enc.fit(one.clone(), y.clone()).unwrap();
+            let alone = enc.transform(one).unwrap();
+            assert_eq!(whole.column(c.name()).unwrap(), &alone.columns()[0]);
+        }
     }
 }
