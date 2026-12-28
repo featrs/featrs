@@ -6,8 +6,11 @@
 //! declaration order. Non-selected columns and null values are preserved.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use regex::{Captures, Match, Regex};
 
 use crate::traits::FeatureNamesOut;
@@ -61,29 +64,99 @@ enum ReplacementPart {
     Capture { index: usize, copies: usize },
 }
 
+/// The bytes that replacements may still add in one `transform`, shared by
+/// every column and row block.
 struct ReplacementBudget {
     limit: usize,
-    remaining: usize,
+    remaining: AtomicUsize,
+    /// Set by the first failure, so that the other row blocks stop early.
+    exceeded: AtomicBool,
 }
 
 impl ReplacementBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: AtomicUsize::new(limit),
+            exceeded: AtomicBool::new(false),
+        }
+    }
+
+    fn exceed(&self) -> Error {
+        self.exceeded.store(true, Ordering::Relaxed);
+        Error::InvalidInput(format!(
+            "StringCleaner.transform exceeded the max_replacement_work budget of {}. \
+             Use fewer replacement rules, transform smaller batches, or raise the budget \
+             with .max_replacement_work(n).",
+            self.limit
+        ))
+    }
+}
+
+/// The growth a row block may record before it settles with the shared budget.
+/// Settling on every match would make the blocks fight over one counter.
+const MAX_UNSETTLED_GROWTH: usize = 64 * 1024;
+
+/// One row block's view of the shared [`ReplacementBudget`].
+///
+/// Growth only ever adds up and there is one possible error, so a transform
+/// fails exactly when its total growth exceeds the limit, in whatever order
+/// the blocks settle.
+struct BlockBudget<'a> {
+    shared: &'a ReplacementBudget,
+    /// What the shared budget held when this block last settled. Other blocks
+    /// can only have lowered it since.
+    remaining: usize,
+    unsettled: usize,
+}
+
+impl<'a> BlockBudget<'a> {
+    fn new(shared: &'a ReplacementBudget) -> Self {
+        Self {
+            shared,
+            remaining: shared.remaining.load(Ordering::Relaxed),
+            unsettled: 0,
+        }
+    }
+
     fn charge_growth(&mut self, matched: usize, expanded: Option<usize>) -> Result<()> {
-        self.remaining = expanded
-            .and_then(|len| self.remaining.checked_sub(len.saturating_sub(matched)))
-            .ok_or_else(|| {
-                Error::InvalidInput(format!(
-                    "StringCleaner.transform exceeded the max_replacement_work budget of {}. \
-                     Use fewer replacement rules, transform smaller batches, or raise the budget \
-                     with .max_replacement_work(n).",
-                    self.limit
-                ))
-            })?;
+        self.unsettled = expanded
+            .and_then(|len| self.unsettled.checked_add(len.saturating_sub(matched)))
+            .filter(|unsettled| *unsettled <= self.remaining)
+            .ok_or_else(|| self.shared.exceed())?;
+        if self.unsettled >= MAX_UNSETTLED_GROWTH {
+            self.settle()?;
+        }
         Ok(())
+    }
+
+    /// Take the recorded growth out of the shared budget.
+    fn settle(&mut self) -> Result<()> {
+        let shared = &self.shared.remaining;
+        let mut before = shared.load(Ordering::Relaxed);
+        loop {
+            let after = before
+                .checked_sub(self.unsettled)
+                .ok_or_else(|| self.shared.exceed())?;
+            match shared.compare_exchange_weak(before, after, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    self.remaining = after;
+                    self.unsettled = 0;
+                    return Ok(());
+                }
+                // Another block settled in between.
+                Err(current) => before = current,
+            }
+        }
     }
 }
 
 impl CompiledReplacement {
-    fn apply(&self, value: &str, budget: &mut ReplacementBudget) -> Result<Option<String>> {
+    /// Write `value` with every match replaced to `output`.
+    ///
+    /// Returns false, leaving `output` unspecified, when nothing matches.
+    fn apply(&self, value: &str, output: &mut String, budget: &mut BlockBudget) -> Result<bool> {
         if self.needs_captures {
             self.replace_matches(
                 value,
@@ -91,25 +164,28 @@ impl CompiledReplacement {
                     // A capture set always includes the overall match at index zero.
                     captures.get(0).map(|matched| (matched, Some(captures)))
                 }),
+                output,
                 budget,
             )
         } else {
             self.replace_matches(
                 value,
                 self.regex.find_iter(value).map(|m| (m, None)),
+                output,
                 budget,
             )
         }
     }
 
-    // None means no match: keep the existing value without allocating a copy.
     fn replace_matches<'h>(
         &self,
         value: &'h str,
         matches: impl Iterator<Item = (Match<'h>, Option<Captures<'h>>)>,
-        budget: &mut ReplacementBudget,
-    ) -> Result<Option<String>> {
-        let mut output = None;
+        output: &mut String,
+        budget: &mut BlockBudget,
+    ) -> Result<bool> {
+        output.clear();
+        let mut found = false;
         let mut end = 0;
         for (matched, captures) in matches {
             // Resolve borrowed slices twice so we can check the entire expansion
@@ -126,7 +202,7 @@ impl CompiledReplacement {
             });
             budget.charge_growth(matched.len(), expanded)?;
 
-            let output = output.get_or_insert_with(String::new);
+            found = true;
             output.push_str(&value[end..matched.start()]);
             for (text, copies) in parts {
                 for _ in 0..copies {
@@ -135,10 +211,10 @@ impl CompiledReplacement {
             }
             end = matched.end();
         }
-        if let Some(output) = &mut output {
+        if found {
             output.push_str(&value[end..]);
         }
-        Ok(output)
+        Ok(found)
     }
 }
 
@@ -149,6 +225,9 @@ impl CompiledReplacement {
 /// Regexes are validated and compiled once during [`fit`](Fit::fit).
 /// [`transform`](Transform::transform) returns [`Error::InvalidInput`] if
 /// replacements exceed the shared [work budget](Self::max_replacement_work).
+///
+/// With the `parallel` feature, `transform` cleans blocks of rows on the rayon
+/// thread pool. The output is identical.
 ///
 /// # Example
 ///
@@ -182,8 +261,6 @@ pub struct StringCleaner {
     collapse_internal_ws: bool,
     case_style: CaseStyle,
     replacements: Vec<StringReplacement>,
-    #[cfg_attr(feature = "serde", serde(skip))]
-    collapse_ws_regex: Option<Regex>,
     #[cfg_attr(feature = "serde", serde(skip))]
     compiled_replacements: Vec<CompiledReplacement>,
     max_replacement_work: usize,
@@ -223,7 +300,6 @@ impl TryFrom<StringCleanerState> for StringCleaner {
             case_style: state.case_style,
             replacements: state.replacements,
             max_replacement_work: state.max_replacement_work,
-            collapse_ws_regex: None,
             compiled_replacements: Vec::new(),
         };
         if cleaner.fitted {
@@ -246,7 +322,6 @@ impl StringCleaner {
             collapse_internal_ws: false,
             case_style: CaseStyle::Original,
             replacements: Vec::new(),
-            collapse_ws_regex: None,
             compiled_replacements: Vec::new(),
             max_replacement_work: DEFAULT_MAX_REPLACEMENT_WORK,
         }
@@ -320,24 +395,13 @@ impl StringCleaner {
 
     fn invalidate_fit(&mut self) {
         self.fitted = false;
-        self.collapse_ws_regex = None;
         self.compiled_replacements.clear();
     }
 
-    /// Compile the whitespace regex and every replacement pattern, validating
-    /// each replacement's capture references. `fit` calls this, and so does
-    /// deserializing a fitted cleaner, which stores only the patterns.
+    /// Compile every replacement pattern, validating each replacement's
+    /// capture references. `fit` calls this, and so does deserializing a
+    /// fitted cleaner, which stores only the patterns.
     fn compile(&mut self) -> Result<()> {
-        self.collapse_ws_regex = if self.collapse_internal_ws {
-            Some(Regex::new(r"\s+").map_err(|error| {
-                Error::Computation(format!(
-                    "StringCleaner.fit could not compile its whitespace regex. {error}"
-                ))
-            })?)
-        } else {
-            None
-        };
-
         let mut compiled = Vec::with_capacity(self.replacements.len());
         for replacement in &self.replacements {
             let regex = Regex::new(&replacement.pattern).map_err(|error| {
@@ -363,30 +427,101 @@ impl StringCleaner {
         Ok(())
     }
 
-    fn clean_value(&self, value: &str, budget: &mut ReplacementBudget) -> Result<String> {
+    /// Clean one value. The result borrows from `value` or from `text`; passing
+    /// the same two buffers for every row saves allocating new ones.
+    fn clean_value<'a>(
+        &self,
+        value: &'a str,
+        text: &'a mut String,
+        spare: &mut String,
+        budget: &mut BlockBudget,
+    ) -> Result<&'a str> {
         let value = if self.trim { value.trim() } else { value };
-        let mut cleaned = match &self.collapse_ws_regex {
-            Some(regex) => collapse_internal_whitespace(value, regex),
-            None => value.to_owned(),
-        };
-
-        cleaned = match self.case_style {
-            CaseStyle::Original => cleaned,
-            CaseStyle::Lower => cleaned.to_lowercase(),
-            CaseStyle::Upper => cleaned.to_uppercase(),
-            CaseStyle::Title => title_case(&cleaned, " "),
-            CaseStyle::Camel => title_case(&cleaned, ""),
-        };
-
-        for replacement in &self.compiled_replacements {
-            if let Some(output) = replacement.apply(&cleaned, budget)? {
-                cleaned = output;
-            }
+        if !self.collapse_internal_ws
+            && self.case_style == CaseStyle::Original
+            && self.compiled_replacements.is_empty()
+        {
+            return Ok(value);
+        }
+        text.clear();
+        match self.case_style {
+            // Splitting into words already drops every whitespace run.
+            CaseStyle::Title => title_case(value, " ", text),
+            CaseStyle::Camel => title_case(value, "", text),
+            _ if self.collapse_internal_ws => collapse_internal_whitespace(value, text),
+            _ => text.push_str(value),
+        }
+        match self.case_style {
+            CaseStyle::Lower if text.is_ascii() => text.make_ascii_lowercase(),
+            CaseStyle::Lower => *text = text.to_lowercase(),
+            CaseStyle::Upper if text.is_ascii() => text.make_ascii_uppercase(),
+            CaseStyle::Upper => *text = text.to_uppercase(),
+            CaseStyle::Original | CaseStyle::Title | CaseStyle::Camel => {}
         }
 
-        Ok(cleaned)
+        for replacement in &self.compiled_replacements {
+            if replacement.apply(text, spare, budget)? {
+                std::mem::swap(text, spare);
+            }
+        }
+        Ok(text)
+    }
+
+    /// Clean every value of a column into a single-chunk column.
+    fn clean_column(
+        &self,
+        strings: &StringChunked,
+        budget: &ReplacementBudget,
+    ) -> Result<StringChunked> {
+        #[cfg(feature = "parallel")]
+        {
+            let bytes: usize = strings.downcast_iter().map(|c| c.total_bytes_len()).sum();
+            if bytes >= MIN_PARALLEL_BYTES {
+                let rows = strings.len();
+                let block = rows.div_ceil(rayon::current_num_threads() * 4).max(1);
+                let blocks = (0..rows.div_ceil(block))
+                    .into_par_iter()
+                    // A start below the column length fits in `i64`.
+                    .map(|b| self.clean_block(&strings.slice((b * block) as i64, block), budget))
+                    .collect::<Result<Vec<_>>>()?;
+                let chunks = blocks.iter().flat_map(|b| b.downcast_iter().cloned());
+                let cleaned = StringChunked::from_chunk_iter(strings.name().clone(), chunks);
+                return Ok(cleaned.rechunk().into_owned());
+            }
+        }
+        self.clean_block(strings, budget)
+    }
+
+    /// Clean the values of `strings` in row order.
+    fn clean_block(
+        &self,
+        strings: &StringChunked,
+        budget: &ReplacementBudget,
+    ) -> Result<StringChunked> {
+        let mut cleaned = StringChunkedBuilder::new(strings.name().clone(), strings.len());
+        let mut block_budget = BlockBudget::new(budget);
+        let (mut text, mut spare) = (String::new(), String::new());
+        for value in strings.iter() {
+            if budget.exceeded.load(Ordering::Relaxed) {
+                return Err(budget.exceed());
+            }
+            match value {
+                Some(value) => {
+                    let budget = &mut block_budget;
+                    cleaned.append_value(self.clean_value(value, &mut text, &mut spare, budget)?);
+                }
+                None => cleaned.append_null(),
+            }
+        }
+        block_budget.settle()?;
+        Ok(cleaned.finish())
     }
 }
+
+/// The least text, in bytes, worth sending to the rayon pool. Below it, starting
+/// the tasks costs more than the cheapest operation, a plain trim, can save.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_BYTES: usize = 256 * 1024;
 
 impl Default for StringCleaner {
     fn default() -> Self {
@@ -394,38 +529,50 @@ impl Default for StringCleaner {
     }
 }
 
-/// Collapse runs within the non-whitespace boundaries of the value.
-fn collapse_internal_whitespace(value: &str, regex: &Regex) -> String {
-    let without_leading = value.trim_start();
-    let leading_len = value.len() - without_leading.len();
-    let core = without_leading.trim_end();
-    let trailing_start = leading_len + core.len();
+/// Append `value` to `output` with each whitespace run between its first and
+/// last non-whitespace characters collapsed to one space.
+fn collapse_internal_whitespace(value: &str, output: &mut String) {
+    let leading = value.len() - value.trim_start().len();
+    let core_end = leading + value[leading..].trim_end().len();
+    let core = &value[..core_end];
 
-    let mut collapsed = String::with_capacity(value.len());
-    collapsed.push_str(&value[..leading_len]);
-    collapsed.push_str(regex.replace_all(core, " ").as_ref());
-    collapsed.push_str(&value[trailing_start..]);
-    collapsed
+    // Text up to `copied` is in the output. Single spaces are already
+    // collapsed, so they are copied along with the words around them.
+    let mut copied = 0;
+    let mut next = leading;
+    while let Some(offset) = core[next..].find(char::is_whitespace) {
+        let start = next + offset;
+        // The core ends in a non-whitespace character, so every run does end.
+        next = core.len() - core[start..].trim_start().len();
+        if &core[start..next] != " " {
+            output.push_str(&core[copied..start]);
+            output.push(' ');
+            copied = next;
+        }
+    }
+    output.push_str(&value[copied..]);
 }
 
-fn capitalize_word(word: &str) -> String {
-    let mut chars = word.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-
-    first
-        .to_uppercase()
-        .chain(chars.flat_map(char::to_lowercase))
-        .collect()
-}
-
-fn title_case(value: &str, separator: &str) -> String {
-    value
-        .split_whitespace()
-        .map(capitalize_word)
-        .collect::<Vec<_>>()
-        .join(separator)
+/// Append the capitalized words of `value` to `output`, joined by `separator`.
+///
+/// Characters are converted one by one, so unlike [`str::to_lowercase`] this
+/// never writes a final sigma.
+fn title_case(value: &str, separator: &str, output: &mut String) {
+    for (index, word) in value.split_whitespace().enumerate() {
+        if index > 0 {
+            output.push_str(separator);
+        }
+        let start = output.len();
+        if word.is_ascii() {
+            output.push_str(word);
+            output[start..].make_ascii_lowercase();
+            output[start..=start].make_ascii_uppercase();
+        } else {
+            let mut chars = word.chars();
+            output.extend(chars.next().into_iter().flat_map(char::to_uppercase));
+            output.extend(chars.flat_map(char::to_lowercase));
+        }
+    }
 }
 
 /// Compile replacement templates, rejecting references that cannot be expanded.
@@ -583,10 +730,7 @@ impl Transform<DataFrame> for StringCleaner {
             ));
         }
 
-        let mut budget = ReplacementBudget {
-            limit: self.max_replacement_work,
-            remaining: self.max_replacement_work,
-        };
+        let budget = ReplacementBudget::new(self.max_replacement_work);
         let mut output = x;
         for name in &self.columns {
             let column = output.column(name.as_str()).map_err(|error| {
@@ -602,18 +746,11 @@ impl Transform<DataFrame> for StringCleaner {
                 ))
             })?;
 
-            let mut cleaned = StringChunkedBuilder::new(name.as_str().into(), strings.len());
-            for value in strings.iter() {
-                cleaned.append_option(
-                    value
-                        .map(|value| self.clean_value(value, &mut budget))
-                        .transpose()?,
-                );
-            }
+            let cleaned = self.clean_column(strings, &budget)?;
             // The dtype is unchanged, so `replace` keeps the frame's cached name
             // index, which `with_column` would drop.
             output
-                .replace(name, Column::from(cleaned.finish().into_series()))
+                .replace(name, Column::from(cleaned.into_series()))
                 .map_err(|error| {
                     Error::Computation(format!(
                         "StringCleaner.transform: could not replace column '{name}'. {error}"
@@ -654,6 +791,145 @@ mod tests {
             .iter()
             .map(|value| value.map(str::to_owned))
             .collect()
+    }
+
+    /// The definition of a cleaned value, one plain pass per operation, and the
+    /// bytes its replacements add.
+    fn clean_by_definition(cleaner: &StringCleaner, value: &str) -> (String, usize) {
+        let mut text = if cleaner.trim { value.trim() } else { value }.to_owned();
+        if cleaner.collapse_internal_ws {
+            let core = text.trim();
+            let start = text.len() - text.trim_start().len();
+            let end = start + core.len();
+            let collapsed = Regex::new(r"\s+").unwrap().replace_all(core, " ");
+            text = format!("{}{collapsed}{}", &text[..start], &text[end..]);
+        }
+        let titled = |separator: &str| {
+            let word = |word: &str| {
+                let mut chars = word.chars();
+                let first = chars.next().unwrap().to_uppercase();
+                first.chain(chars.flat_map(char::to_lowercase)).collect()
+            };
+            let words: Vec<String> = text.split_whitespace().map(word).collect();
+            words.join(separator)
+        };
+        text = match cleaner.case_style {
+            CaseStyle::Original => text,
+            CaseStyle::Lower => text.to_lowercase(),
+            CaseStyle::Upper => text.to_uppercase(),
+            CaseStyle::Title => titled(" "),
+            CaseStyle::Camel => titled(""),
+        };
+        let mut growth = 0;
+        for rule in &cleaner.replacements {
+            let regex = Regex::new(&rule.pattern).unwrap();
+            for captures in regex.captures_iter(&text) {
+                let mut expanded = String::new();
+                captures.expand(&rule.replacement, &mut expanded);
+                growth += expanded.len().saturating_sub(captures[0].len());
+            }
+            text = regex
+                .replace_all(&text, rule.replacement.as_str())
+                .into_owned();
+        }
+        (text, growth)
+    }
+
+    /// Clean `rows`, repeated, with the exact budget they need and then with
+    /// one byte less.
+    fn assert_matches_definition(
+        mut cleaner: StringCleaner,
+        rows: &[Option<&str>],
+        repeats: usize,
+    ) {
+        let (expected, growths): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .map(|row| match row {
+                Some(value) => {
+                    let (text, growth) = clean_by_definition(&cleaner, value);
+                    (Some(text), growth)
+                }
+                None => (None, 0),
+            })
+            .unzip();
+        let growth = growths.iter().sum::<usize>() * repeats;
+        let df = frame(&rows.repeat(repeats));
+
+        cleaner = cleaner.max_replacement_work(growth);
+        cleaner.fit(df.clone()).unwrap();
+        let cleaned = cleaner.transform(df.clone()).unwrap();
+        assert_eq!(cleaned.column("text").unwrap().n_chunks(), 1);
+        assert_eq!(values(&cleaned), vec![expected; repeats].concat());
+
+        if growth > 0 {
+            cleaner = cleaner.max_replacement_work(growth - 1);
+            cleaner.fit(df.clone()).unwrap();
+            let error = cleaner.transform(df).unwrap_err().to_string();
+            assert!(error.contains(&format!("budget of {}.", growth - 1)));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// The buffer-reusing passes and the row blocks of the `parallel`
+        /// feature give the values, and spend the budget, that the definition
+        /// does. The alphabet holds whitespace of each UTF-8 width and
+        /// characters whose case mapping depends on context or changes length.
+        #[test]
+        fn test_transform_matches_definition(
+            rows in proptest::collection::vec(
+                proptest::option::weighted(0.9, "[ \t\u{85}\u{A0}\u{2003}abTΣσİßǆ1,]{0,16}"),
+                1..6,
+            ),
+            trim: bool,
+            collapse: bool,
+            case in 0..5usize,
+            rules in proptest::sample::subsequence(
+                vec![("a", "bb"), ("([a-z])([a-z])", "$2$1$1"), (r"\s", ""), ("^", "é"), ("σ|ς", "$$")],
+                0..4,
+            ),
+        ) {
+            use CaseStyle::{Camel, Lower, Original, Title, Upper};
+            let mut cleaner = StringCleaner::new()
+                .columns(&["text"])
+                .case_style([Original, Lower, Upper, Title, Camel][case].clone());
+            cleaner.trim = trim;
+            cleaner.collapse_internal_ws = collapse;
+            for (pattern, replacement) in rules {
+                cleaner = cleaner.replace(pattern, replacement);
+            }
+            // The long row and the repeats make the column large enough for
+            // the `parallel` feature to split it. An odd number of repeats
+            // keeps the blocks from lining up with them, which would hide
+            // blocks joined in the wrong order.
+            let long = "Ab  cΣ ".repeat(160);
+            let mut rows: Vec<_> = rows.iter().map(Option::as_deref).collect();
+            rows.push(Some(&long));
+            assert_matches_definition(cleaner, &rows, 257);
+        }
+    }
+
+    #[test]
+    fn test_budget_is_exact_when_single_matches_grow_a_lot() {
+        // Each match outgrows what a row block may leave unsettled.
+        let cleaner = StringCleaner::new()
+            .columns(&["text"])
+            .replace("x", &"y".repeat(MAX_UNSETTLED_GROWTH + 2));
+        let long = "z".repeat(4096);
+        assert_matches_definition(cleaner, &[Some("x"), None, Some(&long)], 20);
+    }
+
+    #[test]
+    fn test_char_whitespace_is_the_regex_whitespace_class() {
+        let regex = Regex::new(r"^\s$").unwrap();
+        for c in char::MIN..=char::MAX {
+            assert_eq!(
+                c.is_whitespace(),
+                regex.is_match(c.encode_utf8(&mut [0; 4])),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]
