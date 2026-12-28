@@ -349,19 +349,7 @@ impl DataQualityReport {
             .filter(|dup| *dup)
             .count() as u64;
 
-        let mut duplicate_columns = Vec::new();
-        let cols = df.columns();
-        for (i, col) in cols.iter().enumerate() {
-            // Compare against every earlier column, not just the survivors:
-            // this report uses the strict (null-aware) equality mode, where a
-            // non-transitive chain cannot wrongly keep a later duplicate.
-            if cols[..i]
-                .iter()
-                .any(|earlier| is_duplicate_of(col, earlier))
-            {
-                duplicate_columns.push(col.name().to_string());
-            }
-        }
+        let duplicate_columns = duplicate_columns(df.columns());
 
         let constant_columns = columns
             .iter()
@@ -780,6 +768,71 @@ fn is_duplicate_of(a: &Column, b: &Column) -> bool {
     a.dtype() == b.dtype() && a.equals_missing(b)
 }
 
+/// How many rows [`content_hash`] hashes at a time, which bounds its buffer.
+const HASH_BLOCK_ROWS: usize = 1 << 16;
+
+/// Hash of all rows of `col`, equal for any two columns that
+/// [`is_duplicate_of`] accepts.
+///
+/// It is built from Polars' row hashes, which follow the same equality: all
+/// `NaN` payloads are one value, and so are both zeros. Chunk borders do not
+/// matter. `None` for a dtype that does not store one plain value per row,
+/// where that match is not guaranteed.
+fn content_hash(col: &Column) -> Option<u64> {
+    let dtype = col.dtype();
+    let flat = dtype.is_primitive()
+        || dtype.is_decimal()
+        || dtype.is_temporal()
+        || dtype.is_categorical()
+        || dtype.is_enum();
+    if !flat {
+        return None;
+    }
+    let mut digest = 0u64;
+    let mut row_hashes = Vec::new();
+    for start in (0..col.len()).step_by(HASH_BLOCK_ROWS) {
+        col.slice(start as i64, HASH_BLOCK_ROWS)
+            .vec_hash(PlSeedableRandomStateQuality::fixed(), &mut row_hashes)
+            .ok()?;
+        digest = row_hashes.iter().fold(digest, |digest, hash| {
+            digest
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(*hash)
+        });
+    }
+    Some(digest)
+}
+
+/// How many leading columns each column is compared with before it is hashed.
+/// That settles narrow and all-identical frames, where hashing gains nothing.
+const DIRECT_COMPARISONS: usize = 4;
+
+/// Names of the columns that duplicate an earlier one, in frame order.
+///
+/// Past the first [`DIRECT_COMPARISONS`] columns, only columns with the same
+/// [`content_hash`] are compared, so the cost grows with the number of columns
+/// and not with its square. Columns without a hash share one group and are
+/// still compared pair by pair.
+fn duplicate_columns(cols: &[Column]) -> Vec<String> {
+    let mut groups: HashMap<Option<u64>, Vec<&Column>> = HashMap::new();
+    let mut duplicates = Vec::new();
+    for (i, col) in cols.iter().enumerate() {
+        let leading = &cols[..i.min(DIRECT_COMPARISONS)];
+        let mut found = leading.iter().any(|earlier| is_duplicate_of(col, earlier));
+        // A duplicate of a leading column needs no group: strict equality is
+        // transitive, so a later copy of it matches that leading column too.
+        if !found && i >= DIRECT_COMPARISONS {
+            let group = groups.entry(content_hash(col)).or_default();
+            found = group.iter().any(|earlier| is_duplicate_of(col, earlier));
+            group.push(col);
+        }
+        if found {
+            duplicates.push(col.name().to_string());
+        }
+    }
+    duplicates
+}
+
 /// Suggested preprocessing steps, grouped: drops, imputes, scales, encodes,
 /// then frame-level duplicate removal.
 fn build_recommendations(
@@ -1077,6 +1130,69 @@ mod tests {
 
     fn column<'a>(r: &'a DataQualityReport, name: &str) -> &'a ColumnQualityReport {
         r.columns.iter().find(|c| c.name == name).unwrap()
+    }
+
+    /// Cells that Polars compares as equal in several bit patterns, plus nulls.
+    fn cell() -> impl proptest::strategy::Strategy<Value = Option<f64>> {
+        let other_nan = f64::from_bits(0xfff8_0000_0000_1234);
+        proptest::sample::select(vec![
+            None,
+            Some(0.0),
+            Some(-0.0),
+            Some(f64::NAN),
+            Some(other_nan),
+            Some(1.0),
+        ])
+    }
+
+    proptest::proptest! {
+        /// Grouping by hash must report what comparing every pair of columns
+        /// reports. Every column is `base` with up to two cells replaced, in
+        /// one of several dtypes, and is split into chunks at its own row.
+        #[test]
+        fn prop_duplicate_columns_match_pairwise_comparison(
+            base in proptest::collection::vec(cell(), 20),
+            edits in proptest::collection::vec(
+                (proptest::collection::vec((0usize..20, cell()), 0..3), 0usize..20),
+                2..16,
+            ),
+        ) {
+            let cols: Vec<Column> = edits
+                .iter()
+                .enumerate()
+                .map(|(i, (edits, split))| {
+                    let mut values = base.clone();
+                    for &(row, value) in edits {
+                        values[row] = value;
+                    }
+                    let s = Series::new(format!("c{i}").into(), values);
+                    let s = match i % 5 {
+                        2 => s.cast(&DataType::Float32).unwrap(),
+                        3 => s.cast(&DataType::String).unwrap(),
+                        // Not hashed.
+                        4 => s
+                            .f64()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.map(|v| Series::new("".into(), [v])))
+                            .collect::<ListChunked>()
+                            .with_name(s.name().clone())
+                            .into_series(),
+                        _ => s,
+                    };
+                    let mut chunked = s.slice(0, *split);
+                    chunked.append(&s.slice(*split as i64, 20)).unwrap();
+                    chunked.into()
+                })
+                .collect();
+            let expected: Vec<String> = cols
+                .iter()
+                .enumerate()
+                .filter(|&(i, col)| cols[..i].iter().any(|c| is_duplicate_of(col, c)))
+                .map(|(_, col)| col.name().to_string())
+                .collect();
+            proptest::prop_assert_eq!(duplicate_columns(&cols), expected);
+        }
     }
 
     #[test]

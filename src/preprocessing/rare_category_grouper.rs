@@ -328,7 +328,9 @@ impl Transform<DataFrame> for RareCategoryGrouper {
         self.check_replacement_bytes(&x, kept_sets)?;
 
         // Replace each column immediately so its old buffers can be released
-        // before the next grouped column is built.
+        // before the next grouped column is built. The dtype is unchanged, so
+        // `replace` keeps the frame's cached name index, which `with_column`
+        // would drop.
         let mut output = x;
         let other = self.other_label.as_str();
         for (name, kept) in self.columns.iter().zip(kept_sets) {
@@ -345,7 +347,7 @@ impl Transform<DataFrame> for RareCategoryGrouper {
                 .collect();
             grouped.rename(strings.name().clone());
             output
-                .with_column(Column::from(grouped.into_series()))
+                .replace(name, Column::from(grouped.into_series()))
                 .map_err(|error| {
                     Error::Computation(format!(
                         "RareCategoryGrouper.transform: could not replace column '{name}'. {error}"
@@ -872,5 +874,17 @@ mod tests {
 
         let out = values(&result);
         assert!(out.iter().all(|v| v.is_none()));
+    }
+
+    #[test]
+    fn transform_keeps_the_frame_name_index() {
+        let columns = ["a", "b", "c", "d", "e", "f"]
+            .map(|name| Column::new(name.into(), [" x", "y"]))
+            .to_vec();
+        let df = DataFrame::new(2, columns).unwrap();
+        let mut model = RareCategoryGrouper::new().columns(&["a", "f"]);
+        model.fit(df.clone()).unwrap();
+        // Rebuilding the index once per column is quadratic in the width.
+        assert!(model.transform(df).unwrap().cached_schema().is_some());
     }
 }

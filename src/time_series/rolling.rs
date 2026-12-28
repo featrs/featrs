@@ -3,11 +3,13 @@
 //! [`RollingAggregator`] computes rolling mean, std, min, max, sum
 //! over a fixed window. Analogous to `df.rolling()` in pandas.
 
-use super::statistics::{window_mean, window_std_dev, window_sum};
+use super::statistics::{
+    fill_means, fill_std_devs, fill_sums, rolling_windows, window_mean, window_std_dev, window_sum,
+};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::DEFAULT_MAX_ROLLING_WORK;
+use crate::util::{ColumnMap, DEFAULT_MAX_ROLLING_WORK};
 use polars::prelude::*;
 
 use super::{OutputNamePlanner, column_names, ensure_new_column, null_unrepresentable};
@@ -123,8 +125,8 @@ impl RollingAggregator {
         self
     }
 
-    fn source<'a>(frame: &'a DataFrame, col: &str) -> Result<&'a Column> {
-        frame.column(col).map_err(|e| {
+    fn source<'a>(found: PolarsResult<&'a Column>, col: &str) -> Result<&'a Column> {
+        found.map_err(|e| {
             Error::InvalidInput(format!(
                 "RollingAggregator.transform: column '{col}' not found. {e}"
             ))
@@ -142,7 +144,7 @@ impl RollingAggregator {
             budget.charge(self.columns.len(), x.height())?;
         } else if x.height() >= self.window_size {
             for name in &self.columns {
-                let col = Self::source(x, name)?;
+                let col = Self::source(x.column(name), name)?;
                 let nulls = col.null_count();
                 let windows = if nulls == 0 {
                     x.height() - self.window_size + 1
@@ -184,34 +186,9 @@ impl RollingAggregator {
             RollingFn::Max => rolling_extreme(&vals, w, budget, f64::max, |candidate, kept| {
                 candidate > kept
             })?,
-            function => {
-                // The newest null at or before the current row. A window holds a
-                // null exactly when that row falls inside it, so the check is
-                // O(1) per row instead of a rescan of the whole window.
-                let mut last_null = None;
-                vals.iter()
-                    .enumerate()
-                    .map(|(i, value)| {
-                        if value.is_none() {
-                            last_null = Some(i);
-                        }
-                        if i + 1 < w {
-                            return None;
-                        }
-                        let start = i + 1 - w;
-                        if last_null.is_some_and(|null| null >= start) {
-                            return None;
-                        }
-                        let window = &vals[start..=i];
-                        Some(match function {
-                            RollingFn::Mean => window_mean(window),
-                            RollingFn::Sum => window_sum(window),
-                            RollingFn::Std => window_std_dev(window),
-                            RollingFn::Min | RollingFn::Max => unreachable!("handled above"),
-                        })
-                    })
-                    .collect()
-            }
+            RollingFn::Mean => rolling_windows(&vals, w, window_mean, fill_means),
+            RollingFn::Sum => rolling_windows(&vals, w, window_sum, fill_sums),
+            RollingFn::Std => rolling_windows(&vals, w, window_std_dev, fill_std_devs),
         };
 
         let new_ca: ChunkedArray<Float64Type> = result.into_iter().collect();
@@ -373,10 +350,10 @@ impl Transform<DataFrame> for RollingAggregator {
             return Err(Error::NotFitted("RollingAggregator".into()));
         }
         let mut budget = self.reserve_work(&x)?;
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         for col in &self.columns {
-            let s = Self::source(&out, col)?.as_materialized_series();
+            let s = Self::source(out.column(col), col)?.as_materialized_series();
             let rolled_name = self.generated_name(col);
             ensure_new_column(&out, &rolled_name, "RollingAggregator")?;
             let rolled = self.rolling_series(s, &mut budget)?;
@@ -386,7 +363,7 @@ impl Transform<DataFrame> for RollingAggregator {
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
@@ -469,6 +446,123 @@ mod tests {
                     })
                     .collect();
                 proptest::prop_assert_eq!(got, expected, "function {}", name);
+            }
+        }
+    }
+
+    /// Columns that steer windows of `w` rows into each path of the rolling
+    /// kernels, and to the limits between them.
+    fn hostile_column(w: usize) -> impl proptest::strategy::Strategy<Value = Vec<Option<f64>>> {
+        // Multiples of 1/990 share no binary grid, so sums are inexact.
+        let noise = || (-1000i32..1000).prop_map(|v| f64::from(v) / 990.0);
+        let huge = 2.0_f64.powi(900);
+        let special = proptest::sample::select(vec![
+            f64::NAN,
+            f64::from_bits(0xFFF8_0000_0000_00AB),
+            // A signalling NaN, which any arithmetic turns into a quiet one.
+            f64::from_bits(0xFFF0_0000_0000_0001),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            huge,
+            -huge.next_down(),
+            f64::MAX,
+            5e-324,
+            -1e-310,
+        ]);
+        let ordinary = proptest::prop_oneof![
+            // Zero-mean, one-sided and widely spread values.
+            proptest::collection::vec(noise(), 1..400),
+            proptest::collection::vec(noise().prop_map(|v| v + 25.0), 1..400),
+            proptest::collection::vec(
+                (noise(), -300i32..200).prop_map(|(v, e)| v * 10.0_f64.powi(e)),
+                1..400
+            ),
+            // Integers in units of a power of two, down to subnormal ones.
+            (
+                proptest::collection::vec(-1000i32..1000, 1..400),
+                proptest::sample::select(vec![0, -40, 600, -1074]),
+            )
+                .prop_map(|(v, e)| {
+                    let unit = f64::from_bits(1).max(2.0_f64.powi(e));
+                    v.into_iter().map(|v| f64::from(v) * unit).collect()
+                }),
+            // Runs of equal values with both zeros, on a grid and off it.
+            (
+                proptest::sample::select(vec![1.0, 0.1]),
+                proptest::collection::vec(
+                    (
+                        proptest::sample::select(vec![0.0, -0.0, 1.0, -1.0, 3.0]),
+                        1..3 * w
+                    ),
+                    1..12
+                )
+            )
+                .prop_map(|(scale, runs)| runs
+                    .into_iter()
+                    .flat_map(|(v, n)| std::iter::repeat_n(v * scale, n))
+                    .collect()),
+            // One period of `w` values, repeated. Each window has the same
+            // values in another order. The last value puts the error bound of
+            // `plain_sum` within a few ulps of its limit, so the rounding of
+            // each window decides whether the plain or the exact sum is used.
+            (proptest::collection::vec(noise(), w - 1), -4i32..5).prop_map(move |(mut v, ulps)| {
+                let ratio = w as f64 * f64::EPSILON / 1e-12;
+                let sum: f64 = v.iter().sum();
+                let abs_sum: f64 = v.iter().map(|v| v.abs()).sum();
+                let missing = ratio * abs_sum - sum;
+                let last = missing / (1.0 - ratio.copysign(missing));
+                v.push(last * (1.0 + f64::from(ulps) * f64::EPSILON));
+                v.iter().copied().cycle().take(6 * w).collect()
+            }),
+        ];
+        // Past 4096 windows the kernels start a new chunk.
+        let repeat = proptest::prop_oneof![9 => 1usize..3, 1 => 20usize..30];
+        let odd = proptest::collection::vec(
+            (
+                proptest::prelude::any::<proptest::sample::Index>(),
+                proptest::option::weighted(0.7, special),
+            ),
+            0..4,
+        );
+        (ordinary, repeat, odd).prop_map(|(values, repeat, odd)| {
+            let mut column: Vec<Option<f64>> =
+                values.repeat(repeat).into_iter().map(Some).collect();
+            for (at, value) in odd {
+                let at = at.index(column.len());
+                column[at] = value;
+            }
+            column
+        })
+    }
+
+    proptest::proptest! {
+        /// The rolling kernels give the bits of the whole-window functions.
+        #[test]
+        fn prop_kernels_match_whole_windows(
+            (w, column) in proptest::sample::select(vec![2usize, 8, 9, 24, 60, 150])
+                .prop_flat_map(|w| (proptest::strategy::Just(w), hostile_column(w))),
+        ) {
+            type Whole = fn(&[Option<f64>]) -> f64;
+            type Fill = fn(&[f64], usize, &mut [Option<f64>]);
+            for (name, whole, fill) in [
+                ("mean", window_mean as Whole, fill_means as Fill),
+                ("sum", window_sum, fill_sums),
+                ("std", window_std_dev, fill_std_devs),
+            ] {
+                let got = rolling_windows(&column, w, whole, fill);
+                proptest::prop_assert_eq!(got.len(), column.len());
+                for (row, got) in got.into_iter().enumerate() {
+                    let expected = (row + 1)
+                        .checked_sub(w)
+                        .map(|start| &column[start..=row])
+                        .filter(|window| window.iter().all(Option::is_some))
+                        .map(whole);
+                    proptest::prop_assert_eq!(
+                        got.map(f64::to_bits),
+                        expected.map(f64::to_bits),
+                        "{} of {} rows at row {}", name, w, row
+                    );
+                }
             }
         }
     }

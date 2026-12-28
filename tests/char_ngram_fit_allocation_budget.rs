@@ -17,8 +17,8 @@
 //! measurement: only `fit` on the measuring thread is counted. [`MEASURING`]
 //! still serialises the measured tests against one another.
 
-use featrs::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer;
-use featrs::traits::Fit;
+use featrs::preprocessing::text::char_ngram_vectorizer::{Analyzer, CharacterNGramVectorizer};
+use featrs::traits::{Fit, Transform};
 use featrs::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_TERM_BYTES, DEFAULT_MAX_TERMS};
 use polars::prelude::*;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -288,6 +288,35 @@ fn test_fit_refuses_row_past_max_term_bytes_without_the_row_map() {
         "fit peaked at {} bytes for a 1 KiB key budget",
         window.peak_bytes
     );
+}
+
+/// Padding every word before the work check took ten times the memory of a
+/// text of short words, even for a text that the check then rejected.
+#[test]
+fn test_word_analyzer_does_not_hold_all_padded_words() {
+    let _guard = measuring();
+    let text = "a ".repeat(1_000_000);
+    let df = one_row(&text);
+    // Normalizing the case holds up to two copies of the text.
+    let limit = 3 * text.len();
+
+    for max_work in [100, DEFAULT_MAX_NGRAM_WORK] {
+        let mut v = CharacterNGramVectorizer::new()
+            .column("text")
+            .analyzer(Analyzer::CharWb)
+            .max_ngram_work(max_work);
+        let window = measure(|| assert_eq!(v.fit(df.clone()).is_ok(), max_work > 100));
+        assert!(window.peak_bytes < limit, "fit: {}", window.peak_bytes);
+
+        // Fit on a short text, so that only `transform` meets the long one.
+        v.fit(one_row("a a")).unwrap();
+        let window = measure(|| assert_eq!(v.transform(df.clone()).is_ok(), max_work > 100));
+        assert!(
+            window.peak_bytes < limit,
+            "transform: {}",
+            window.peak_bytes
+        );
+    }
 }
 
 /// Regression for #619: a large allocation made by a foreign thread while the

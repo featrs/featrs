@@ -457,9 +457,11 @@ pub(crate) fn stack_parts(
     }
     let mut parts = parts.into_iter().map(|(_, part)| part);
     let mut stacked = parts.next().unwrap_or_default();
-    for part in parts {
-        stacked = stacked
-            .hstack(part.columns())
+    // Stack once: every `hstack` copies and revalidates all columns so far.
+    let rest: Vec<Column> = parts.flat_map(DataFrame::into_columns).collect();
+    if !rest.is_empty() {
+        stacked
+            .hstack_mut(&rest)
             .map_err(|e| Error::Computation(format!("{failure}: {e}")))?;
     }
     Ok(stacked)

@@ -1,10 +1,13 @@
 //! Quantile transformation: map each feature to a uniform or normal distribution
 //! by ranking values against a fitted quantile reference grid.
 use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
-use crate::util::{f64_column, replace_f64_column, require_f64_columns};
+use crate::util::{f64_column, replace_column, replace_f64_column, require_f64_columns};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
 use std::cmp::Ordering;
+use std::hint::select_unpredictable;
 
 #[cfg(feature = "quantiles")]
 use crate::streaming::online_stats::PerColumnOnlineStatistics;
@@ -39,6 +42,9 @@ struct QuantileRef {
 /// reference values from the training data.  During `transform` each value is
 /// mapped to its rank on this grid, optionally passing it through the probit
 /// function (inverse normal CDF) to produce a standard-normal output.
+///
+/// With the `parallel` cargo feature, `transform` splits the rows of a long
+/// column over the rayon thread pool. The result is identical.
 ///
 /// # Example
 ///
@@ -343,25 +349,34 @@ impl Transform<DataFrame> for QuantileTransformer {
             let min_ref = references[0];
             let max_ref = references[n_q - 1];
 
-            replace_f64_column(
-                &mut out,
-                &qr.name,
-                "QuantileTransformer",
-                "transform",
-                |v| {
-                    if v.is_nan() {
-                        return f64::NAN;
-                    }
-                    let rank = map_value_to_rank(v, min_ref, max_ref, references, n_q);
-                    match normal {
-                        Some(ref dist) => {
-                            let clipped = rank.clamp(PROBIT_EPSILON, 1.0 - PROBIT_EPSILON);
-                            dist.inverse_cdf(clipped)
-                        }
-                        None => rank,
-                    }
-                },
-            )?;
+            let finish = |rank: f64| match normal {
+                Some(ref dist) => {
+                    let clipped = rank.clamp(PROBIT_EPSILON, 1.0 - PROBIT_EPSILON);
+                    dist.inverse_cdf(clipped)
+                }
+                None => rank,
+            };
+            let (who, op) = ("QuantileTransformer", "transform");
+            let ca = f64_column(&out, &qr.name, who, op)?;
+            // Building the table costs about as much as ranking `n_q` values does
+            // without it.
+            let table = (ca.len() >= 2 * n_q)
+                .then(|| RankTable::new(references))
+                .flatten();
+            if let Some(table) = table {
+                let mapped = ca.apply_kernel(&|arr| {
+                    let values = table.map(arr.values(), finish);
+                    Box::new(arr.clone().with_values(values.into()))
+                });
+                replace_column(&mut out, &qr.name, who, op, mapped)?;
+                continue;
+            }
+            replace_f64_column(&mut out, &qr.name, who, op, |v| {
+                if v.is_nan() {
+                    return f64::NAN;
+                }
+                finish(map_value_to_rank(v, min_ref, max_ref, references, n_q))
+            })?;
         }
 
         Ok(out)
@@ -536,18 +551,20 @@ fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q
         }
     };
 
-    let hi = lo + 1;
-
-    if hi >= n_q {
+    if lo + 1 >= n_q {
         return 1.0;
     }
+    interpolate_rank(v, lo, references)
+}
 
+/// The rank of `v` between `references[lo]` and the next reference.
+fn interpolate_rank(v: f64, lo: usize, references: &[f64]) -> f64 {
     let r_lo = references[lo];
-    let r_hi = references[hi];
+    let r_hi = references[lo + 1];
 
-    // `Err(i)` from the search above means `references[lo] < v < references[hi]`,
-    // so the two bounds are always distinct here and only the grid guard at the
-    // top can be degenerate.
+    // The search in `map_value_to_rank` puts `v` strictly between the two
+    // references, so they are always distinct here and only the grid as a whole
+    // can be degenerate.
     let span = r_hi - r_lo;
     let t = if span.is_infinite() {
         // Halving before subtraction keeps both differences representable.
@@ -555,8 +572,121 @@ fn map_value_to_rank(v: f64, min_ref: f64, max_ref: f64, references: &[f64], n_q
     } else {
         (v - r_lo) / span
     };
-    (lo as f64 + t) / (n_q - 1) as f64
+    (lo as f64 + t) / (references.len() - 1) as f64
 }
+
+/// A reference grid prepared for ranking many values, with the same result as
+/// [`map_value_to_rank`].
+///
+/// Interpolation can leave tied references out of order by one rounding step,
+/// and what a binary search finds in such a grid depends on its path. The path
+/// depends only on how the value compares with each reference, so the search
+/// runs once for each distinct reference and for each gap between two of them.
+struct RankTable<'a> {
+    references: &'a [f64],
+    /// The distinct references, ascending.
+    distinct: Vec<f64>,
+    /// The rank of each distinct reference.
+    ranks: Vec<f64>,
+    /// The index of the reference to interpolate from, for the values just
+    /// below each distinct reference.
+    lower: Vec<usize>,
+}
+
+impl<'a> RankTable<'a> {
+    /// `None` for a grid without spread. A non-finite reference, which only a
+    /// deserialized grid can have, is left to [`map_value_to_rank`] too.
+    fn new(references: &'a [f64]) -> Option<Self> {
+        let n_q = references.len();
+        let (min, max) = (references[0], references[n_q - 1]);
+        if min >= max || !references.iter().all(|r| r.is_finite()) {
+            return None;
+        }
+        let mut distinct = references.to_vec();
+        distinct.sort_unstable_by(f64::total_cmp);
+        distinct.dedup();
+        let ranks = distinct
+            .iter()
+            .map(|&v| map_value_to_rank(v, min, max, references, n_q))
+            .collect();
+        let lower = distinct
+            .iter()
+            .map(|&above| {
+                let order = |r: &f64| match *r < above {
+                    true => Ordering::Less,
+                    false => Ordering::Greater,
+                };
+                let found = references.binary_search_by(order);
+                found.unwrap_or_else(|i| i).saturating_sub(1)
+            })
+            .collect();
+        Some(Self {
+            references,
+            distinct,
+            ranks,
+            lower,
+        })
+    }
+
+    /// `finish` of the rank of each value, and `NaN` for each `NaN`.
+    fn map(&self, values: &[f64], finish: impl Fn(f64) -> f64 + Sync) -> Vec<f64> {
+        let mut out = vec![0.0; values.len()];
+        #[cfg(feature = "parallel")]
+        if values.len() >= 2 * MIN_TASK_ROWS {
+            out.par_chunks_mut(MIN_TASK_ROWS)
+                .zip(values.par_chunks(MIN_TASK_ROWS))
+                .for_each(|(out, values)| self.map_into(values, out, &finish));
+            return out;
+        }
+        self.map_into(values, &mut out, &finish);
+        out
+    }
+
+    /// Search for a block of values in step. The processor overlaps the
+    /// searches, where a search for one value waits on each comparison.
+    fn map_into(&self, values: &[f64], out: &mut [f64], finish: &impl Fn(f64) -> f64) {
+        const BLOCK: usize = 32;
+        for (values, out) in values.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
+            let mut starts = [0; BLOCK];
+            let mut len = self.distinct.len();
+            while len > 1 {
+                let half = len / 2;
+                for (start, v) in starts.iter_mut().zip(values) {
+                    let next = *start + half;
+                    *start = select_unpredictable(self.distinct[next - 1] < *v, next, *start);
+                }
+                len -= half;
+            }
+            for ((out, &v), &start) in out.iter_mut().zip(values).zip(&starts) {
+                *out = if v.is_nan() {
+                    f64::NAN
+                } else {
+                    finish(self.rank(v, start))
+                };
+            }
+        }
+    }
+
+    /// The rank of `v`. If `v` lies between the first and the last reference,
+    /// `i` is its first distinct reference that is not below it.
+    fn rank(&self, v: f64, i: usize) -> f64 {
+        if v <= self.references[0] {
+            return 0.0;
+        }
+        if v >= self.references[self.references.len() - 1] {
+            return 1.0;
+        }
+        if self.distinct[i] == v {
+            self.ranks[i]
+        } else {
+            interpolate_rank(v, self.lower[i], self.references)
+        }
+    }
+}
+
+/// The rows of each task of [`RankTable::map`].
+#[cfg(feature = "parallel")]
+const MIN_TASK_ROWS: usize = 1 << 14;
 
 impl FeatureNamesOut for QuantileTransformer {
     /// Output names are the input names: `transform` rewrites columns in place.
@@ -574,6 +704,63 @@ impl FeatureNamesOut for QuantileTransformer {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    proptest::proptest! {
+        /// The table gives the rank that a search for each value gives, bit
+        /// for bit, also on a grid whose references are out of order by a step.
+        #[test]
+        fn prop_rank_table_matches_a_search_per_value(
+            mut picks in proptest::collection::vec((0usize..6, -2i64..3), 2..80),
+            others in proptest::collection::vec(-2.0f64..2.0, 0..70),
+        ) {
+            picks.sort_by_key(|&(i, _)| i);
+            let values = [-1.0f64, -0.0, 0.0, 0.07, 0.91, 1.5];
+            let nudged = picks.iter().map(|&(i, steps)| match values[i] {
+                0.0 => values[i],
+                v => f64::from_bits((v.to_bits() as i64 + steps) as u64),
+            });
+            let references: Vec<f64> = nudged.collect();
+            let (min, max) = (references[0], references[references.len() - 1]);
+
+            let mut probe = others;
+            probe.extend([f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+            probe.extend(references.iter().flat_map(|&r| [r, r.next_down(), r.next_up()]));
+            let Some(table) = RankTable::new(&references) else {
+                proptest::prop_assert!(min >= max);
+                return Ok(());
+            };
+            for (&v, rank) in probe.iter().zip(table.map(&probe, |rank| rank)) {
+                let expected = match v.is_nan() {
+                    true => f64::NAN,
+                    false => map_value_to_rank(v, min, max, &references, references.len()),
+                };
+                proptest::prop_assert_eq!(rank.to_bits(), expected.to_bits(), "{}", v);
+            }
+        }
+    }
+
+    /// The column is long enough for a table, and for the rayon pool with
+    /// `--features parallel`. Its parts are too short for either.
+    #[test]
+    fn test_a_long_column_gets_the_ranks_of_its_parts() {
+        // Interpolating between the many ties at 0.91 misses it by a step.
+        let cell = |i: usize| match i % 5 {
+            0 => (i * 7919 % 100_003) as f64 / 1e5,
+            _ => 0.91,
+        };
+        let long = make_single_col(&(0..100_000).map(cell).collect::<Vec<_>>());
+        for output in [OutputDistribution::Uniform, OutputDistribution::Normal] {
+            let mut qt = QuantileTransformer::new().output_distribution(output);
+            qt.fit(long.clone()).unwrap();
+            let grid = &qt.references.as_ref().unwrap()[0].references;
+            assert!(!grid.is_sorted(), "the grid should be out of order");
+            let whole = column_values(&qt.transform(long.clone()).unwrap(), "x");
+            for start in (0..100_000).step_by(1000) {
+                let part = qt.transform(long.slice(start as i64, 1000)).unwrap();
+                assert_eq!(column_values(&part, "x"), whole[start..start + 1000]);
+            }
+        }
+    }
 
     fn make_test_df() -> DataFrame {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0, 4.0, 5.0]));

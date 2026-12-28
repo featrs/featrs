@@ -28,7 +28,10 @@ use polars::prelude::*;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
+use crate::traits::lazy::{
+    LazyColumn, Magnitudes, collect_fit_frame, literal_column, replace_lazy_columns,
+    require_lazy_f64_columns,
+};
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::{Error, Fit, Result, Transform};
 #[cfg(feature = "lazy")]
@@ -64,6 +67,15 @@ impl LogMethod {
             LogMethod::Log10 => v.log10(),
             LogMethod::LogBase(b) => v.log(b),
         }
+    }
+
+    /// An upper bound on the absolute value of every finite result of `apply`.
+    #[cfg(feature = "lazy")]
+    fn largest_output(self) -> f64 {
+        // The logarithm is furthest from zero at an end of its domain. Doubled
+        // because a library logarithm may be off in the last place.
+        let ends = [f64::from_bits(1), f64::MAX].map(|v| self.apply(v).abs());
+        2.0 * ends[0].max(ends[1])
     }
 }
 
@@ -362,6 +374,11 @@ impl TransformLazy for LogTransformer {
     /// Returns `Error::NotFitted` if called before fitting, and
     /// `Error::InvalidInput` if a fitted column is missing or is not `Float64`.
     fn transform_lazy(&self, x: LazyFrame) -> Result<LazyFrame> {
+        let mut bounds = Magnitudes::of(&x);
+        self.transform_lazy_bounded(x, &mut bounds)
+    }
+
+    fn transform_lazy_bounded(&self, x: LazyFrame, bounds: &mut Magnitudes) -> Result<LazyFrame> {
         if !self.fitted {
             return Err(Error::NotFitted(
                 "LogTransformer has not been fitted. \
@@ -380,6 +397,7 @@ impl TransformLazy for LogTransformer {
         // `transform` bit for bit: polars' `log(base)` computes `ln(x) / ln(b)`,
         // which differs from `log2` and `log10` in the last place.
         let method = self.method;
+        let mut columns = Vec::with_capacity(self.fitted_columns.len());
         for name in &self.fitted_columns {
             let logged = literal_column(name).map(
                 move |c: Column| {
@@ -388,9 +406,13 @@ impl TransformLazy for LogTransformer {
                 },
                 |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
             );
-            out = out.with_column(logged.alias(name.as_str()));
+            columns.push(LazyColumn {
+                expr: logged.alias(name.as_str()),
+                can_fail: false,
+            });
+            bounds.set(name, method.largest_output());
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, columns, bounds))
     }
 }
 

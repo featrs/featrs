@@ -11,7 +11,7 @@
 use crate::pipeline::{
     ensure_non_empty_rows, ensure_step_output_for, feature_names_out_steps, wrap_step_error_for,
 };
-use crate::traits::lazy::collect_fit_frame;
+use crate::traits::lazy::{Magnitudes, collect_fit_frame};
 use crate::traits::{Error, FeatureNamesOut, Fit, FitLazy, Result, Transform, TransformLazy};
 use polars::prelude::{DataFrame, LazyFrame};
 
@@ -167,6 +167,11 @@ impl TransformLazy for LazyPipeline {
     type Output = LazyFrame;
 
     fn transform_lazy(&self, x: LazyFrame) -> Result<LazyFrame> {
+        let mut bounds = Magnitudes::of(&x);
+        self.transform_lazy_bounded(x, &mut bounds)
+    }
+
+    fn transform_lazy_bounded(&self, x: LazyFrame, bounds: &mut Magnitudes) -> Result<LazyFrame> {
         if !self.fitted {
             return Err(Error::NotFitted(
                 "LazyPipeline has not been fitted. \
@@ -177,7 +182,7 @@ impl TransformLazy for LazyPipeline {
         let mut x_curr = x;
         for (i, (name, transformer)) in self.steps.iter().enumerate() {
             x_curr = transformer
-                .transform_lazy(x_curr)
+                .transform_lazy_bounded(x_curr, bounds)
                 .map_err(|e| wrap_step_error(e, i, name, "transform_lazy"))?;
         }
         Ok(x_curr)

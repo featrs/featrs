@@ -21,6 +21,7 @@ use std::borrow::Cow;
 
 pub mod char_ngram_vectorizer;
 pub mod count_vectorizer;
+mod term_counts;
 pub mod tfidf_vectorizer;
 
 #[cfg(feature = "serde")]
@@ -111,11 +112,11 @@ fn normalize_case(doc: &str, lowercase: bool) -> Cow<'_, str> {
 
 /// One `Float64` column per term. Terms are the vocabulary's unique keys, so
 /// the column names cannot collide.
-fn count_frame(terms: &[String], counts: &[Vec<f64>], n_rows: usize) -> Result<DataFrame> {
+fn count_frame(terms: &[String], counts: Vec<Vec<f64>>, n_rows: usize) -> Result<DataFrame> {
     let columns = terms
         .iter()
         .zip(counts)
-        .map(|(term, counts)| Column::from(Series::new(term.as_str().into(), counts)))
+        .map(|(term, counts)| Float64Chunked::from_vec(term.as_str().into(), counts).into_column())
         .collect();
     DataFrame::new(n_rows, columns).map_err(|e| Error::Computation(e.to_string()))
 }

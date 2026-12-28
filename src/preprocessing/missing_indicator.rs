@@ -17,6 +17,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 
 /// Add binary indicator columns for missing values.
@@ -141,9 +142,8 @@ impl Transform<DataFrame> for MissingIndicator {
         if !self.fitted {
             return Err(Error::NotFitted("MissingIndicator".into()));
         }
-        let mut out = x;
-
-        self.check_collisions(&out, "transform")?;
+        self.check_collisions(&x, "transform")?;
+        let mut out = ColumnMap::new(x);
 
         for col in &self.columns {
             let s = out
@@ -181,7 +181,7 @@ impl Transform<DataFrame> for MissingIndicator {
             .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
