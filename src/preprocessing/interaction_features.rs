@@ -313,6 +313,9 @@ impl Transform<DataFrame> for InteractionFeatures {
             "InteractionFeatures.transform",
         )?;
 
+        // Append all pairs at once: `with_column` drops the frame's cached name
+        // index, so one append per pair would rehash every column each time.
+        let mut generated = Vec::new();
         for (name_i, name_j, out_name) in self.named_pairs(&self.fitted_columns) {
             let s_i = fitted_series(&out, name_i, &self.fitted_columns, who)?;
             let s_j = fitted_series(&out, name_j, &self.fitted_columns, who)?;
@@ -323,9 +326,10 @@ impl Transform<DataFrame> for InteractionFeatures {
             let mut product = product;
             product.rename(out_name.as_str().into());
 
-            out.with_column(product.into())
-                .map_err(|e| Error::Computation(format!("{who}.transform: {e}")))?;
+            generated.push(product.into());
         }
+        out.hstack_mut(&generated)
+            .map_err(|e| Error::Computation(format!("{who}.transform: {e}")))?;
 
         Ok(out)
     }

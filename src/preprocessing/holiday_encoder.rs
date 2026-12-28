@@ -50,13 +50,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::calendar::local_datetime_date;
+use super::calendar::{DayTable, local_datetime_date};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{is_datetime_dtype, resolve_datetime_columns};
+use crate::util::{ColumnMap, is_datetime_dtype, resolve_datetime_columns};
 use polars::prelude::*;
 
 /// A country whose statutory holiday calendar is supported.
@@ -542,12 +542,24 @@ fn holidays_in_year(country: HolidayCountry, year: i32) -> Vec<i32> {
         .collect()
 }
 
+/// How many times [`local_datetime_date`] converts a column: year, month, day.
+const LOCAL_DATE_CONVERSIONS: usize = 3;
+
 /// A column of days since the Unix epoch, with nulls preserved.
 ///
 /// `Date` values are already day counts. For timezone-aware `Datetime`
 /// values, the day count represents the local calendar date.
 fn day_values(s: &Series, col: &str, context: &str) -> Result<Int32Chunked> {
     let c_err = |e: PolarsError| Error::Computation(format!("{context}: column '{col}': {e}"));
+    if matches!(s.dtype(), DataType::Datetime(_, Some(zone)) if zone != &TimeZone::UTC)
+        && let Some(table) = DayTable::new(s, false, LOCAL_DATE_CONVERSIONS)
+    {
+        let days = table.days.to_physical_repr();
+        return days
+            .i32()
+            .and_then(|days| days.take(&table.rows))
+            .map_err(c_err);
+    }
     if let Some(date) = local_datetime_date(s).map_err(c_err)? {
         return Ok(date.into_physical());
     }
@@ -636,6 +648,36 @@ impl Fit<DataFrame> for HolidayEncoder {
     }
 }
 
+impl HolidayEncoder {
+    /// `1.0` for each day that is a holiday and `0.0` for each that is not.
+    fn flags(&self, days: &Int32Chunked) -> Float64Chunked {
+        // The cached set covers the fitted span; anything outside it is
+        // resolved from the rules directly so out-of-range years are
+        // answered, not zeroed. Those rows usually share a year, so the
+        // year's holiday days are built once and reused.
+        let mut outside_years: HashMap<i32, Vec<i32>> = HashMap::new();
+        days.iter()
+            .map(|day| {
+                day.map(|day| {
+                    let is_holiday = match self.day_range {
+                        Some((lo, hi)) if day >= lo && day <= hi => {
+                            self.holiday_days.contains(&day)
+                        }
+                        _ => {
+                            let (year, _, _) = civil_from_days(day);
+                            outside_years
+                                .entry(year)
+                                .or_insert_with(|| holidays_in_year(self.country, year))
+                                .contains(&day)
+                        }
+                    };
+                    if is_holiday { 1.0 } else { 0.0 }
+                })
+            })
+            .collect()
+    }
+}
+
 impl Transform<DataFrame> for HolidayEncoder {
     type Output = DataFrame;
 
@@ -648,7 +690,7 @@ impl Transform<DataFrame> for HolidayEncoder {
             ));
         }
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         // The transform input may contain columns absent at fit time; guard
         // against silently overwriting them, mirroring the fit-time check.
@@ -683,32 +725,15 @@ impl Transform<DataFrame> for HolidayEncoder {
                 )));
             }
 
-            let days = day_values(&s, col, "HolidayEncoder.transform")?;
-            // The cached set covers the fitted span; anything outside it is
-            // resolved from the rules directly so out-of-range years are
-            // answered, not zeroed. Those rows usually share a year, so the
-            // year's holiday days are built once and reused.
-            let mut outside_years: HashMap<i32, Vec<i32>> = HashMap::new();
-            let flags: ChunkedArray<Float64Type> = days
-                .iter()
-                .map(|day| {
-                    day.map(|day| {
-                        let is_holiday = match self.day_range {
-                            Some((lo, hi)) if day >= lo && day <= hi => {
-                                self.holiday_days.contains(&day)
-                            }
-                            _ => {
-                                let (year, _, _) = civil_from_days(day);
-                                outside_years
-                                    .entry(year)
-                                    .or_insert_with(|| holidays_in_year(self.country, year))
-                                    .contains(&day)
-                            }
-                        };
-                        if is_holiday { 1.0 } else { 0.0 }
-                    })
-                })
-                .collect();
+            let flags = match DayTable::new(&s, false, LOCAL_DATE_CONVERSIONS) {
+                Some(table) => {
+                    let days = day_values(&table.days, col, "HolidayEncoder.transform")?;
+                    self.flags(&days).take(&table.rows).map_err(|e| {
+                        Error::Computation(format!("HolidayEncoder.transform: column '{col}': {e}"))
+                    })?
+                }
+                None => self.flags(&day_values(&s, col, "HolidayEncoder.transform")?),
+            };
 
             let out_name = format!("{col}_is_holiday");
             out.with_column(
@@ -720,7 +745,7 @@ impl Transform<DataFrame> for HolidayEncoder {
             .map_err(|e| Error::Computation(format!("HolidayEncoder.transform: {e}")))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
@@ -1577,5 +1602,48 @@ mod tests {
             enc.transform(df).unwrap_err(),
             Error::NotFitted(_)
         ));
+    }
+
+    /// `fit` and `transform` must see the same local days whether or not they
+    /// go through a [`DayTable`]; a slice this short never does.
+    #[test]
+    fn day_table_matches_direct_conversion() {
+        const ROWS: i64 = 9_000;
+        // The first half fits, so the rest falls outside the fitted span.
+        let values: Int64Chunked = (0..ROWS)
+            .map(|i| (i % 5 != 2).then_some(T0 + i * 4 * 3_599_000_000))
+            .collect();
+        for zone in [None, Some("UTC"), Some("America/St_Johns")] {
+            let zone = TimeZone::opt_try_new(zone).unwrap();
+            let s = values
+                .clone()
+                .into_datetime(TimeUnit::Microseconds, zone)
+                .into_series()
+                .with_name("t".into());
+            assert!(DayTable::new(&s, false, LOCAL_DATE_CONVERSIONS).is_some());
+            let df = DataFrame::new(s.len(), vec![s.into()]).unwrap();
+            let slices = || (0..ROWS).step_by(500).map(|at| df.slice(at, 500));
+
+            let mut enc = HolidayEncoder::new().country(HolidayCountry::GB);
+            enc.fit(df.slice(0, ROWS as usize / 2)).unwrap();
+            let whole = enc.transform(df.clone()).unwrap();
+            let mut parts = slices().map(|part| enc.transform(part).unwrap());
+            let mut expected = parts.next().unwrap();
+            for part in parts {
+                expected.vstack_mut(&part).unwrap();
+            }
+            assert!(whole.equals_missing(&expected));
+
+            enc.fit(df.clone()).unwrap();
+            let mut bounds = vec![];
+            for part in slices() {
+                let mut enc = HolidayEncoder::new();
+                enc.fit(part).unwrap();
+                bounds.push(enc.day_range.unwrap());
+            }
+            let first = bounds.iter().map(|b| b.0).min().unwrap();
+            let last = bounds.iter().map(|b| b.1).max().unwrap();
+            assert_eq!(enc.day_range, Some((first, last)));
+        }
     }
 }

@@ -48,9 +48,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 lazy = ["polars/lazy", "polars/strings", "polars/log"]
 # Approximate quantiles in `OnlineStatistics` through a t-digest.
 quantiles = ["dep:tdigest"]
-# Run `Normalizer::transform` and `FeatureHasher::transform` on the rayon
-# thread pool. Output is identical to the sequential build. rayon is already
-# in the dependency graph through Polars.
+# Spread heavy fits and transforms over the rayon thread pool. Output is
+# identical to the sequential build. rayon is already in the dependency graph
+# through Polars.
 parallel = ["dep:rayon"]
 # Serialize and deserialize every leaf transformer (parameters and finalized
 # fitted state) through serde. An in-progress `FitPartial` batch fit is not
