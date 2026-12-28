@@ -220,6 +220,18 @@ def test_time_since_date_columns_have_day_resolution() -> None:
     assert out.to_list() == [0.0, 72.0]
 
 
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+@pytest.mark.parametrize("tz", [None, "UTC", "America/New_York"])
+def test_datetime_features_pandas_nat(unit: str, tz: str | None) -> None:
+    # pandas stores the smallest int64 for NaT, which is no valid date (#785).
+    times = pd.Series(pd.to_datetime(["2024-01-01 12:00", None])).dt.as_unit(unit)
+    x = pd.DataFrame({"t": times.dt.tz_localize(tz)})
+    components = ["year", "hour", "week_of_year"]
+    out = featrs.DatetimeFeatures(components=components).fit_transform(x)
+    assert out[["t_year", "t_hour", "t_week_of_year"]].iloc[0].tolist() == [2024, 12, 1]
+    assert out[["t_year", "t_hour", "t_week_of_year"]].iloc[1].isna().all()
+
+
 def test_time_since_timezone_aware() -> None:
     df = pl.DataFrame({"t": [dt.datetime(2024, 1, 1, 12)]}).with_columns(
         pl.col("t").dt.replace_time_zone("UTC")

@@ -1,10 +1,81 @@
 //! Calendar projections shared by datetime transformers.
 
 use polars::prelude::*;
+use std::borrow::Cow;
 
-/// UTC days since the epoch whose local date chrono can represent: its years
-/// -262143 to 262142, less two days for the offset from UTC.
-const LOCAL_DAYS: std::ops::RangeInclusive<i64> = -96_465_290..=95_026_234;
+/// Days since the epoch that chrono can represent: its years -262143 to 262142.
+const DAYS: std::ops::RangeInclusive<i64> = -96_465_292..=95_026_236;
+/// [`DAYS`] less two days at each end, for the offset of a zone from UTC.
+const ZONED_DAYS: std::ops::RangeInclusive<i64> = -96_465_290..=95_026_234;
+
+/// A `Date` or `Datetime` column whose stored values Polars can all convert.
+///
+/// Polars panics when it extracts a component of a value outside chrono's
+/// years. A non-null value there is an error. Under a null, where any value can
+/// be stored (pandas stores `i64::MIN` for `NaT`), it becomes zero.
+pub(super) fn convertible(s: &Series) -> PolarsResult<Cow<'_, Series>> {
+    let outside = |value: String| {
+        polars_err!(
+            ComputeError: "{value} in '{}' is outside the supported date range",
+            s.name()
+        )
+    };
+    let physical = s.to_physical_repr();
+    if s.dtype() == &DataType::Date {
+        let zeroed = zero_outside(physical.i32()?, |day| DAYS.contains(&day.into()))
+            .map_err(|day| outside(format!("day {day}")))?;
+        return Ok(zeroed.map_or(Cow::Borrowed(s), |days| {
+            Cow::Owned(days.into_date().into_series())
+        }));
+    }
+    let DataType::Datetime(unit, tz) = s.dtype() else {
+        return Ok(Cow::Borrowed(s));
+    };
+    let per_day: i64 = match unit {
+        TimeUnit::Milliseconds => 86_400_000,
+        TimeUnit::Microseconds => 86_400_000_000,
+        // Every `i64` is within chrono's years.
+        TimeUnit::Nanoseconds => return Ok(Cow::Borrowed(s)),
+    };
+    let days = match tz {
+        Some(tz) if tz != &TimeZone::UTC => ZONED_DAYS,
+        _ => DAYS,
+    };
+    let (first, end) = (days.start() * per_day, (days.end() + 1) * per_day);
+    let zeroed = zero_outside(physical.i64()?, |t| (first..end).contains(&t))
+        .map_err(|t| outside(format!("timestamp {t} ({unit})")))?;
+    Ok(zeroed.map_or(Cow::Borrowed(s), |timestamps| {
+        Cow::Owned(timestamps.into_datetime(*unit, tz.clone()).into_series())
+    }))
+}
+
+/// `ca` with zero under every null if some stored value is not `inside`,
+/// `None` if all are, or the first such value that is not null.
+fn zero_outside<T>(
+    ca: &ChunkedArray<T>,
+    inside: impl Fn(T::Native) -> bool,
+) -> std::result::Result<Option<ChunkedArray<T>>, T::Native>
+where
+    T: PolarsNumericType,
+{
+    let all_inside = ca.downcast_iter().all(|chunk| {
+        let values = chunk.values().iter();
+        values.fold(true, |all, &value| all & inside(value))
+    });
+    if all_inside {
+        return Ok(None);
+    }
+    if let Some(bad) = ca.iter().flatten().find(|&value| !inside(value)) {
+        return Err(bad);
+    }
+    let values = ca.iter().map(Option::unwrap_or_default).collect();
+    let name = ca.name().clone();
+    Ok(Some(ChunkedArray::from_vec_validity(
+        name,
+        values,
+        ca.rechunk_validity(),
+    )))
+}
 
 /// Project a non-UTC Datetime onto its local Date, preserving nulls.
 ///
@@ -15,44 +86,13 @@ const LOCAL_DAYS: std::ops::RangeInclusive<i64> = -96_465_290..=95_026_234;
 /// Polars panics when it extracts a component outside chrono's years, so a
 /// timestamp there is an error instead.
 pub(super) fn local_datetime_date(s: &Series) -> PolarsResult<Option<DateChunked>> {
-    let DataType::Datetime(unit, Some(tz)) = s.dtype() else {
+    let DataType::Datetime(_, Some(tz)) = s.dtype() else {
         return Ok(None);
     };
     if tz == &TimeZone::UTC {
         return Ok(None);
     }
-    let per_day: i64 = match unit {
-        TimeUnit::Milliseconds => 86_400_000,
-        TimeUnit::Microseconds => 86_400_000_000,
-        TimeUnit::Nanoseconds => 86_400_000_000_000,
-    };
-    let physical = s.to_physical_repr();
-    let timestamps = physical.i64()?;
-    if let Some(bad) = timestamps
-        .iter()
-        .flatten()
-        .find(|t| !LOCAL_DAYS.contains(&t.div_euclid(per_day)))
-    {
-        polars_bail!(
-            ComputeError: "timestamp {bad} ({unit}) in '{}' is outside the supported date range",
-            s.name()
-        );
-    }
-    // A null slot can hold any value, and Polars computes on it. Rebuilding
-    // the column zeroes those slots.
-    let zeroed;
-    let s = if s.null_count() > 0 {
-        zeroed = timestamps
-            .iter()
-            .collect::<Int64Chunked>()
-            .with_name(s.name().clone())
-            .into_datetime(*unit, Some(tz.clone()))
-            .into_series();
-        &zeroed
-    } else {
-        s
-    };
-
+    let s = convertible(s)?;
     DateChunked::new_from_parts(&s.year()?, &s.month()?, &s.day()?, s.name().clone()).map(Some)
 }
 
@@ -286,14 +326,14 @@ mod tests {
 
     #[test]
     fn the_first_and_last_supported_days_convert() {
-        for day in [*LOCAL_DAYS.start(), *LOCAL_DAYS.end()] {
+        for day in [*ZONED_DAYS.start(), *ZONED_DAYS.end()] {
             let values = Int64Chunked::new("t".into(), &[day * 86_400_000]);
             let s = new_york(values, TimeUnit::Milliseconds);
             let local = local_datetime_date(&s).unwrap().unwrap().into_physical();
             // Midnight UTC is still the previous day in New York.
             assert_eq!(local.get(0).map(i64::from), Some(day - 1));
         }
-        for day in [LOCAL_DAYS.start() - 1, LOCAL_DAYS.end() + 1] {
+        for day in [ZONED_DAYS.start() - 1, ZONED_DAYS.end() + 1] {
             let values = Int64Chunked::new("t".into(), &[day * 86_400_000]);
             let s = new_york(values, TimeUnit::Milliseconds);
             assert!(local_datetime_date(&s).is_err());
@@ -317,5 +357,59 @@ mod tests {
         let s = new_york(values, TimeUnit::Microseconds);
         let local = local_datetime_date(&s).unwrap().unwrap().into_physical();
         assert_eq!(local.iter().collect::<Vec<_>>(), [None, Some(-1)]);
+    }
+
+    #[test]
+    fn convertible_accepts_every_value_that_chrono_can_represent() {
+        let components = |s: &Series| {
+            s.year().unwrap();
+            s.week().unwrap();
+            s.ordinal_day().unwrap();
+        };
+        let units = [
+            (TimeUnit::Milliseconds, 86_400_000),
+            (TimeUnit::Microseconds, 86_400_000_000),
+        ];
+        for (unit, per_day) in units {
+            for zone in [
+                None,
+                Some("UTC"),
+                Some("America/New_York"),
+                Some("Asia/Tokyo"),
+            ] {
+                let days = match zone {
+                    None | Some("UTC") => DAYS,
+                    _ => ZONED_DAYS,
+                };
+                let column = |t: i64| {
+                    let zone = zone.map(|z| TimeZone::opt_try_new(Some(z)).unwrap().unwrap());
+                    let values = Int64Chunked::new("t".into(), &[t]);
+                    values.into_datetime(unit, zone).into_series()
+                };
+                let (first, last) = (days.start() * per_day, (days.end() + 1) * per_day - 1);
+                for t in [first, last] {
+                    components(&convertible(&column(t)).unwrap());
+                }
+                for t in [first - 1, last + 1, i64::MIN, i64::MAX] {
+                    let message = convertible(&column(t)).unwrap_err().to_string();
+                    assert!(message.contains(&t.to_string()), "{message}");
+                }
+            }
+        }
+        let date = |day: i64| {
+            let days = Int32Chunked::new("t".into(), &[day as i32]);
+            days.into_date().into_series()
+        };
+        for day in [*DAYS.start(), *DAYS.end()] {
+            components(&convertible(&date(day)).unwrap());
+        }
+        for day in [
+            DAYS.start() - 1,
+            DAYS.end() + 1,
+            i32::MIN.into(),
+            i32::MAX.into(),
+        ] {
+            assert!(convertible(&date(day)).is_err());
+        }
     }
 }

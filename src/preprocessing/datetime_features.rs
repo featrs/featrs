@@ -6,7 +6,7 @@
 //! `timestamp_hour`, `timestamp_is_weekend`. The original columns are
 //! preserved unchanged.
 
-use super::calendar::{DayTable, local_datetime_date};
+use super::calendar::{DayTable, convertible, local_datetime_date};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
@@ -307,6 +307,9 @@ impl Transform<DataFrame> for DatetimeFeatures {
                 )));
             }
 
+            let s = convertible(&s).map_err(|e| {
+                Error::InvalidInput(format!("DatetimeFeatures.transform: column '{col}': {e}"))
+            })?;
             let with_clock = self.components.iter().any(|comp| comp.is_clock());
             let table = DayTable::new(&s, with_clock, self.components.len());
             for comp in &self.components {
@@ -465,11 +468,84 @@ mod tests {
     use super::*;
     use polars::prelude::TimeUnit;
 
+    const ALL: [DatetimeComponent; 11] = [
+        DatetimeComponent::Year,
+        DatetimeComponent::Month,
+        DatetimeComponent::Day,
+        DatetimeComponent::Hour,
+        DatetimeComponent::Minute,
+        DatetimeComponent::Second,
+        DatetimeComponent::Weekday,
+        DatetimeComponent::DayOfYear,
+        DatetimeComponent::WeekOfYear,
+        DatetimeComponent::Quarter,
+        DatetimeComponent::IsWeekend,
+    ];
+
     /// Epoch microseconds of 2024-01-01T00:00:00Z (a Monday).
     const T0: i64 = 1_704_067_200_000_000;
     const DAY_US: i64 = 86_400_000_000;
     /// Days since epoch of 2024-01-01 (a Monday).
     const D0: i32 = 19_723;
+
+    /// `value` under a null, between two rows of 2024-01-01. pandas stores
+    /// `i64::MIN` for `NaT` (#785).
+    fn masked(value: i64, unit: TimeUnit, zone: Option<&str>, copies: usize) -> DataFrame {
+        let per_us = |t: i64| match unit {
+            TimeUnit::Milliseconds => t / 1000,
+            _ => t,
+        };
+        let row = [per_us(T0), value, per_us(T0)];
+        let valid: Vec<bool> = [true, false, true].repeat(copies);
+        let zone = zone.map(|z| TimeZone::opt_try_new(Some(z)).unwrap().unwrap());
+        let ca = Int64Chunked::from_vec_validity(
+            "t".into(),
+            row.repeat(copies),
+            Some(valid.into_iter().collect()),
+        );
+        let column = ca.into_datetime(unit, zone).into_series().into_column();
+        DataFrame::new(3 * copies, vec![column]).unwrap()
+    }
+
+    #[test]
+    fn test_any_value_under_a_null_is_ignored() {
+        // 1000 copies are enough rows for a table of days.
+        for copies in [1, 1000] {
+            for unit in [TimeUnit::Milliseconds, TimeUnit::Microseconds] {
+                for zone in [None, Some("UTC"), Some("America/New_York")] {
+                    let features = |value| {
+                        let df = masked(value, unit, zone, copies);
+                        let mut dt = DatetimeFeatures::new().components(&ALL);
+                        dt.fit(df.clone()).unwrap();
+                        dt.transform(df).unwrap().drop("t").unwrap()
+                    };
+                    let expected = features(0);
+                    for value in [i64::MIN, i64::MAX] {
+                        let actual = features(value);
+                        assert!(actual.equals_missing(&expected), "{unit} {zone:?}");
+                    }
+                    assert_eq!(expected.column("t_year").unwrap().null_count(), copies);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_timestamp_outside_the_calendar_is_an_error() {
+        // Nanoseconds since the epoch, stored as milliseconds.
+        let ca = Int64Chunked::new("t".into(), &[0, 1_735_000_000_000_000_000]);
+        for zone in [None, Some("UTC"), Some("Asia/Tokyo")] {
+            let zone = zone.map(|z| TimeZone::opt_try_new(Some(z)).unwrap().unwrap());
+            let dates = ca.clone().into_datetime(TimeUnit::Milliseconds, zone);
+            let df = DataFrame::new(2, vec![dates.into_series().into_column()]).unwrap();
+            let mut dt = DatetimeFeatures::new();
+            dt.fit(df.clone()).unwrap();
+            let err = dt.transform(df).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+            assert!(err.to_string().contains("column 't'"), "{err}");
+            assert!(err.to_string().contains("1735000000000000000"), "{err}");
+        }
+    }
 
     fn datetime_col(name: &str, vals: &[Option<i64>]) -> Column {
         Series::new(name.into(), vals)
@@ -1042,19 +1118,6 @@ mod tests {
     /// Every component must match a direct conversion of the column.
     #[test]
     fn day_table_matches_direct_extraction() {
-        const ALL: [DatetimeComponent; 11] = [
-            DatetimeComponent::Year,
-            DatetimeComponent::Month,
-            DatetimeComponent::Day,
-            DatetimeComponent::Hour,
-            DatetimeComponent::Minute,
-            DatetimeComponent::Second,
-            DatetimeComponent::Weekday,
-            DatetimeComponent::DayOfYear,
-            DatetimeComponent::WeekOfYear,
-            DatetimeComponent::Quarter,
-            DatetimeComponent::IsWeekend,
-        ];
         const ROWS: i64 = 12_000;
         // Zones that cross midnight, skip a day, shift by half an hour, or had
         // an offset with seconds.
