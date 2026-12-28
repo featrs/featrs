@@ -104,11 +104,11 @@ columns through, but reject a frame that has no `Float64` column at all.
 
 **[Python benchmarks](bindings/python/benchmarks/RESULTS.md)** (Ryzen 7 7700X,
 10k–1M rows, 1 and 16 threads). Across 216 numeric cases, featrs with Polars
-input beat scikit-learn with NumPy input in 175 fits and 170 transforms.
-With NumPy input for both, featrs was faster in 93 fits and 49 transforms.
+input beat scikit-learn with NumPy input in 197 fits and 187 transforms.
+With NumPy input for both, featrs was faster in 134 fits and 71 transforms.
 For example, on 1M rows × 64 columns of normal data with one thread,
-`StandardScaler.transform` took 107 ms in featrs with Polars input, 282 ms
-in featrs with NumPy input and 187 ms in scikit-learn.
+`StandardScaler.transform` took 113 ms in featrs with Polars input, 282 ms
+in featrs with NumPy input and 195 ms in scikit-learn.
 
 [`docs/python.md`](docs/python.md) is the full guide: data conversion and
 where copies happen, every difference from scikit-learn, pickling, threads,
