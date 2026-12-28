@@ -9,7 +9,9 @@
 //! (filters, joins, projections) and collected once at the end. [`FitLazy`]
 //! accepts a `LazyFrame` for fitting and collects it before the eager fit runs.
 
-use polars::prelude::{DataFrame, DataType, DslPlan, Expr, Float64Chunked, LazyFrame, PolarsError};
+use polars::prelude::{
+    Column, DataFrame, DataType, DslPlan, Expr, Float64Chunked, LazyFrame, PolarsError, Series,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -174,10 +176,13 @@ impl Magnitudes {
         if let Some(largest) = self.written.get(name) {
             return *largest;
         }
-        let column = self.source.as_ref().and_then(|df| df.column(name).ok());
-        column
-            .and_then(|c| c.f64().ok())
-            .map_or(f64::MAX, largest_finite)
+        let largest = |s: &Series| s.f64().map_or(f64::MAX, largest_finite);
+        match self.source.as_ref().and_then(|df| df.column(name).ok()) {
+            Some(Column::Series(s)) => largest(s),
+            // One repeated value. Reading the column would expand it.
+            Some(Column::Scalar(s)) => largest(&s.as_single_value_series()),
+            None => f64::MAX,
+        }
     }
 
     /// Record the bound of a column that a step has written.
@@ -303,7 +308,7 @@ pub trait TransformLazy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polars::prelude::{Column, IntoLazy, NamedFrom, Series};
+    use polars::prelude::{IntoLazy, NamedFrom, Scalar};
 
     /// 40 columns `c0`, `c1`, ... that all hold `values`.
     fn wide(values: &[f64]) -> DataFrame {
@@ -349,6 +354,36 @@ mod tests {
         bounds.forget();
         assert_eq!(bounds.largest("c0"), f64::MAX);
         assert_eq!(bounds.largest("c3"), f64::MAX);
+    }
+
+    #[test]
+    fn a_scalar_column_is_bounded_without_expanding_it() {
+        let values = [-2.5, 0.0, f64::MAX, f64::NAN, f64::NEG_INFINITY];
+        for rows in [0, 1, 5000] {
+            let columns = (0..40)
+                .map(|c| {
+                    let value = Scalar::from(values[c % values.len()]);
+                    Column::new_scalar(format!("c{c}").into(), value, rows)
+                })
+                .collect();
+            let df = DataFrame::new(rows, columns).unwrap();
+            let bounds = Magnitudes::of(&df.lazy());
+            for (c, value) in values.iter().enumerate() {
+                let name = format!("c{c}");
+                let expected = if rows > 0 && value.is_finite() {
+                    value.abs()
+                } else {
+                    0.0
+                };
+                assert_eq!(bounds.largest(&name), expected, "{value}, {rows} rows");
+                let column = bounds.source.as_ref().unwrap().column(&name).unwrap();
+                let scalar = column.as_scalar_column().unwrap();
+                assert!(
+                    scalar.lazy_as_materialized_series().is_none(),
+                    "{value}, {rows} rows"
+                );
+            }
+        }
     }
 
     #[test]
