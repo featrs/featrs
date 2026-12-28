@@ -11,8 +11,10 @@ use crate::traits::output_names::{fitted_state_by, subset_names};
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use crate::util::{f64_column, require_f64_columns};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use statrs::function::gamma::digamma;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Whether the target of [`MutualInformationSelector`] is discrete or
 /// continuous.
@@ -113,8 +115,14 @@ pub enum MITask {
 ///
 /// # Cost
 ///
-/// The estimator is brute force with no spatial index: each feature costs
-/// `O(rows²)` time, so fitting is roughly `O(rows² × columns)`.
+/// Each feature is sorted, and [`MITask::Regression`] also builds a k-d tree
+/// over the feature/target points, so with a small `n_neighbors` fitting takes
+/// roughly `O(rows × log(rows) × columns)` time. For regression the time also
+/// grows with `n_neighbors`; once that is a sizeable share of the rows the
+/// neighbours are found by brute force, in `O(rows²)` per feature.
+///
+/// With the `parallel` feature the columns are scored on the rayon thread
+/// pool. The scores are identical to the sequential build.
 ///
 /// Changing a setting after fitting requires a new fit.
 ///
@@ -246,25 +254,30 @@ impl FitSupervised<DataFrame, DataFrame> for MutualInformationSelector {
                 y_col.dtype()
             ))
         })?;
-        let targets: Vec<Option<f64>> = y_ca.iter().collect();
+        let target = Target::new(y_ca, self.task);
 
-        let columns = require_f64_columns(&x, "MutualInformationSelector")?;
-
-        let mut scores = Vec::with_capacity(columns.len());
-        for name in columns {
+        let names = require_f64_columns(&x, "MutualInformationSelector")?;
+        let mut columns = Vec::with_capacity(names.len());
+        for name in names {
             let ca = f64_column(&x, &name, "MutualInformationSelector", "fit")?;
-
-            let pairs: Vec<(f64, f64)> = ca
-                .iter()
-                .zip(&targets)
-                .filter_map(|(value, &target)| match (value, target) {
-                    (Some(v), Some(t)) if v.is_finite() && t.is_finite() => Some((v, t)),
-                    _ => None,
-                })
-                .collect();
-
-            scores.push((name, score_feature(&pairs, self.task, self.n_neighbors)));
+            columns.push((name, ca));
         }
+
+        // Every digamma argument is a count of usable rows, so one table
+        // serves all columns.
+        let digammas: Vec<f64> = (0..=x.height()).map(|n| digamma(n as f64)).collect();
+        let score = |(name, ca)| {
+            let score = target.score(ca, self.n_neighbors, &digammas);
+            (name, score)
+        };
+        #[cfg(feature = "parallel")]
+        let mut scores: Vec<(String, f64)> = columns
+            .into_par_iter()
+            .with_min_len(MIN_TASK_ROWS.div_ceil(x.height()))
+            .map(score)
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let mut scores: Vec<(String, f64)> = columns.into_iter().map(score).collect();
 
         // Rank highest score first with ties broken by column name ascending.
         scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -299,77 +312,97 @@ impl Transform<DataFrame> for MutualInformationSelector {
     }
 }
 
-/// Score one feature against the target, in nats.
+/// The fewest rows one parallel task scores, over all of its columns.
+#[cfg(feature = "parallel")]
+const MIN_TASK_ROWS: usize = 1024;
+
+/// The target, prepared once so that no column repeats the work.
 ///
-/// `pairs` holds the usable `(feature, target)` rows. The feature (and, for
-/// regression, the target) is min-max scaled to `[0, 1]` first: mutual
-/// information is invariant under rescaling, but the estimator's max-norm
-/// distance is not, so without this a feature measured in wide units would
-/// dominate the joint radius and flatten every regression score to zero.
-///
-/// A feature or target that never changes, and a feature with fewer than two
-/// usable rows (three for regression), is scored `0.0`.
-fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 {
-    // A feature or target that never changes stays constant on any subset of
-    // its rows, so it is scored before singleton labels are counted.
-    if is_constant(pairs, |&(x, _)| x) || is_constant(pairs, |&(_, y)| y) {
-        return 0.0;
-    }
-    // Singleton-label rows go next, so the range the feature is scaled by and
-    // every count in the estimate come from the same rows.
-    let eligible;
-    let pairs = match task {
-        MITask::Classification => {
-            eligible = without_singleton_labels(pairs);
-            &eligible[..]
-        }
-        MITask::Regression => pairs,
-    };
-    // Two distinct points always look perfectly dependent to the Kraskov
-    // estimator, which scores them `ψ(2) - ψ(1) = 1` nat whichever way they are
-    // ordered, so a regression score needs a third row to mean anything.
-    let min_rows = match task {
-        MITask::Classification => 2,
-        MITask::Regression => 3,
-    };
-    if pairs.len() < min_rows {
-        return 0.0;
-    }
-
-    let (x_lo, x_hi) = range_of(pairs, |&(x, _)| x);
-    let (y_lo, y_hi) = range_of(pairs, |&(_, y)| y);
-    if x_hi <= x_lo || y_hi <= y_lo {
-        // A constant feature carries no information about the target, and a
-        // constant target carries none about any feature.
-        return 0.0;
-    }
-    let x_unit = UnitScale::new(x_lo, x_hi);
-    let y_unit = UnitScale::new(y_lo, y_hi);
-
-    let features: Vec<f64> = pairs.iter().map(|&(x, _)| x_unit.apply(x)).collect();
-    let targets: Vec<f64> = pairs.iter().map(|&(_, y)| y).collect();
-
-    match task {
-        MITask::Classification => {
-            estimate_mi_discrete_target(&features, &targets, n_neighbors).max(0.0)
-        }
-        MITask::Regression => {
-            let scaled: Vec<(f64, f64)> = features
-                .iter()
-                .zip(&targets)
-                .map(|(&x, &y)| (x, y_unit.apply(y)))
-                .collect();
-            estimate_mi(&scaled, n_neighbors).max(0.0)
-        }
-    }
+/// Rows whose target is null or non-finite are `None`.
+enum Target {
+    /// [`MITask::Classification`]: the class of each row, numbered from 0.
+    Classes {
+        ids: Vec<Option<usize>>,
+        n_classes: usize,
+    },
+    /// [`MITask::Regression`]: the value of each row, and the usable rows in
+    /// ascending order of value.
+    Continuous {
+        values: Vec<Option<f64>>,
+        ascending: Vec<usize>,
+    },
 }
 
-/// Whether one coordinate of `pairs` takes the same value in every row.
-fn is_constant(pairs: &[(f64, f64)], coordinate: fn(&(f64, f64)) -> f64) -> bool {
-    let mut values = pairs.iter().map(coordinate);
-    match values.next() {
-        Some(first) => values.all(|value| value == first),
-        None => true,
+impl Target {
+    fn new(target: &Float64Chunked, task: MITask) -> Self {
+        let values = target.iter().map(|value| value.filter(|v| v.is_finite()));
+        match task {
+            MITask::Classification => {
+                let mut classes = HashMap::new();
+                let ids = values
+                    .map(|label| {
+                        let next = classes.len();
+                        label.map(|label| *classes.entry(label_key(label)).or_insert(next))
+                    })
+                    .collect();
+                Self::Classes {
+                    ids,
+                    n_classes: classes.len(),
+                }
+            }
+            MITask::Regression => {
+                let values: Vec<Option<f64>> = values.collect();
+                let mut order: Vec<(f64, usize)> = values
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(row, value)| value.map(|value| (value, row)))
+                    .collect();
+                sort_by_value(&mut order);
+                Self::Continuous {
+                    values,
+                    ascending: order.into_iter().map(|(_, row)| row).collect(),
+                }
+            }
+        }
+    }
+
+    /// Score one feature against the target, in nats, on the rows where both
+    /// are usable.
+    ///
+    /// The feature (and, for regression, the target) is min-max scaled to
+    /// `[0, 1]` first: mutual information is invariant under rescaling, but the
+    /// estimator's max-norm distance is not, so without this a feature measured
+    /// in wide units would dominate the joint radius and flatten every
+    /// regression score to zero.
+    ///
+    /// A feature or target that never changes, and a feature with fewer than
+    /// two usable rows (three for regression), is scored `0.0`.
+    ///
+    /// `digammas[n]` holds `ψ(n)` for every `n` up to the number of rows.
+    fn score(&self, feature: &Float64Chunked, n_neighbors: usize, digammas: &[f64]) -> f64 {
+        let feature = feature.iter().map(|value| value.filter(|v| v.is_finite()));
+        match self {
+            Self::Classes { ids, n_classes } => {
+                let rows = feature.zip(ids).filter_map(|(x, &id)| x.zip(id)).collect();
+                score_against_classes(rows, *n_classes, n_neighbors, digammas)
+            }
+            Self::Continuous { values, ascending } => {
+                // `ascending` holds rows of the frame; a column with missing
+                // values keeps only some, so map them to positions in `pairs`.
+                let mut pairs = Vec::with_capacity(ascending.len());
+                let mut position = vec![None; values.len()];
+                for ((x, &y), position) in feature.zip(values).zip(&mut position) {
+                    if let Some(pair) = x.zip(y) {
+                        *position = Some(pairs.len());
+                        pairs.push(pair);
+                    }
+                }
+                let by_target: Vec<usize> =
+                    ascending.iter().filter_map(|&row| position[row]).collect();
+                drop(position);
+                score_against_values(pairs, by_target, n_neighbors, digammas)
+            }
+        }
     }
 }
 
@@ -379,18 +412,9 @@ fn label_key(label: f64) -> u64 {
     (label + 0.0).to_bits()
 }
 
-/// The `(feature, label)` pairs whose label occurs at least twice, in order.
-/// Labels are counted once, so this is linear in the number of rows.
-fn without_singleton_labels(pairs: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut counts: HashMap<u64, usize> = HashMap::new();
-    for &(_, label) in pairs {
-        *counts.entry(label_key(label)).or_insert(0) += 1;
-    }
-    pairs
-        .iter()
-        .filter(|&&(_, label)| counts[&label_key(label)] >= 2)
-        .copied()
-        .collect()
+/// Sort `(value, row)` entries by value.
+fn sort_by_value(entries: &mut [(f64, usize)]) {
+    entries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 }
 
 /// Maps `[lo, hi]` onto `[0, 1]` as `(v - lo) / (hi - lo)`.
@@ -430,16 +454,13 @@ impl UnitScale {
     }
 }
 
-/// Smallest and largest value of one coordinate of `pairs`.
-fn range_of(pairs: &[(f64, f64)], coordinate: fn(&(f64, f64)) -> f64) -> (f64, f64) {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for pair in pairs {
-        let value = coordinate(pair);
-        lo = lo.min(value);
-        hi = hi.max(value);
-    }
-    (lo, hi)
+/// The scale that maps `values` onto `[0, 1]`, or `None` when they do not hold
+/// two distinct values.
+fn unit_scale(values: impl Iterator<Item = f64>) -> Option<UnitScale> {
+    let (lo, hi) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), value| {
+        (lo.min(value), hi.max(value))
+    });
+    (lo < hi).then(|| UnitScale::new(lo, hi))
 }
 
 /// Mutual information estimate (in nats) between a continuous feature and a
@@ -456,58 +477,71 @@ fn range_of(pairs: &[(f64, f64)], coordinate: fn(&(f64, f64)) -> f64) -> (f64, f
 /// are ever compared, so the score does not depend on the units the feature is
 /// measured in, nor on the order of the rows.
 ///
-/// A row whose label occurs only once has no same-label neighbour and cannot be
-/// scored. `score_feature` drops those rows before calling this, so `N` and
-/// every `m_i` count the same rows (as in scikit-learn).
-fn estimate_mi_discrete_target(features: &[f64], labels: &[f64], n_neighbors: usize) -> f64 {
-    let n = features.len();
-    if n < 2 {
+/// `rows` holds the `(feature, class)` of each usable row. A row whose label
+/// occurs only once has no same-label neighbour and cannot be scored. Those rows
+/// are dropped first, so the range the feature is scaled by, `N` and every `m_i`
+/// come from the same rows (as in scikit-learn).
+fn score_against_classes(
+    mut rows: Vec<(f64, usize)>,
+    n_classes: usize,
+    n_neighbors: usize,
+    digammas: &[f64],
+) -> f64 {
+    let mut class_sizes = vec![0usize; n_classes];
+    for &(_, class) in &rows {
+        class_sizes[class] += 1;
+    }
+    rows.retain(|&(_, class)| class_sizes[class] >= 2);
+    if class_sizes.iter().filter(|&&size| size >= 2).count() < 2 {
+        // No rows left, or a constant target, which carries no information
+        // about any feature.
         return 0.0;
     }
+    let Some(unit) = unit_scale(rows.iter().map(|&(x, _)| x)) else {
+        return 0.0;
+    };
 
-    let label_counts: Vec<usize> = (0..n)
-        .map(|i| labels.iter().filter(|&&label| label == labels[i]).count())
+    let mut sorted: Vec<(f64, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(row, &(x, _))| (unit.apply(x), row))
         .collect();
+    sort_by_value(&mut sorted);
+    // Dealing the sorted rows out by class leaves each class sorted too.
+    let mut by_class: Vec<Vec<f64>> = class_sizes
+        .iter()
+        .map(|&size| Vec::with_capacity(if size >= 2 { size } else { 0 }))
+        .collect();
+    let mut rank_in_class = vec![0usize; rows.len()];
+    for &(x, row) in &sorted {
+        let class = &mut by_class[rows[row].1];
+        rank_in_class[row] = class.len();
+        class.push(x);
+    }
 
+    let mut within = vec![0usize; rows.len()];
+    for (rank, &(_, row)) in sorted.iter().enumerate() {
+        let class = &by_class[rows[row].1];
+        let k = n_neighbors.clamp(1, class.len() - 1);
+        // The `<= radius` count must not pick up rows sitting exactly at the
+        // k-th distance, so the radius is nudged one float below it.
+        let radius = shrink(kth_distance(class, rank_in_class[row], k));
+        // The row itself is within any radius.
+        within[row] = 1 + count_around(&sorted, rank, |distance| distance <= radius);
+    }
+
+    // Summed in row order: another order would round differently.
     let mut k_sum = 0.0;
     let mut count_sum = 0.0;
     let mut m_sum = 0.0;
-    let mut scored = 0usize;
-    let mut same_label_distances = Vec::with_capacity(n);
-
-    for i in 0..n {
-        if label_counts[i] < 2 {
-            // A label seen once has no same-label neighbour to measure against.
-            continue;
-        }
-        let k = n_neighbors.clamp(1, label_counts[i] - 1);
-        same_label_distances.clear();
-        for (j, &label) in labels.iter().enumerate() {
-            if j != i && label == labels[i] {
-                same_label_distances.push((features[i] - features[j]).abs());
-            }
-        }
-        same_label_distances.select_nth_unstable_by(k - 1, |a, b| a.total_cmp(b));
-        // The `<= radius` count below must not pick up rows sitting exactly at
-        // the k-th distance, so the radius is nudged one float below it.
-        let radius = shrink(same_label_distances[k - 1]);
-
-        let m = features
-            .iter()
-            .filter(|&&value| (features[i] - value).abs() <= radius)
-            .count();
-
-        k_sum += digamma(k as f64);
-        count_sum += digamma(label_counts[i] as f64);
-        m_sum += digamma(m as f64);
-        scored += 1;
+    for (&(_, class), &m) in rows.iter().zip(&within) {
+        let size = class_sizes[class];
+        k_sum += digammas[n_neighbors.clamp(1, size - 1)];
+        count_sum += digammas[size];
+        m_sum += digammas[m];
     }
-
-    if scored == 0 {
-        return 0.0;
-    }
-    let scored = scored as f64;
-    digamma(scored) + (k_sum - count_sum - m_sum) / scored
+    let mi = digammas[rows.len()] + (k_sum - count_sum - m_sum) / rows.len() as f64;
+    mi.max(0.0)
 }
 
 /// The float immediately below `radius` (and `0.0` for a zero radius).
@@ -519,50 +553,333 @@ fn shrink(radius: f64) -> f64 {
     }
 }
 
+/// Distance from `sorted[at]` to its `k`-th nearest other value, for `k` in
+/// `1..sorted.len()`.
+///
+/// The `k` nearest neighbours and the value itself fill a window of `k + 1`
+/// consecutive values, so this is the smallest reach of any such window. As it
+/// moves right its left reach shrinks and its right reach grows (rounding keeps
+/// the order of differences), so the best window is next to where they cross.
+fn kth_distance(sorted: &[f64], at: usize, k: usize) -> f64 {
+    let left = |start: usize| (sorted[at] - sorted[start]).abs();
+    let right = |start: usize| (sorted[at] - sorted[start + k]).abs();
+    let first = at.saturating_sub(k);
+    let last = at.min(sorted.len() - 1 - k);
+
+    let (mut lo, mut hi) = (first, last);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if right(mid) >= left(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let reach = left(lo).max(right(lo));
+    if lo > first {
+        // Left of the crossing the left side reaches farther.
+        reach.min(left(lo - 1))
+    } else {
+        reach
+    }
+}
+
+/// How many entries other than `sorted[at]` are at an accepted distance from
+/// it. `accept` must hold for every distance below one it holds for.
+fn count_around(sorted: &[(f64, usize)], at: usize, accept: impl Fn(f64) -> bool) -> usize {
+    let near = |other: usize| accept((sorted[at].0 - sorted[other].0).abs());
+    leading(at, |i| near(at - 1 - i)) + leading(sorted.len() - at - 1, |i| near(at + 1 + i))
+}
+
+/// The number of leading indices in `0..len` that satisfy `holds`, which must
+/// be true up to some index and false after it.
+///
+/// The search gallops from 0, so it costs the logarithm of the answer.
+fn leading(len: usize, holds: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut step) = (0, 1);
+    while step <= len - lo && holds(lo + step - 1) {
+        lo += step;
+        step *= 2;
+    }
+    let mut hi = len.min(lo + step - 1);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if holds(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Kraskov-Stögbauer-Grassberger mutual information estimate (algorithm 1)
 /// with Chebyshev (max-norm) distances, in nats.
 ///
-/// `n_neighbors` is clamped to `[1, len - 1]`; `score_feature` passes at least
-/// three rows.
-fn estimate_mi(pairs: &[(f64, f64)], n_neighbors: usize) -> f64 {
+/// `pairs` holds the `(feature, target)` of each usable row and `by_target` the
+/// indices of `pairs` in ascending order of target. `n_neighbors` is clamped to
+/// `[1, len - 1]`.
+fn score_against_values(
+    pairs: Vec<(f64, f64)>,
+    by_target: Vec<usize>,
+    n_neighbors: usize,
+    digammas: &[f64],
+) -> f64 {
     let n = pairs.len();
-    if n < 2 {
+    // Two distinct points always look perfectly dependent to the Kraskov
+    // estimator, which scores them `ψ(2) - ψ(1) = 1` nat whichever way they are
+    // ordered, so a regression score needs a third row to mean anything.
+    if n < 3 {
         return 0.0;
     }
+    let (Some(x_unit), Some(y_unit)) = (
+        unit_scale(pairs.iter().map(|&(x, _)| x)),
+        unit_scale(pairs.iter().map(|&(_, y)| y)),
+    ) else {
+        // A constant feature carries no information about the target, and a
+        // constant target carries none about any feature.
+        return 0.0;
+    };
     let k = n_neighbors.clamp(1, n - 1);
 
-    let mut joint_distances = vec![f64::INFINITY; n];
-    let mut marginal_sum = 0.0;
-    for i in 0..n {
-        let (x_i, y_i) = pairs[i];
-        for (j, distance) in joint_distances.iter_mut().enumerate() {
-            *distance = if i == j {
-                f64::INFINITY
-            } else {
-                let (x_j, y_j) = pairs[j];
-                (x_i - x_j).abs().max((y_i - y_j).abs())
-            };
-        }
-        joint_distances.select_nth_unstable_by(k - 1, |a, b| a.total_cmp(b));
-        let radius = joint_distances[k - 1];
+    let points: Vec<Point> = pairs
+        .into_iter()
+        .enumerate()
+        .map(|(row, (x, y))| Point {
+            x: x_unit.apply(x),
+            y: y_unit.apply(y),
+            row,
+        })
+        .collect();
+    let mut by_x: Vec<(f64, usize)> = points.iter().map(|p| (p.x, p.row)).collect();
+    sort_by_value(&mut by_x);
+    // Scaling keeps the order, so the target needs no sort of its own.
+    let by_y: Vec<(f64, usize)> = by_target
+        .into_iter()
+        .map(|row| (points[row].y, row))
+        .collect();
 
-        let mut n_x = 0usize;
-        let mut n_y = 0usize;
-        for (j, &(x_j, y_j)) in pairs.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            if (x_i - x_j).abs() < radius {
-                n_x += 1;
-            }
-            if (y_i - y_j).abs() < radius {
-                n_y += 1;
-            }
-        }
-        marginal_sum += digamma((n_x + 1) as f64) + digamma((n_y + 1) as f64);
+    let radii = joint_radii(points, k);
+    let closer_x = count_closer(&by_x, &radii);
+    let closer_y = count_closer(&by_y, &radii);
+
+    // Summed in row order: another order would round differently.
+    let mut marginal_sum = 0.0;
+    for (&n_x, &n_y) in closer_x.iter().zip(&closer_y) {
+        marginal_sum += digammas[n_x + 1] + digammas[n_y + 1];
+    }
+    (digammas[k] + digammas[n] - marginal_sum / n as f64).max(0.0)
+}
+
+/// For each row, how many other rows lie closer than its radius in one
+/// coordinate, given as `(value, row)` entries in ascending order.
+fn count_closer(sorted: &[(f64, usize)], radii: &[f64]) -> Vec<usize> {
+    let mut closer = vec![0; sorted.len()];
+    for (at, &(_, row)) in sorted.iter().enumerate() {
+        closer[row] = count_around(sorted, at, |distance| distance < radii[row]);
+    }
+    closer
+}
+
+/// One row in the joint feature/target space.
+#[derive(Clone, Copy)]
+struct Point {
+    x: f64,
+    y: f64,
+    row: usize,
+}
+
+impl Point {
+    /// Chebyshev (max-norm) distance.
+    fn distance(&self, other: &Point) -> f64 {
+        (self.x - other.x).abs().max((self.y - other.y).abs())
+    }
+}
+
+/// The distance from each row to its `k`-th nearest other row, by row.
+/// `points` holds the rows in order.
+fn joint_radii(points: Vec<Point>, k: usize) -> Vec<f64> {
+    let n = points.len();
+    if k > n / BRUTE_FORCE_SHARE {
+        let mut distances = Vec::with_capacity(n);
+        return points
+            .iter()
+            .map(|point| {
+                distances.clear();
+                distances.extend(points.iter().map(|other| point.distance(other)));
+                // The row itself is the last one, so it is never counted.
+                distances[point.row] = f64::INFINITY;
+                *distances.select_nth_unstable_by(k - 1, f64::total_cmp).1
+            })
+            .collect();
     }
 
-    digamma(k as f64) + digamma(n as f64) - marginal_sum / n as f64
+    let tree = PointTree::new(points);
+    let mut radii = vec![0.0; n];
+    let mut nearest = Nearest::new(k);
+    for (at, point) in tree.points.iter().enumerate() {
+        nearest.reset();
+        tree.search(0, at, &mut nearest);
+        radii[point.row] = nearest.radius;
+    }
+    radii
+}
+
+/// Once `k` exceeds one row in this many, the tree has too little to prune and
+/// scanning every distance is faster.
+const BRUTE_FORCE_SHARE: usize = 16;
+
+/// The most points a leaf of [`PointTree`] holds.
+const LEAF_POINTS: usize = 16;
+
+/// A k-d tree for exact nearest-neighbour searches in the max norm.
+///
+/// Nodes are split at the median position, not at a value, so the depth stays
+/// logarithmic even when many points coincide.
+struct PointTree {
+    /// Reordered so that every node covers a contiguous range.
+    points: Vec<Point>,
+    /// In depth-first order: a node's left child directly follows it.
+    nodes: Vec<Node>,
+}
+
+struct Node {
+    /// Smallest and largest `x` and `y` of the points in the node.
+    x: (f64, f64),
+    y: (f64, f64),
+    /// The points the node covers.
+    start: usize,
+    end: usize,
+    /// Index of the right child, or `None` for a leaf.
+    right: Option<usize>,
+}
+
+impl PointTree {
+    fn new(mut points: Vec<Point>) -> Self {
+        let mut nodes = Vec::new();
+        Self::build(&mut points, 0, &mut nodes);
+        Self { points, nodes }
+    }
+
+    /// Append the subtree over `points`, the first of which has index `start`.
+    fn build(points: &mut [Point], start: usize, nodes: &mut Vec<Node>) {
+        let mut x = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut y = x;
+        for p in points.iter() {
+            x = (x.0.min(p.x), x.1.max(p.x));
+            y = (y.0.min(p.y), y.1.max(p.y));
+        }
+        let node = nodes.len();
+        nodes.push(Node {
+            x,
+            y,
+            start,
+            end: start + points.len(),
+            right: None,
+        });
+        if points.len() <= LEAF_POINTS {
+            return;
+        }
+        let middle = points.len() / 2;
+        if x.1 - x.0 >= y.1 - y.0 {
+            points.select_nth_unstable_by(middle, |a, b| a.x.total_cmp(&b.x));
+        } else {
+            points.select_nth_unstable_by(middle, |a, b| a.y.total_cmp(&b.y));
+        }
+        let (left, right) = points.split_at_mut(middle);
+        Self::build(left, start, nodes);
+        nodes[node].right = Some(nodes.len());
+        Self::build(right, start + middle, nodes);
+    }
+
+    /// Offer `nearest` every point under `node` that can still be among the
+    /// nearest to `points[at]`, which itself is left out.
+    fn search(&self, node: usize, at: usize, nearest: &mut Nearest) {
+        let point = &self.points[at];
+        let Node {
+            start, end, right, ..
+        } = self.nodes[node];
+        let Some(right) = right else {
+            for (other, candidate) in (start..end).zip(&self.points[start..end]) {
+                let distance = point.distance(candidate);
+                if distance < nearest.radius && other != at {
+                    nearest.insert(distance);
+                }
+            }
+            return;
+        };
+        let left = node + 1;
+        let (left_gap, right_gap) = (self.nodes[left].gap(point), self.nodes[right].gap(point));
+        // Nearer half first. Boxes that share an edge can tie; then start with
+        // the half that holds the point.
+        let left_first = if left_gap == right_gap {
+            at < self.nodes[right].start
+        } else {
+            left_gap < right_gap
+        };
+        let halves = if left_first {
+            [(left, left_gap), (right, right_gap)]
+        } else {
+            [(right, right_gap), (left, left_gap)]
+        };
+        for (half, gap) in halves {
+            // A half at exactly the radius cannot make it smaller.
+            if gap < nearest.radius {
+                self.search(half, at, nearest);
+            }
+        }
+    }
+}
+
+impl Node {
+    /// A lower bound on the distance from `point` to any point in the node.
+    /// Rounding keeps the order of differences, so the bound also holds for
+    /// the rounded distances.
+    fn gap(&self, point: &Point) -> f64 {
+        (self.x.0 - point.x)
+            .max(point.x - self.x.1)
+            .max(self.y.0 - point.y)
+            .max(point.y - self.y.1)
+            .max(0.0)
+    }
+}
+
+/// The `k` smallest distances offered so far.
+struct Nearest {
+    k: usize,
+    /// Largest on top, as bits: non-negative floats sort like their bits.
+    distances: BinaryHeap<u64>,
+    /// The `k`-th smallest distance, or infinity until there are `k`.
+    radius: f64,
+}
+
+impl Nearest {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            distances: BinaryHeap::with_capacity(k),
+            radius: f64::INFINITY,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.distances.clear();
+        self.radius = f64::INFINITY;
+    }
+
+    /// Add a distance smaller than `radius`.
+    fn insert(&mut self, distance: f64) {
+        if self.distances.len() < self.k {
+            self.distances.push(distance.to_bits());
+        } else if let Some(mut largest) = self.distances.peek_mut() {
+            *largest = distance.to_bits();
+        }
+        if self.distances.len() == self.k
+            && let Some(&largest) = self.distances.peek()
+        {
+            self.radius = f64::from_bits(largest);
+        }
+    }
 }
 
 impl FeatureNamesOut for MutualInformationSelector {
@@ -722,6 +1039,15 @@ mod tests {
     ) -> MutualInformationSelector {
         mi.fit(x, y).unwrap();
         mi
+    }
+
+    /// Score `(feature, target)` rows directly.
+    fn score_feature(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 {
+        let (x, y): (Vec<f64>, Vec<f64>) = pairs.iter().copied().unzip();
+        let digammas: Vec<f64> = (0..=x.len()).map(|n| digamma(n as f64)).collect();
+        let target = Target::new(&Float64Chunked::from_vec("y".into(), y), task);
+        let feature = Float64Chunked::from_vec("x".into(), x);
+        target.score(&feature, n_neighbors, &digammas)
     }
 
     fn score_of(mi: &MutualInformationSelector, name: &str) -> f64 {
@@ -1486,10 +1812,11 @@ mod tests {
 
         assert!(score(&plain) > 0.5);
         assert_eq!(score(&mixed), score(&plain));
-        assert_eq!(
-            without_singleton_labels(&[(1.0, -0.0), (2.0, 0.0)]).len(),
-            2
-        );
+        let labels = Float64Chunked::from_vec("y".into(), vec![-0.0, 0.0]);
+        assert!(matches!(
+            Target::new(&labels, MITask::Classification),
+            Target::Classes { ids, n_classes: 1 } if ids == [Some(0), Some(0)]
+        ));
     }
 
     #[test]
@@ -1537,5 +1864,83 @@ mod tests {
     #[test]
     fn test_mitask_default_is_classification() {
         assert_eq!(MITask::default(), MITask::Classification);
+    }
+
+    /// The definition of both estimators, computed from every pair of rows.
+    fn score_by_all_pairs(pairs: &[(f64, f64)], task: MITask, n_neighbors: usize) -> f64 {
+        let mut rows = pairs.to_vec();
+        if task == MITask::Classification {
+            rows.retain(|row| pairs.iter().filter(|other| other.1 == row.1).count() >= 2);
+        }
+        let min_rows = if task == MITask::Regression { 3 } else { 2 };
+        let (Some(x_unit), Some(y_unit), true) = (
+            unit_scale(rows.iter().map(|row| row.0)),
+            unit_scale(rows.iter().map(|row| row.1)),
+            rows.len() >= min_rows,
+        ) else {
+            return 0.0;
+        };
+        for row in &mut rows {
+            *row = (x_unit.apply(row.0), y_unit.apply(row.1));
+        }
+        let psi = |count: usize| digamma(count as f64);
+        let count = |i: usize, near: &dyn Fn((f64, f64)) -> bool| {
+            let others = rows.iter().enumerate().filter(|&(j, _)| j != i);
+            others.filter(|&(_, &row)| near(row)).count()
+        };
+        let kth = |mut distances: Vec<f64>| {
+            distances.sort_by(f64::total_cmp);
+            let k = n_neighbors.clamp(1, distances.len());
+            (k, distances[k - 1])
+        };
+        let n = rows.len() as f64;
+        let (mut k_sum, mut size_sum, mut near_sum) = (0.0, 0.0, 0.0);
+        for (i, &(x, y)) in rows.iter().enumerate() {
+            let others = rows.iter().enumerate().filter(|&(j, _)| j != i);
+            if task == MITask::Classification {
+                let same = others.filter(|(_, row)| row.1 == y);
+                let (k, radius) = kth(same.map(|(_, row)| (x - row.0).abs()).collect());
+                let radius = shrink(radius);
+                k_sum += psi(k);
+                size_sum += psi(count(i, &|row| row.1 == y) + 1);
+                near_sum += psi(count(i, &|row| (x - row.0).abs() <= radius) + 1);
+            } else {
+                let distance = |row: &(f64, f64)| (x - row.0).abs().max((y - row.1).abs());
+                let (k, radius) = kth(others.map(|(_, row)| distance(row)).collect());
+                k_sum = psi(k);
+                near_sum += psi(count(i, &|row| (x - row.0).abs() < radius) + 1)
+                    + psi(count(i, &|row| (y - row.1).abs() < radius) + 1);
+            }
+        }
+        let mi = match task {
+            MITask::Classification => psi(rows.len()) + (k_sum - size_sum - near_sum) / n,
+            MITask::Regression => k_sum + psi(rows.len()) - near_sum / n,
+        };
+        mi.max(0.0)
+    }
+
+    proptest::proptest! {
+        /// The sorted searches and the k-d tree are shortcuts, so the scores
+        /// must equal the all-pairs ones bit for bit, with and without ties and
+        /// on both sides of the brute-force fallback.
+        #[test]
+        fn prop_scores_equal_all_pairs_scores(
+            rows in proptest::collection::vec((-1.0..1.0_f64, -1.0..1.0_f64), 1..250),
+            x_steps in proptest::sample::select(vec![1.0, 4.0, 30.0, 1e15]),
+            y_steps in proptest::sample::select(vec![1.0, 4.0, 30.0, 1e15]),
+            n_neighbors in proptest::sample::select(vec![0, 1, 3, 9, 40, 300]),
+        ) {
+            // Few steps give heavy ties, 1e15 practically none.
+            let pairs: Vec<(f64, f64)> = rows
+                .iter()
+                .map(|(x, y)| ((x * x_steps).round(), (y * y_steps).round()))
+                .collect();
+            for task in [MITask::Classification, MITask::Regression] {
+                proptest::prop_assert_eq!(
+                    score_feature(&pairs, task, n_neighbors).to_bits(),
+                    score_by_all_pairs(&pairs, task, n_neighbors).to_bits()
+                );
+            }
+        }
     }
 }
