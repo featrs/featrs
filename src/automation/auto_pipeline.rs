@@ -1296,19 +1296,37 @@ impl FeatureNamesOut for TargetEncoderStep {
     }
 }
 
+/// Rows in the first prefix [`is_constant`] looks at. Each next prefix is
+/// [`PREFIX_GROWTH`] times longer.
+const FIRST_PREFIX_ROWS: usize = 256;
+const PREFIX_GROWTH: usize = 16;
+
 /// A column is constant when it has at most one distinct non-null value.
+///
+/// Counting unique values sorts or hashes the whole column, so growing prefixes
+/// are counted first: once one holds too many values, the column does too.
 fn is_constant(column: &Column) -> Result<bool> {
-    let mut distinct = column.n_unique().map_err(|error| {
-        Error::Computation(format!(
-            "AutoPipeline.fit: failed to count unique values in column '{}': {error}",
-            column.name()
-        ))
-    })?;
-    if column.null_count() > 0 {
-        // `n_unique` counts null as one distinct value.
-        distinct = distinct.saturating_sub(1);
+    // `n_unique` counts null as one distinct value.
+    let allowed = 1 + usize::from(column.null_count() > 0);
+    let within_allowed = |rows: &Column| {
+        rows.n_unique()
+            .map(|distinct| distinct <= allowed)
+            .map_err(|error| {
+                Error::Computation(format!(
+                    "AutoPipeline.fit: failed to count unique values in column '{}': {error}",
+                    column.name()
+                ))
+            })
+    };
+    let mut rows = FIRST_PREFIX_ROWS;
+    // Shorter prefixes only, so a constant column costs little more than before.
+    while rows <= column.len() / PREFIX_GROWTH {
+        if !within_allowed(&column.slice(0, rows))? {
+            return Ok(false);
+        }
+        rows *= PREFIX_GROWTH;
     }
-    Ok(distinct <= 1)
+    within_allowed(column)
 }
 
 fn column_refs(columns: &[String]) -> Vec<&str> {
@@ -1341,6 +1359,38 @@ mod tests {
 
     fn i64_column(name: &str, values: &[i64]) -> Column {
         Column::from(Series::new(name.into(), values))
+    }
+
+    proptest::proptest! {
+        /// Counting prefixes first must agree with counting the whole column,
+        /// also when only one row differs. 4,096 rows is the shortest column
+        /// with a prefix, which then ends at row 256.
+        #[test]
+        fn prop_is_constant_matches_n_unique(
+            fill in proptest::sample::select(vec![0.0, -0.0, f64::NAN, 1.0]),
+            rows in proptest::sample::select(vec![1usize, 4095, 4096, 5000]),
+            edits in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec![0usize, 1, 255, 256, 4094]),
+                    proptest::sample::select(vec![
+                        None, Some(0.0), Some(-0.0), Some(f64::NAN), Some(-f64::NAN), Some(1.0),
+                    ]),
+                ),
+                0..4,
+            ),
+        ) {
+            let mut values = vec![Some(fill); rows];
+            for (row, value) in edits {
+                values[row % rows] = value;
+            }
+            let floats = Series::new("floats".into(), &values);
+            let strings = floats.cast(&DataType::String).unwrap();
+            for column in [Column::from(floats), Column::from(strings)] {
+                let nulls = usize::from(column.null_count() > 0);
+                let expected = column.n_unique().unwrap() - nulls <= 1;
+                proptest::prop_assert_eq!(is_constant(&column).unwrap(), expected);
+            }
+        }
     }
 
     #[test]

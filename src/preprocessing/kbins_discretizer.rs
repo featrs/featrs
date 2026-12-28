@@ -285,6 +285,60 @@ impl KBinsDiscretizer {
         PerColumnOnlineStatistics::new()
     }
 
+    /// The raw edges of a column from its values, or `None` when it has no
+    /// non-null, finite value.
+    fn raw_edges(&self, ca: &Float64Chunked) -> Option<Vec<f64>> {
+        // Chunk by chunk: `ca.iter()` takes about twice as long per value.
+        let finite = || {
+            ca.downcast_iter()
+                .flat_map(|chunk| chunk.non_null_values_iter())
+                .filter(|v| v.is_finite())
+        };
+        // In `total_cmp` order, the order the other strategies sort by, so a
+        // minimum of zero is `-0.0` when the column holds both zeros.
+        let none = (f64::INFINITY, f64::NEG_INFINITY);
+        let (min, max) = finite().fold(none, |(min, max), v| {
+            (
+                if v.total_cmp(&min).is_lt() { v } else { min },
+                if v.total_cmp(&max).is_gt() { v } else { max },
+            )
+        });
+        if (min, max) == none {
+            return None;
+        }
+        // A constant column admits only a single bin. Give it a degenerate
+        // `[min, min]` edge list so every value maps to bin 0, uniformly
+        // across strategies.
+        if min == max {
+            return Some(vec![min, min]);
+        }
+        let collect = || {
+            let mut values = Vec::with_capacity(ca.len() - ca.null_count());
+            finite().for_each(|v| values.push(v));
+            values
+        };
+        let k = self.n_bins;
+        Some(match self.strategy {
+            BinStrategy::Uniform => uniform_edges_between(min, max, k),
+            BinStrategy::Quantile => {
+                let mut values = collect();
+                if values.len() / k < 128 {
+                    // With so few values per bin, a sort is as fast.
+                    values.sort_unstable_by(f64::total_cmp);
+                } else {
+                    let ranks = quantile_ranks(values.len(), k);
+                    place_ranks(&mut values, 0, &ranks);
+                }
+                quantile_edges(&values, k)
+            }
+            BinStrategy::KMeans => {
+                let mut values = collect();
+                values.sort_unstable_by(f64::total_cmp);
+                kmeans_edges(&values, k, 100)
+            }
+        })
+    }
+
     /// The raw edges of a column with at least one finite value, from its
     /// running statistics.
     fn raw_edges_from_stats(&self, col: &OnlineStatistics) -> Result<Vec<f64>> {
@@ -427,7 +481,7 @@ fn bin_index(edges: &[f64], v: f64) -> usize {
     (count.saturating_sub(1)).clamp(0, n_bins - 1)
 }
 
-/// Build equal-width bin edges over sorted `values`.
+/// Build equal-width bin edges over a column's `min` and `max`.
 ///
 /// `edges[i] = min + (max - min) * i / k`. For a constant column
 /// (`min == max`) every edge equals `min`, which yields a single effective
@@ -435,11 +489,6 @@ fn bin_index(edges: &[f64], v: f64) -> usize {
 /// it `min + (max - min) * k / k` can round off `max` (e.g. `min=3.0`,
 /// `max=6.7`, `k=3` yields `6.700000000000001`), breaking the
 /// inclusive-last-bin contract documented on [`BinEdges`].
-fn uniform_edges(sorted: &[f64], k: usize) -> Vec<f64> {
-    uniform_edges_between(sorted[0], sorted[sorted.len() - 1], k)
-}
-
-/// [`uniform_edges`] from the minimum and maximum alone.
 fn uniform_edges_between(min: f64, max: f64, k: usize) -> Vec<f64> {
     let span = max - min;
     let mut edges: Vec<f64> = (0..=k)
@@ -489,7 +538,39 @@ fn exact_uniform_edge(min: f64, max: f64, span: f64, i: f64, k: f64) -> Option<f
     Some(head + (head_err + correction)).filter(|edge| edge.is_finite())
 }
 
-/// Build equal-population bin edges over sorted `values`.
+/// Where the `i / k` quantile of `n` sorted values falls: `rem / k` of the way
+/// from rank `lo` to the next. `(lo, rem)`.
+fn quantile_position(i: usize, n: usize, k: usize) -> (usize, usize) {
+    let pos = (i as u128) * ((n - 1) as u128);
+    ((pos / k as u128) as usize, (pos % k as u128) as usize)
+}
+
+/// Every rank that [`quantile_edges`] reads, ascending. Needs `n > k`, which
+/// puts neighboring quantiles at least one rank apart.
+fn quantile_ranks(n: usize, k: usize) -> Vec<usize> {
+    let mut ranks: Vec<usize> = (0..=k)
+        .flat_map(|i| {
+            let (lo, rem) = quantile_position(i, n, k);
+            [lo, lo + usize::from(rem > 0)]
+        })
+        .collect();
+    ranks.dedup();
+    ranks
+}
+
+/// Reorder `values` so that each of the ascending `ranks` holds what a full
+/// sort would put there. `values[0]` has rank `base`.
+fn place_ranks(values: &mut [f64], base: usize, ranks: &[usize]) {
+    let Some(&rank) = ranks.get(ranks.len() / 2) else {
+        return;
+    };
+    let (below, _, above) = values.select_nth_unstable_by(rank - base, f64::total_cmp);
+    place_ranks(below, base, &ranks[..ranks.len() / 2]);
+    place_ranks(above, rank + 1, &ranks[ranks.len() / 2 + 1..]);
+}
+
+/// Build equal-population bin edges over `values` in which every rank of
+/// [`quantile_ranks`] is in its sorted place.
 ///
 /// `edges[i]` is the `i / k` quantile, interpolated between the two nearest
 /// elements. The position is computed in integer arithmetic
@@ -502,9 +583,7 @@ fn quantile_edges(sorted: &[f64], k: usize) -> Vec<f64> {
     let n = sorted.len();
     (0..=k)
         .map(|i| {
-            let pos = (i as u128) * ((n - 1) as u128);
-            let lo = (pos / k as u128) as usize;
-            let rem = (pos % k as u128) as usize;
+            let (lo, rem) = quantile_position(i, n, k);
             if rem == 0 {
                 sorted[lo]
             } else {
@@ -663,17 +742,14 @@ impl NearestCenter {
 /// If the data has fewer distinct values than `k` requested centers, one bin
 /// per distinct value is produced, so the iteration only runs with fewer
 /// centers than values and allocates nothing larger than `values`.
-/// Convergence is bounded by `max_iter` iterations, each `O(n log k)` (see
-/// [`NearestCenter`]); centers that collapse together (possible when values
+/// Convergence is bounded by `max_iter` iterations, each `O(n + k log n)` in
+/// [`lloyd_ranges`] or, when that does not apply, `O(n log k)` in
+/// [`lloyd_scan`]; centers that collapse together (possible when values
 /// are tightly clustered) are merged via deduplication of the final sorted
 /// centers, so the effective number of bins may be less than `k`.
 fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
-    let mut distinct: Vec<f64> = Vec::new();
-    for &v in values {
-        if distinct.last().is_none_or(|&l| l != v) {
-            distinct.push(v);
-        }
-    }
+    let mut distinct = values.to_vec();
+    distinct.dedup();
     let nd = distinct.len();
 
     // Fewer distinct training values than requested centers: one bin per
@@ -684,10 +760,74 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
 
     // Seed centers at evenly spaced ranks within the distinct values. The rank
     // is computed in `u128` so `i * (nd - 1)` cannot overflow.
-    let mut centers: Vec<f64> = (0..k)
+    let seeds: Vec<f64> = (0..k)
         .map(|i| distinct[((i as u128 * (nd - 1) as u128) / (k - 1) as u128) as usize])
         .collect();
+    drop(distinct);
 
+    let mut centers = lloyd_ranges(values, &seeds, max_iter)
+        .unwrap_or_else(|| lloyd_scan(values, seeds, max_iter));
+    centers.sort_by(|a, b| a.total_cmp(b));
+    centers.dedup();
+    edges_from_centers(values, &centers)
+}
+
+/// Lloyd iterations that keep each cluster as one range of the sorted
+/// `values`, with the same centers, bit for bit, as [`lloyd_scan`].
+///
+/// While the centers ascend, each further from the next than the rounding of
+/// any distance, the values nearest to center `c` or a lower one are a prefix
+/// of `values`, and comparing `c` with its upper neighbor finds the end of it.
+/// `None` when the centers come closer than that or something overflows.
+fn lloyd_ranges(values: &[f64], seeds: &[f64], max_iter: usize) -> Option<Vec<f64>> {
+    let (min, max) = (values[0], values[values.len() - 1]);
+    let mut centers = seeds.to_vec();
+    // Cluster `c` is `values[ends[c - 1]..ends[c]]`.
+    let mut ends: Vec<usize> = Vec::new();
+    for _ in 0..max_iter {
+        // No distance exceeds `reach`, so each rounds by at most `EPSILON / 2`
+        // of it. A rounded mean can lie just outside `min..=max`.
+        let reach = max.max(centers[centers.len() - 1]) - min.min(centers[0]);
+        let gap = 4.0 * f64::EPSILON * reach;
+        if !reach.is_finite() || !centers.windows(2).all(|c| c[1] - c[0] > gap) {
+            return None;
+        }
+
+        let mut next = Vec::with_capacity(centers.len());
+        let mut start = 0;
+        for c in centers.windows(2) {
+            // A tie goes to the lower center.
+            start += values[start..].partition_point(|v| (v - c[0]).abs() <= (v - c[1]).abs());
+            next.push(start);
+        }
+        next.push(values.len());
+        if next == ends {
+            break;
+        }
+        ends = next;
+
+        let mut start = 0;
+        for (center, &end) in centers.iter_mut().zip(&ends) {
+            let cluster = &values[start..end];
+            start = end;
+            // An empty cluster keeps its center.
+            if cluster.is_empty() {
+                continue;
+            }
+            // From the first value up, as `update_centers` adds them. Taking
+            // the difference of two prefix sums would round differently.
+            *center = cluster.iter().fold(0.0, |sum, v| sum + v) / cluster.len() as f64;
+            if !center.is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(centers)
+}
+
+/// Lloyd iterations that look up the nearest center of every value. Correct
+/// for any finite centers, in any order.
+fn lloyd_scan(values: &[f64], mut centers: Vec<f64>, max_iter: usize) -> Vec<f64> {
     let mut assignment: Vec<usize> = Vec::new();
     for iter in 0..max_iter {
         let nearest = NearestCenter::new(&centers);
@@ -702,16 +842,7 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
         }
         update_centers(values, &assignment, &mut centers);
     }
-
-    let mut sorted = centers.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let mut final_centers: Vec<f64> = Vec::new();
-    for &c in &sorted {
-        if final_centers.last().is_none_or(|&l| l != c) {
-            final_centers.push(c);
-        }
-    }
-    edges_from_centers(values, &final_centers)
+    centers
 }
 
 /// Move each non-empty cluster's center to the mean of its values; an empty
@@ -779,27 +910,12 @@ impl Fit<DataFrame> for KBinsDiscretizer {
 
         for name in &cols {
             let ca = f64_column(&x, name, "KBinsDiscretizer", "fit")?;
-            let mut vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
-            if vals.is_empty() {
-                return Err(Error::Computation(format!(
+            let raw = self.raw_edges(ca).ok_or_else(|| {
+                Error::Computation(format!(
                     "KBinsDiscretizer.fit: column '{name}' has no non-null, finite values. \
                      Cannot discretize an all-null or all-NaN column. Impute first or drop the column."
-                )));
-            }
-            vals.sort_by(|a, b| a.total_cmp(b));
-
-            // A constant column admits only a single bin. Give it a
-            // degenerate `[min, min]` edge list so every value maps to bin 0,
-            // uniformly across strategies.
-            let raw = if vals.first() == vals.last() {
-                vec![vals[0], vals[0]]
-            } else {
-                match self.strategy {
-                    BinStrategy::Uniform => uniform_edges(&vals, self.n_bins),
-                    BinStrategy::Quantile => quantile_edges(&vals, self.n_bins),
-                    BinStrategy::KMeans => kmeans_edges(&vals, self.n_bins, 100),
-                }
-            };
+                ))
+            })?;
             bins.push(self.finish_edges(name, &raw, "KBinsDiscretizer.fit")?);
         }
 
@@ -1603,7 +1719,7 @@ mod tests {
             vals[k] = 6.7; // observed maximum, pinned explicitly
             vals.sort_by(|a, b| a.total_cmp(b));
 
-            let edges = uniform_edges(&vals, k);
+            let edges = uniform_edges_between(vals[0], vals[vals.len() - 1], k);
             assert_eq!(edges[0], vals[0]);
             assert_eq!(edges[k], vals[k]); // final edge == observed max exactly
 
@@ -2051,6 +2167,88 @@ mod tests {
                 bits(&reference),
                 "k = {k}, values = {values:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_kmeans_ranges_match_the_scan() {
+        let mut rng = SplitMix(0xFA57);
+        let bits = |e: &[f64]| e.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for round in 0..200 {
+            let k = 2 + rng.below(12);
+            let n = k + 1 + rng.below(500);
+            // Uniform, skewed, heavily tied, and far from zero, where sums round most.
+            let mut values: Vec<f64> = (0..n)
+                .map(|_| rng.below(1 << 30) as f64 / f64::from(1 << 30))
+                .map(|u| match round % 4 {
+                    0 => u - 0.5,
+                    1 => (8.0 * u).exp(),
+                    2 => (40.0 * u).floor() * 0.1,
+                    _ => 1e9 + u,
+                })
+                .collect();
+            values.sort_by(f64::total_cmp);
+            // Evenly spaced seeds, so that some clusters start empty.
+            let (min, max) = (values[0], values[n - 1]);
+            let seeds: Vec<f64> = (0..k)
+                .map(|i| min + (max - min) * i as f64 / (k - 1) as f64)
+                .collect();
+            let ranges = lloyd_ranges(&values, &seeds, 100).expect("well separated centers");
+            assert_eq!(bits(&ranges), bits(&lloyd_scan(&values, seeds, 100)));
+        }
+    }
+
+    #[test]
+    fn test_kmeans_ranges_refuse_centers_that_rounding_can_tie() {
+        // From 1e20, centers 1 and 2 are equally far, so a value beyond both
+        // goes to the lower one and the clusters are not the ranges around it.
+        assert_eq!(lloyd_ranges(&[1.0, 2.0, 1e20], &[1.0, 2.0], 100), None);
+        // Out of order, a distance that overflows, and a sum that does.
+        assert_eq!(lloyd_ranges(&[1.0, 2.0, 3.0], &[3.0, 1.0], 100), None);
+        let max = f64::MAX;
+        assert_eq!(lloyd_ranges(&[-max, 0.0, max], &[-max, max], 100), None);
+        // One iteration, so that no later one can notice the overflowed mean.
+        assert_eq!(lloyd_ranges(&[0.0, max, max], &[0.0, max], 1), None);
+    }
+
+    #[test]
+    fn test_uniform_outer_edges_order_signed_zeros() {
+        for values in [[0.0, -0.0, 1.0], [-1.0, -0.0, 0.0]] {
+            let mut kb = KBinsDiscretizer::new().n_bins(2);
+            kb.fit(make_df(&values)).unwrap();
+            let edges = &kb.bin_edges.as_ref().unwrap()[0].edges;
+            let mut sorted = values;
+            sorted.sort_by(f64::total_cmp);
+            assert_eq!(edges[0].to_bits(), sorted[0].to_bits());
+            assert_eq!(edges[2].to_bits(), sorted[2].to_bits());
+        }
+    }
+
+    #[test]
+    fn test_fit_matches_edges_of_the_sorted_values() {
+        let mut rng = SplitMix(0x50F7);
+        for round in 0..300 {
+            // The larger sizes select ranks, the smaller ones sort.
+            let n = [3, 50, 700, 4000][round % 4];
+            let k = 2 + rng.below(9);
+            let mut values: Vec<f64> = (0..n).map(|_| rng.value()).collect();
+            let df = make_df(&values);
+            values.sort_by(f64::total_cmp);
+            let (min, max) = (values[0], values[n - 1]);
+            if min == max {
+                continue;
+            }
+            for (strategy, raw) in [
+                (BinStrategy::Uniform, uniform_edges_between(min, max, k)),
+                (BinStrategy::Quantile, quantile_edges(&values, k)),
+            ] {
+                let mut kb = KBinsDiscretizer::new().n_bins(k).strategy(strategy);
+                let want = kb.finish_edges("x", &raw, "test").unwrap().edges;
+                kb.fit(df.clone()).unwrap();
+                let got = &kb.bin_edges.as_ref().unwrap()[0].edges;
+                let bits = |e: &[f64]| e.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(got), bits(&want), "{strategy:?} n = {n} k = {k}");
+            }
         }
     }
 

@@ -290,9 +290,10 @@ after the GIL is released: concurrent `transform` calls on one fitted
 transformer run in parallel, and `fit` always works on a fresh native object.
 
 featrs's own parallelism runs on the Polars thread pool; set
-`POLARS_MAX_THREADS` before importing featrs to bound it. `Normalizer` and
-`FeatureHasher` transform rows in parallel (the bindings build the crate with
-its `parallel` feature).
+`POLARS_MAX_THREADS` before importing featrs to bound it. The bindings build
+the crate with its `parallel` feature, so heavy fits and transforms, such as
+the text vectorizers, feature selection and `PowerTransformer`, use several
+threads on large input. The output does not depend on the number of threads.
 
 Free-threaded CPython builds (3.13t/3.14t) are not supported yet: the wheels
 use the stable ABI, which free-threaded builds do not provide.

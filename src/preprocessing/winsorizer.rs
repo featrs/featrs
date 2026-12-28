@@ -8,10 +8,12 @@
 //! (one-sided capping at each tail).
 
 use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{
+    copy_sort_keys, has_finite_value, interpolate_ranks, map_columns, replace_f64_column,
+    require_f64_columns,
+};
 use polars::prelude::*;
 
-use crate::preprocessing::scaler::quantile_sorted;
 #[cfg(feature = "quantiles")]
 use crate::streaming::online_stats::PerColumnOnlineStatistics;
 #[cfg(feature = "quantiles")]
@@ -64,6 +66,9 @@ struct WinsorParam {
 /// must be finite and satisfy `0.0 <= lower < upper <= 1.0`; anything else
 /// returns [`Error::InvalidInput`]. (The builder stores the values as given —
 /// it returns `Self` and cannot signal an error at configuration time.)
+///
+/// With the `parallel` cargo feature, `fit` spreads the columns of a large
+/// frame over the rayon thread pool. The result is identical.
 ///
 /// # Example
 ///
@@ -171,6 +176,27 @@ impl Default for Winsorizer {
     }
 }
 
+/// The ascending quantiles `qs` of the nonempty values with the given sort
+/// keys, linearly interpolated.
+///
+/// An index that is an integer up to rounding error (`0.29 * 100` is
+/// `28.999999999999996`) returns that data point exactly instead of
+/// interpolating a hair away from it. The tolerance is relative, so a tiny
+/// positive index still interpolates.
+fn quantiles_of_keys<const N: usize>(keys: &mut [i64], qs: [f64; N]) -> [f64; N] {
+    let last = (keys.len() - 1) as f64;
+    let indexes = qs.map(|q| {
+        let index = q * last;
+        let nearest = index.round();
+        if (index - nearest).abs() <= 8.0 * f64::EPSILON * index {
+            nearest
+        } else {
+            index
+        }
+    });
+    interpolate_ranks(keys, indexes)
+}
+
 impl Fit<DataFrame> for Winsorizer {
     type Output = ();
 
@@ -208,7 +234,8 @@ impl Fit<DataFrame> for Winsorizer {
             ));
         }
 
-        let mut limits = Vec::with_capacity(col_names.len());
+        // Every error comes from this loop, before any column is copied.
+        let mut columns = Vec::with_capacity(col_names.len());
 
         for name in &col_names {
             let s = x.column(name.as_str()).map_err(|e| {
@@ -220,11 +247,7 @@ impl Fit<DataFrame> for Winsorizer {
                     s.dtype()
                 ))
             })?;
-            // Non-null, finite values only: NaN and ±Inf must not poison the
-            // learned percentiles (NaN-checked aggregation, cf. issue #35).
-            let mut vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
-
-            if vals.is_empty() {
+            if !has_finite_value(ca) {
                 return Err(Error::Computation(format!(
                     "Winsorizer: column '{name}' has no non-null, finite values. \
                      Cannot learn quantiles from an all-null or all-NaN column. \
@@ -232,17 +255,20 @@ impl Fit<DataFrame> for Winsorizer {
                 )));
             }
 
-            vals.sort_by(|a, b| a.total_cmp(b));
+            columns.push(ca);
+        }
 
-            let lo = quantile_sorted(&vals, lower);
-            let hi = quantile_sorted(&vals, upper);
-
-            limits.push(WinsorParam {
-                name: name.clone(),
+        let limits = map_columns(&columns, |ca, keys| {
+            // Non-null, finite values only: NaN and ±Inf must not poison the
+            // learned percentiles (NaN-checked aggregation, cf. issue #35).
+            copy_sort_keys(ca, f64::is_finite, keys);
+            let [lo, hi] = quantiles_of_keys(keys, [lower, upper]);
+            Ok(WinsorParam {
+                name: ca.name().to_string(),
                 lo,
                 hi,
-            });
-        }
+            })
+        })?;
 
         self.limits = Some(limits);
         self.fitted = true;
@@ -388,7 +414,55 @@ impl FeatureNamesOut for Winsorizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preprocessing::scaler::quantile_sorted;
     use approx::assert_relative_eq;
+
+    proptest::proptest! {
+        /// The bounds are the quantiles of the sorted finite values, bit for
+        /// bit. The few distinct values bring ties and mixed zeros.
+        #[test]
+        fn prop_bounds_match_a_full_sort(
+            picks in proptest::collection::vec((0usize..16, -1e3f64..1e3), 1..120),
+            quantiles in proptest::sample::select(
+                vec![(0.0, 1.0), (0.05, 0.95), (0.29, 0.3), (0.5, 0.99), (1e-9, 0.25)],
+            ),
+        ) {
+            let special = [f64::NAN, f64::INFINITY, -0.0, 0.0, 1.0, f64::MAX, f64::MIN];
+            let cells = picks.iter().map(|&(i, v)| match i {
+                0 => None,
+                i => Some(special.get(i - 1).copied().unwrap_or(v)),
+            });
+            let cells: Vec<Option<f64>> = cells.collect();
+            let finite = cells.iter().flatten().copied().filter(|v| v.is_finite());
+            let mut sorted: Vec<f64> = finite.collect();
+            sorted.sort_by(f64::total_cmp);
+            let (lower, upper) = quantiles;
+
+            let mut w = Winsorizer::new().quantiles(lower, upper);
+            let fitted = w.fit(df!("x" => cells).unwrap());
+            proptest::prop_assert_eq!(fitted.is_err(), sorted.is_empty());
+            if let Some([bounds]) = w.limits.as_deref() {
+                let found = [bounds.lo, bounds.hi].map(f64::to_bits);
+                let expected = [lower, upper].map(|q| quantile_sorted(&sorted, q).to_bits());
+                proptest::prop_assert_eq!(found, expected);
+            }
+        }
+    }
+
+    /// The columns are looked up and checked in order, so the error names the
+    /// first one with a problem.
+    #[test]
+    fn test_fit_reports_the_first_bad_column() {
+        let df = df!("good" => [1.0, 2.0], "bad" => [f64::NAN, f64::INFINITY]).unwrap();
+        for (columns, message) in [
+            (["good", "bad", "gone"], "column 'bad' has no non-null"),
+            (["good", "gone", "bad"], "column 'gone' not found"),
+        ] {
+            let error = Winsorizer::new().columns(&columns).fit(df.clone());
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
 
     fn df_with(values: &[f64]) -> DataFrame {
         let a = Column::from(Series::new("a".into(), values));

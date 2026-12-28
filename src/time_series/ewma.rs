@@ -11,6 +11,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 use std::collections::HashSet;
 
@@ -474,7 +475,7 @@ impl Transform<DataFrame> for ExponentiallyWeightedMovingAverage {
                 )));
             }
         }
-        let mut out = x.clone();
+        let mut out = ColumnMap::new(x.clone());
 
         for col in &self.columns {
             let s = x
@@ -499,7 +500,7 @@ impl Transform<DataFrame> for ExponentiallyWeightedMovingAverage {
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 

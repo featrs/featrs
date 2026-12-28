@@ -16,6 +16,7 @@ pub mod rolling;
 mod statistics;
 
 use crate::traits::{Error, Result};
+use crate::util::ColumnMap;
 use polars::prelude::{DataFrame, Float64Chunked, IntoSeries, Series};
 use std::collections::HashSet;
 
@@ -108,8 +109,8 @@ fn column_collision(who: &str, phase: &str, generated: &str) -> Error {
 }
 
 /// Reject a generated column that `out` already has, before
-/// `DataFrame::with_column` would replace it.
-pub(crate) fn ensure_new_column(out: &DataFrame, generated: &str, who: &str) -> Result<()> {
+/// `ColumnMap::with_column` would replace it.
+pub(crate) fn ensure_new_column(out: &ColumnMap, generated: &str, who: &str) -> Result<()> {
     if out.column(generated).is_ok() {
         return Err(column_collision(who, "transform", generated));
     }
