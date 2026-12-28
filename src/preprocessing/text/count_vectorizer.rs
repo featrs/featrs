@@ -396,10 +396,10 @@ fn for_each_term(
     Ok(())
 }
 
-impl Fit<DataFrame> for CountVectorizer {
-    type Output = ();
-
-    fn fit(&mut self, x: DataFrame) -> Result<()> {
+impl CountVectorizer {
+    /// Learn the vocabulary of `x`, and return the number of documents each
+    /// term occurs in, in vocabulary-index order.
+    pub(super) fn learn(&mut self, x: &DataFrame) -> Result<Vec<u64>> {
         // Reset state first so a failed re-fit cannot leave stale state.
         self.reset();
 
@@ -411,7 +411,7 @@ impl Fit<DataFrame> for CountVectorizer {
             max_df: self.max_df,
             max_features: self.max_features,
         }
-        .documents(&x)?;
+        .documents(x)?;
         let (lo, hi) = self.ngram_range;
         let regex = compile_tokenizer(&self.tokenizer)?;
         let stop_words: HashSet<&str> = self
@@ -450,7 +450,7 @@ impl Fit<DataFrame> for CountVectorizer {
             }
         }
 
-        let mut kept: Vec<(String, u64)> = stats
+        let mut kept: Vec<(String, (u64, u64))> = stats
             .into_iter()
             .filter(|(_, (doc_freq, _))| {
                 // Divide rather than multiply: `df / n_docs` is correctly
@@ -458,43 +458,37 @@ impl Fit<DataFrame> for CountVectorizer {
                 // compares equal, where `max_df * n_docs` can round below it.
                 *doc_freq >= self.min_df as u64 && *doc_freq as f64 / n_docs <= self.max_df
             })
-            .map(|(term, (_, total_freq))| (term, total_freq))
             .collect();
         // Deterministic ranking: most frequent first, alphabetically on ties.
-        kept.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        kept.sort_by(|(a, (_, a_total)), (b, (_, b_total))| {
+            b_total.cmp(a_total).then_with(|| a.cmp(b))
+        });
         if let Some(max) = self.max_features {
             kept.truncate(max);
         }
 
         let mut vocabulary = HashMap::with_capacity(kept.len());
-        for (idx, (term, _)) in kept.into_iter().enumerate() {
+        let mut document_frequencies = Vec::with_capacity(kept.len());
+        for (idx, (term, (doc_freq, _))) in kept.into_iter().enumerate() {
             vocabulary.insert(term.clone(), idx as u32);
             self.terms.push(term);
+            document_frequencies.push(doc_freq);
         }
         self.vocabulary = Some(vocabulary);
         self.fitted = true;
-        Ok(())
+        Ok(document_frequencies)
     }
-}
 
-impl Transform<DataFrame> for CountVectorizer {
-    type Output = DataFrame;
-
-    /// Count the fitted vocabulary's terms per document.
-    ///
-    /// Returns a frame of `Float64` counts (one column per term, one row per
-    /// document). When the vocabulary is empty the result has no columns but
-    /// still one row per document.
-    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+    /// Check `x` as `transform` does and prepare to read its documents.
+    /// `None` means the learned vocabulary is empty.
+    pub(super) fn term_reader<'a>(&'a self, x: &'a DataFrame) -> Result<Option<TermReader<'a>>> {
         let state = self.vocabulary.as_ref().zip(self.column.as_ref());
         let (vocabulary, column) =
             fitted_state(self.fitted, state, "CountVectorizer", "transform")?;
-        let ca = text_column(&x, column, "CountVectorizer", "transform")?;
+        let ca = text_column(x, column, "CountVectorizer", "transform")?;
 
         if vocabulary.is_empty() {
-            // Keep one (empty) row per document so the output stays
-            // row-aligned with the input.
-            return Ok(DataFrame::empty_with_height(x.height()));
+            return Ok(None);
         }
 
         let regex = compile_tokenizer(&self.tokenizer)?;
@@ -506,10 +500,9 @@ impl Transform<DataFrame> for CountVectorizer {
             .map(String::as_str)
             .collect();
 
-        let n_rows = x.height();
         check_output_cells(
             "CountVectorizer",
-            n_rows,
+            x.height(),
             self.terms.len(),
             self.max_output_cells,
         )?;
@@ -525,23 +518,76 @@ impl Transform<DataFrame> for CountVectorizer {
                 lengths.insert(term.matches(' ').count() + 1);
             }
         }
+        Ok(Some(TermReader {
+            documents: ca,
+            vectorizer: self,
+            vocabulary,
+            regex,
+            stop_words,
+            lengths,
+        }))
+    }
+}
+
+/// The documents of a frame, read as the indices of their learned terms.
+pub(super) struct TermReader<'a> {
+    pub(super) documents: &'a StringChunked,
+    vectorizer: &'a CountVectorizer,
+    vocabulary: &'a HashMap<String, u32>,
+    regex: Option<Regex>,
+    stop_words: HashSet<&'a str>,
+    /// The n-gram lengths that occur in the vocabulary.
+    lengths: BTreeSet<usize>,
+}
+
+impl TermReader<'_> {
+    /// Call `f` with the vocabulary index of every learned term in `document`,
+    /// once per occurrence.
+    pub(super) fn for_each_index(&self, document: &str, mut f: impl FnMut(usize)) -> Result<()> {
+        for_each_term(
+            &normalize_case(document, self.vectorizer.lowercase),
+            self.regex.as_ref(),
+            &self.stop_words,
+            self.vectorizer.ngram_range.1,
+            self.lengths.iter().copied(),
+            self.vectorizer.max_ngram_work,
+            |term| {
+                if let Some(idx) = self.vocabulary.get(term) {
+                    f(*idx as usize);
+                }
+            },
+        )
+    }
+}
+
+impl Fit<DataFrame> for CountVectorizer {
+    type Output = ();
+
+    fn fit(&mut self, x: DataFrame) -> Result<()> {
+        self.learn(&x).map(drop)
+    }
+}
+
+impl Transform<DataFrame> for CountVectorizer {
+    type Output = DataFrame;
+
+    /// Count the fitted vocabulary's terms per document.
+    ///
+    /// Returns a frame of `Float64` counts (one column per term, one row per
+    /// document). When the vocabulary is empty the result has no columns but
+    /// still one row per document.
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        let n_rows = x.height();
+        let Some(reader) = self.term_reader(&x)? else {
+            // Keep one (empty) row per document so the output stays
+            // row-aligned with the input.
+            return Ok(DataFrame::empty_with_height(n_rows));
+        };
+
         let mut counts = vec![vec![0.0f64; n_rows]; self.terms.len()];
-        for (row, doc) in ca.iter().enumerate() {
+        for (row, doc) in reader.documents.iter().enumerate() {
             let Some(doc) = doc else { continue };
-            let text = normalize_case(doc, self.lowercase);
-            for_each_term(
-                &text,
-                regex.as_ref(),
-                &stop_words,
-                hi,
-                lengths.iter().copied(),
-                self.max_ngram_work,
-                |term| {
-                    if let Some(idx) = vocabulary.get(term) {
-                        counts[*idx as usize][row] += 1.0;
-                    }
-                },
-            )?;
+            reader.for_each_index(doc, |idx| counts[idx][row] += 1.0)?;
         }
 
         count_frame(&self.terms, &counts, n_rows)
