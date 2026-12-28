@@ -374,7 +374,8 @@ fn f_from_labels(name: &str, ca: &Float64Chunked, y_vals: &[Option<f64>]) -> Res
         .collect();
     if observed.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "FClassif: column '{name}' has no finite values. Impute or drop it first."
+            "FClassif: column '{name}' has no finite values on rows with a target. \
+             Impute or drop it first."
         )));
     }
 
