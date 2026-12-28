@@ -14,7 +14,9 @@
 
 use crate::traits::FeatureNamesOut;
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, literal_column};
+use crate::traits::lazy::{
+    LazyColumn, Magnitudes, collect_fit_frame, literal_column, replace_lazy_columns,
+};
 use crate::traits::output_names::identity_names;
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::{Error, Fit, Result, Transform};
@@ -181,6 +183,11 @@ impl TransformLazy for Binarizer {
     /// Returns `Error::NotFitted` if called before fitting, and
     /// `Error::InvalidInput` if the schema has no `Float64` column.
     fn transform_lazy(&self, x: LazyFrame) -> Result<LazyFrame> {
+        let mut bounds = Magnitudes::of(&x);
+        self.transform_lazy_bounded(x, &mut bounds)
+    }
+
+    fn transform_lazy_bounded(&self, x: LazyFrame, bounds: &mut Magnitudes) -> Result<LazyFrame> {
         if !self.fitted {
             return Err(Error::NotFitted(
                 "Binarizer has not been fitted. \
@@ -213,6 +220,7 @@ impl TransformLazy for Binarizer {
         }
 
         let threshold = self.threshold;
+        let mut columns = Vec::with_capacity(col_names.len());
         for name in &col_names {
             let value = literal_column(name);
             let binarized = when(value.clone().is_null())
@@ -226,9 +234,13 @@ impl TransformLazy for Binarizer {
                 )
                 .cast(DataType::Float64)
                 .alias(name.as_str());
-            out = out.with_column(binarized);
+            columns.push(LazyColumn {
+                expr: binarized,
+                can_fail: false,
+            });
+            bounds.set(name, 1.0);
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, columns, bounds))
     }
 }
 

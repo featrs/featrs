@@ -13,7 +13,10 @@ use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
 use crate::traits::inverse::{HasInverse, InverseTransform};
 #[cfg(feature = "lazy")]
-use crate::traits::lazy::{collect_fit_frame, literal_column, require_lazy_f64_columns};
+use crate::traits::lazy::{
+    LazyColumn, Magnitudes, collect_fit_frame, literal_column, replace_lazy_columns,
+    require_lazy_f64_columns,
+};
 use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
 use crate::traits::schema::{RequiresSchema, SchemaSpec};
 use crate::traits::streaming::FitPartial;
@@ -351,10 +354,12 @@ impl FitLazy for StandardScaler {
 fn finite_map(
     name: &str,
     who: &'static str,
+    bounds: &mut Magnitudes,
     f: impl Fn(f64) -> f64 + Copy + Send + Sync + 'static,
-) -> Expr {
+) -> LazyColumn {
+    let can_fail = bounds.apply_monotonic(name, f);
     let owned = name.to_owned();
-    literal_column(name).map(
+    let mapped = literal_column(name).map(
         move |c: Column| {
             let ca = c.f64()?;
             let mapped = ca.apply_values(f);
@@ -363,7 +368,11 @@ fn finite_map(
             Ok(mapped.into_column())
         },
         |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
-    )
+    );
+    LazyColumn {
+        expr: mapped.alias(name),
+        can_fail,
+    }
 }
 
 #[cfg(feature = "lazy")]
@@ -380,6 +389,11 @@ impl TransformLazy for StandardScaler {
     /// Returns `Error::NotFitted` if called before fitting, and
     /// `Error::InvalidInput` if a fitted column is missing or is not `Float64`.
     fn transform_lazy(&self, x: LazyFrame) -> Result<LazyFrame> {
+        let mut bounds = Magnitudes::of(&x);
+        self.transform_lazy_bounded(x, &mut bounds)
+    }
+
+    fn transform_lazy_bounded(&self, x: LazyFrame, bounds: &mut Magnitudes) -> Result<LazyFrame> {
         let params = match &self.params {
             Some(params) if self.fitted => params,
             _ => {
@@ -396,12 +410,14 @@ impl TransformLazy for StandardScaler {
             params.iter().map(|p| p.name.as_str()),
             "StandardScaler",
         )?;
+        let mut columns = Vec::with_capacity(params.len());
         for p in params {
             let (mean, std) = (p.mean, p.std);
-            let scaled = finite_map(&p.name, "StandardScaler", move |v| (v - mean) / std);
-            out = out.with_column(scaled.alias(p.name.as_str()));
+            columns.push(finite_map(&p.name, "StandardScaler", bounds, move |v| {
+                (v - mean) / std
+            }));
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, columns, bounds))
     }
 }
 
@@ -894,6 +910,11 @@ impl TransformLazy for MinMaxScaler {
     /// Returns `Error::NotFitted` if called before fitting, and
     /// `Error::InvalidInput` if a fitted column is missing or is not `Float64`.
     fn transform_lazy(&self, x: LazyFrame) -> Result<LazyFrame> {
+        let mut bounds = Magnitudes::of(&x);
+        self.transform_lazy_bounded(x, &mut bounds)
+    }
+
+    fn transform_lazy_bounded(&self, x: LazyFrame, bounds: &mut Magnitudes) -> Result<LazyFrame> {
         let params = match &self.params {
             Some(params) if self.fitted => params,
             _ => {
@@ -910,16 +931,17 @@ impl TransformLazy for MinMaxScaler {
             params.iter().map(|p| p.name.as_str()),
             "MinMaxScaler",
         )?;
+        let mut columns = Vec::with_capacity(params.len());
         for p in params {
             let (min, span) = (p.min, p.span());
-            let scaled = with_lerp!(p.to_range(), lerp => finite_map(
+            columns.push(with_lerp!(p.to_range(), lerp => finite_map(
                 &p.name,
                 "MinMaxScaler",
+                bounds,
                 move |v| lerp((v - min) / span),
-            ));
-            out = out.with_column(scaled.alias(p.name.as_str()));
+            )));
         }
-        Ok(out)
+        Ok(replace_lazy_columns(out, columns, bounds))
     }
 }
 

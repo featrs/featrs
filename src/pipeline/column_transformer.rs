@@ -107,6 +107,15 @@ impl ColumnTransformer {
             fitted_remainder: None,
         }
     }
+
+    /// Cache the schema on `x` before selecting every group from it. Without
+    /// it, each `select` rebuilds a name lookup over all columns. A schema
+    /// costs about two of those lookups, so it is built only for more groups.
+    fn cache_schema(&self, x: &DataFrame) {
+        if self.transformers.len() > 2 {
+            x.schema();
+        }
+    }
 }
 
 /// Name the failing child and phase while keeping the child's error variant,
@@ -177,6 +186,7 @@ impl Fit<DataFrame> for ColumnTransformer {
                 .collect(),
         };
 
+        self.cache_schema(&x);
         for (t_name, transformer, columns) in &mut self.transformers {
             let subset = select_group(&x, t_name, columns)?;
             transformer
@@ -199,6 +209,7 @@ impl ColumnTransformer {
             )
         })?;
         ensure_non_empty_rows(&x, "ColumnTransformer.transform")?;
+        self.cache_schema(&x);
         // Each part carries the label used in collision errors.
         let mut parts: Vec<(String, DataFrame)> = Vec::new();
 
