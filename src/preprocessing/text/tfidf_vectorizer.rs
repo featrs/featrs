@@ -11,7 +11,7 @@ use crate::preprocessing::text::count_vectorizer::{CountVectorizer, TermReader, 
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::fitted_state;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
+use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS};
 use polars::prelude::*;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -108,8 +108,8 @@ pub enum NormMethod {
 ///
 /// The output is dense, so `transform` rejects one larger than
 /// [`max_output_cells`](Self::max_output_cells) with [`Error::InvalidInput`]
-/// before allocating it. `fit` builds no matrix, but applies the same limit to
-/// its training frame.
+/// before allocating it. `fit` builds no dense matrix, so you can fit on the
+/// entire corpus and transform it in smaller batches.
 /// Candidate enumeration is also bounded by [`max_ngram_work`](Self::max_ngram_work).
 ///
 /// With the `parallel` feature, `transform` weighs the documents and fills the
@@ -268,13 +268,13 @@ impl TFIDFVectorizer {
         self
     }
 
-    /// The largest matrix, in rows times vocabulary terms, that `fit` or
-    /// `transform` will accept (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    /// The largest dense output, in rows times vocabulary terms, that
+    /// `transform` will allocate (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
     ///
-    /// A larger one is rejected with [`Error::InvalidInput`] before `transform`
-    /// allocates it. Raise the budget when the memory is available, or cap the
-    /// vocabulary with `max_features`. The budget does not change what `fit`
-    /// learns, so setting it keeps a fitted vocabulary.
+    /// A larger output is rejected with [`Error::InvalidInput`] before allocation.
+    /// Transform fewer rows at a time, cap the vocabulary with `max_features`,
+    /// or raise the budget when memory allows. This limit does not apply to
+    /// `fit`, and changing it keeps the fitted vocabulary.
     pub fn max_output_cells(mut self, n: usize) -> Self {
         self.max_output_cells = n;
         self.count_vectorizer = self
@@ -697,14 +697,6 @@ impl Fit<DataFrame> for TFIDFVectorizer {
 
         let mut vectorizer = self.build_count_vectorizer();
         let document_frequencies = vectorizer.learn(&x).map_err(relabel)?;
-        // `fit` builds no matrix, but a frame it accepts must also pass
-        // `transform`.
-        check_output_cells(
-            "TFIDFVectorizer",
-            x.height(),
-            document_frequencies.len(),
-            self.max_output_cells,
-        )?;
 
         let n_docs = x.height() as f64;
         let idf = document_frequencies
@@ -1517,32 +1509,27 @@ mod tests {
         );
     }
 
-    /// #392: `fit` builds the dense count matrix of its input, so it rejects
-    /// one over `max_output_cells` before allocating it, under this
-    /// transformer's name.
+    /// #790: fit once on all documents and transform in smaller batches.
     #[test]
-    fn test_fit_rejects_count_matrix_over_max_output_cells() {
-        // 3 documents x 6 terms = 18 cells.
-        let df = make_df(&["the cat sat", "the dog ran", "cat and dog"]);
-        let mut v = TFIDFVectorizer::new().column("text");
-        v.fit(df.clone()).unwrap();
-        assert!(v.fitted);
+    fn test_fit_allows_training_over_max_output_cells() {
+        let train = make_df(&["the cat sat", "the dog ran", "cat and dog"]);
+        // Three documents and six terms, but only two rows fit per batch.
+        let mut v = TFIDFVectorizer::new().column("text").max_output_cells(12);
+        v.fit(train.clone()).unwrap();
 
-        // Lowering the budget keeps the fitted state, so the refit below is
-        // what has to clear it.
-        let mut v = v.max_output_cells(17);
-        assert!(v.fitted);
-        let err = v.fit(df).unwrap_err();
+        let err = v.transform(train.clone()).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err}");
-        let msg = err.to_string();
-        assert!(msg.contains("TFIDFVectorizer: the dense output"), "{msg}");
-        assert!(!msg.contains("CountVectorizer"), "{msg}");
-        assert!(msg.contains("18 cells"), "{msg}");
-        assert!(
-            !v.fitted,
-            "a rejected refit must clear the previously fitted state"
-        );
-        assert!(v.count_vectorizer.is_none() && v.idf.is_none());
+        assert!(err.to_string().contains("18 cells"), "{err}");
+
+        let mut default = TFIDFVectorizer::new().column("text");
+        default.fit(train.clone()).unwrap();
+        let expected = default.transform(train.clone()).unwrap();
+        for (offset, len) in [(0, 2), (2, 1)] {
+            assert_eq!(
+                v.transform(train.slice(offset, len)).unwrap(),
+                expected.slice(offset, len)
+            );
+        }
     }
 
     /// #392: `transform` applies the budget to its own input, including a
