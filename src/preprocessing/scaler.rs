@@ -1185,6 +1185,7 @@ pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 /// rounding error (`0.29 * 100` is `28.999999999999996`) returns that data
 /// point exactly instead of interpolating a hair away from it. The tolerance
 /// is relative, so a tiny positive index still interpolates.
+#[cfg(test)]
 pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     let n = sorted.len();
     if n == 0 {

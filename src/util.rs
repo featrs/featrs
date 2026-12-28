@@ -461,6 +461,28 @@ impl ColumnMap {
     }
 }
 
+/// Whether `ca` has a non-null, finite value. Stops at the first one.
+pub(crate) fn has_finite_value(ca: &ChunkedArray<Float64Type>) -> bool {
+    ca.downcast_iter()
+        .any(|arr| arr.non_null_values_iter().any(f64::is_finite))
+}
+
+/// The values at the ascending, fractional `indexes` of the sorted `keys`,
+/// interpolated as `percentile_sorted` does. Reorders `keys`.
+pub(crate) fn interpolate_ranks<const N: usize>(keys: &mut [i64], indexes: [f64; N]) -> [f64; N] {
+    let mut start = 0;
+    indexes.map(|index| {
+        let rank = index as usize;
+        let frac = index - rank as f64;
+        let (lower, next) = select_with_next(&mut keys[start..], rank - start);
+        start = rank;
+        match next {
+            Some(upper) if frac > 0.0 => lower * (1.0 - frac) + upper * frac,
+            _ => lower,
+        }
+    })
+}
+
 /// The non-null, finite values of a `Float64` column.
 ///
 /// Returns the column unchanged when every value is already finite, so the
@@ -622,7 +644,7 @@ pub(crate) fn f64_column<'a>(
 }
 
 /// Replace the named column of `df` with `mapped`.
-fn replace_column(
+pub(crate) fn replace_column(
     df: &mut DataFrame,
     name: &str,
     who: &str,
