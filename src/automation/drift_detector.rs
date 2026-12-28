@@ -101,6 +101,14 @@ use crate::util::finite_f64_values;
 /// logarithm is undefined at zero.
 const PSI_EPSILON: f64 = 1e-4;
 
+/// Size ratio of two samples from which [`ks_statistic`] searches the longer
+/// one instead of walking it. Below it, samples full of shared values can be
+/// slower to search.
+const KS_SEARCH_RATIO: usize = 32;
+
+/// Fewest bin edges for which a binary search beats comparing with all of them.
+const EDGE_SEARCH_MIN: usize = 32;
+
 /// Statistical test used to compare a column with its reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriftStatTest {
@@ -488,11 +496,12 @@ impl DriftDetector {
                 }
             }
             Reference::Binned { edges, counts } => {
-                let current = sorted_values(col)?;
-                if current.len() < config.min_samples {
-                    return Ok(too_few(current.len()));
+                let current = column_bin_counts(col, edges)?;
+                let n = current.iter().sum();
+                if n < config.min_samples {
+                    return Ok(too_few(n));
                 }
-                divergence(counts, &bin_counts(&current, edges))
+                divergence(counts, &current)
             }
         };
         let is_drifted = match (p_value, test) {
@@ -678,16 +687,69 @@ fn sorted_values(col: &Column) -> Result<Vec<f64>> {
 }
 
 /// Count of each non-null category.
+///
+/// Booleans and category codes are counted as they are stored, so that only
+/// the categories found need a string and not every row.
 fn category_counts(col: &Column) -> Result<BTreeMap<String, usize>> {
-    let col = cast(col, &DataType::String)?;
-    let ca = col
-        .str()
-        .map_err(|e| Error::Computation(format!("DriftDetector: {e}")))?;
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for value in ca.iter().flatten() {
-        *counts.entry(value).or_default() += 1;
+    let failed = |e: PolarsError| Error::Computation(format!("DriftDetector: {e}"));
+    match col.dtype() {
+        DataType::Boolean => {
+            let ca = col.bool().map_err(failed)?;
+            Ok([("false", ca.num_falses()), ("true", ca.num_trues())]
+                .into_iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(name, n)| (name.to_owned(), n))
+                .collect())
+        }
+        // Each width is read as it is: without the matching Polars dtype feature,
+        // the codes can't become a series of their own.
+        DataType::Categorical(..) | DataType::Enum(..) => {
+            match col.dtype().cat_physical().map_err(failed)? {
+                CategoricalPhysical::U8 => code_counts(col.cat8().map_err(failed)?),
+                CategoricalPhysical::U16 => code_counts(col.cat16().map_err(failed)?),
+                CategoricalPhysical::U32 => code_counts(col.cat32().map_err(failed)?),
+            }
+        }
+        _ => {
+            let col = cast(col, &DataType::String)?;
+            let mut counts: PlHashMap<&str, usize> = PlHashMap::new();
+            for value in col.str().map_err(failed)?.iter().flatten() {
+                *counts.entry(value).or_default() += 1;
+            }
+            Ok(counts.into_iter().map(|(k, n)| (k.to_owned(), n)).collect())
+        }
     }
-    Ok(counts.into_iter().map(|(k, n)| (k.to_owned(), n)).collect())
+}
+
+/// [`category_counts`] from the category codes.
+fn code_counts<T: PolarsCategoricalType>(
+    ca: &CategoricalChunked<T>,
+) -> Result<BTreeMap<String, usize>> {
+    let categories = ca.get_mapping();
+    // The global categories are shared by every column of the process, so a
+    // few rows can hold huge codes. The table is never longer than the column,
+    // and the codes past its end go to a map.
+    let mut table = vec![0; categories.num_cats_upper_bound().min(ca.len())];
+    let mut rest: PlHashMap<CatSize, usize> = PlHashMap::new();
+    for code in ca.physical().iter().flatten() {
+        let code = code.as_cat();
+        match table.get_mut(code as usize) {
+            Some(n) => *n += 1,
+            None => *rest.entry(code).or_default() += 1,
+        }
+    }
+    (0..)
+        .zip(table)
+        .filter(|(_, n)| *n > 0)
+        .chain(rest)
+        .map(|(code, n)| match categories.cat_to_str(code) {
+            Some(name) => Ok((name.to_owned(), n)),
+            None => Err(Error::Computation(format!(
+                "DriftDetector: column '{}' has no category {code}.",
+                ca.name()
+            ))),
+        })
+        .collect()
 }
 
 /// Reduce sorted `values` to `keep` order statistics: the middle one of each
@@ -761,6 +823,35 @@ fn bin_counts(sorted: &[f64], edges: &[f64]) -> Vec<usize> {
     counts
 }
 
+/// [`bin_counts`] of the finite values of a numeric column, without sorting
+/// them.
+fn column_bin_counts(col: &Column, edges: &[f64]) -> Result<Vec<usize>> {
+    let col = cast(col, &DataType::Float64)?;
+    let ca = col
+        .f64()
+        .map_err(|e| Error::Computation(format!("DriftDetector: {e}")))?;
+    let mut counts = vec![0; edges.len() + 1];
+    if ca.null_count() == ca.len() {
+        return Ok(counts);
+    }
+    // The first bin whose edge is not below a value comes after all the edges
+    // that are.
+    let mut add = |value: f64| {
+        if value.is_finite() {
+            let bin = if edges.len() < EDGE_SEARCH_MIN {
+                edges.iter().map(|edge| usize::from(*edge < value)).sum()
+            } else {
+                edges.partition_point(|edge| *edge < value)
+            };
+            counts[bin] += 1;
+        }
+    };
+    for chunk in ca.downcast_iter() {
+        chunk.non_null_values_iter().for_each(&mut add);
+    }
+    Ok(counts)
+}
+
 /// Call `visit(value, next, cdf_a, cdf_b)` for every distinct value of the two
 /// sorted samples, with both empirical CDFs after that value. `next` is the
 /// following distinct value, or `None` after the last one.
@@ -784,9 +875,58 @@ fn walk_cdfs(a: &[f64], b: &[f64], mut visit: impl FnMut(f64, Option<f64>, f64, 
 
 /// Largest gap between the empirical CDFs of two sorted samples.
 fn ks_statistic(a: &[f64], b: &[f64]) -> f64 {
+    let (long, short) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    if long.len() / KS_SEARCH_RATIO >= short.len() {
+        return ks_statistic_by_search(long, short);
+    }
     let mut largest = 0.0_f64;
     walk_cdfs(a, b, |_, _, x, y| largest = largest.max((x - y).abs()));
     largest
+}
+
+/// [`ks_statistic`] in time that grows with `short` and hardly with `long`.
+///
+/// Between two values of `short` its CDF is flat while the other one only
+/// rises, so the gap is largest at an end of that stretch. Rounding keeps the
+/// order of the gaps, so the largest one has the same bits as in a full walk.
+fn ks_statistic_by_search(long: &[f64], short: &[f64]) -> f64 {
+    let gap = |i: usize, j: usize| {
+        let (x, y) = (i as f64 / long.len() as f64, j as f64 / short.len() as f64);
+        (x - y).abs()
+    };
+    let (mut i, mut j, mut largest) = (0, 0, 0.0_f64);
+    while let Some(&value) = short.get(j) {
+        i = skip_while(long, i, |v| v < value);
+        largest = largest.max(gap(i, j));
+        i = skip_while(long, i, |v| v <= value);
+        while short.get(j).is_some_and(|v| *v == value) {
+            j += 1;
+        }
+        largest = largest.max(gap(i, j));
+    }
+    largest
+}
+
+/// First index from `start` on whose value fails `test`, which must hold for a
+/// prefix of `sorted[start..]`. The steps double, so near ends are found fast.
+fn skip_while(sorted: &[f64], start: usize, test: impl Fn(f64) -> bool) -> usize {
+    let rest = &sorted[start..];
+    let mut step = 1;
+    while rest.get(step - 1).is_some_and(|v| test(*v)) {
+        step *= 2;
+    }
+    // The samples are often not in the cache. `partition_point` waits for every
+    // value it loads, while a branch lets the CPU guess and load ahead.
+    let (mut low, mut high) = (step / 2, (step - 1).min(rest.len()));
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if test(rest[middle]) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    start + low
 }
 
 /// Asymptotic two-sided p-value of the two-sample Kolmogorov–Smirnov
@@ -895,6 +1035,91 @@ fn jensen_shannon(reference: &[usize], current: &[usize]) -> f64 {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+    use proptest::prelude::*;
+
+    /// Few distinct values, both zeros among them, or many.
+    fn sample(rows: std::ops::Range<usize>) -> impl Strategy<Value = Vec<f64>> {
+        let tied = prop_oneof![Just(-0.0), (-4..5).prop_map(f64::from)];
+        prop_oneof![
+            proptest::collection::vec(tied, rows.clone()),
+            proptest::collection::vec(-10.0..10.0, rows),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn searching_for_the_ks_gap_matches_the_walk(
+            mut long in sample(1..300),
+            mut short in sample(1..12),
+        ) {
+            long.sort_unstable_by(f64::total_cmp);
+            short.sort_unstable_by(f64::total_cmp);
+            let mut walked = 0.0_f64;
+            walk_cdfs(&long, &short, |_, _, x, y| walked = walked.max((x - y).abs()));
+            let searched = ks_statistic_by_search(&long, &short);
+            prop_assert_eq!(searched.to_bits(), walked.to_bits());
+            prop_assert_eq!(ks_statistic(&long, &short).to_bits(), walked.to_bits());
+            prop_assert_eq!(ks_statistic(&short, &long).to_bits(), walked.to_bits());
+        }
+
+        #[test]
+        fn counting_bins_matches_counting_sorted_values(
+            values in sample(1..200),
+            mut edges in prop_oneof![sample(0..10), sample(30..80)],
+        ) {
+            edges.sort_unstable_by(f64::total_cmp);
+            edges.dedup();
+            let unusable = [None, Some(f64::NAN), Some(f64::INFINITY), Some(-f64::INFINITY)];
+            let mut cells: Vec<Option<f64>> = values.iter().copied().map(Some).collect();
+            cells.extend(unusable);
+            // Values that sit on an edge.
+            cells.extend(edges.iter().copied().map(Some));
+            let col = Column::from(Series::new("x".into(), cells));
+            let expected = bin_counts(&sorted_values(&col).unwrap(), &edges);
+            prop_assert_eq!(column_bin_counts(&col, &edges).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn stored_categories_count_like_their_strings() {
+        let names: Vec<String> = (0..200).map(|i| format!("level {i}")).collect();
+        let all = Column::from(Series::new("c".into(), names.clone()));
+        let frozen = FrozenCategories::new(names.iter().map(String::as_str)).unwrap();
+        assert_eq!(frozen.physical(), CategoricalPhysical::U8);
+        let mut dtypes = vec![DataType::from_frozen_categories(frozen)];
+        for width in [CategoricalPhysical::U16, CategoricalPhysical::U32] {
+            let categories = Categories::new("drift counts".into(), "featrs".into(), width);
+            dtypes.push(DataType::from_categories(categories));
+        }
+        for dtype in dtypes {
+            // Codes every name, so that the short columns below have codes far
+            // past their own length.
+            all.cast(&dtype).unwrap();
+            for picks in [vec![], vec![199], vec![199, 0, 199, 5], (0..900).collect()] {
+                let cells: Vec<Option<&str>> = picks
+                    .iter()
+                    .flat_map(|i: &usize| [Some(names[i % 200].as_str()), None])
+                    .collect();
+                let text = Column::from(Series::new("c".into(), cells));
+                let expected = category_counts(&text).unwrap();
+                assert_eq!(expected.values().sum::<usize>(), picks.len());
+                let stored = text.cast(&dtype).unwrap();
+                assert_eq!(category_counts(&stored).unwrap(), expected);
+            }
+        }
+        for (cells, expected) in [
+            (
+                vec![Some(true), None, Some(false), Some(true)],
+                "false: 1, true: 2",
+            ),
+            (vec![Some(true), None], "true: 1"),
+            (vec![None], ""),
+        ] {
+            let counts = category_counts(&Column::from(Series::new("b".into(), cells))).unwrap();
+            let counts: Vec<String> = counts.iter().map(|(k, n)| format!("{k}: {n}")).collect();
+            assert_eq!(counts.join(", "), expected);
+        }
+    }
 
     fn frame(columns: Vec<Column>) -> DataFrame {
         DataFrame::new(columns[0].len(), columns).unwrap()

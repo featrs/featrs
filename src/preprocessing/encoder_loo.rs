@@ -13,6 +13,7 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 use std::collections::HashMap;
 
@@ -255,6 +256,20 @@ impl LeaveOneOutEncoder {
         self.training_loo = None;
     }
 
+    /// Keep only what [`transform_unseen`](Self::transform_unseen) reads: drop
+    /// the training rows, their leave-one-out encodings and the statistics of
+    /// a batched fit. [`transform`](Transform::transform) then has no rows to
+    /// match and returns the error it returns after a batched fit.
+    ///
+    /// For the Python bindings, which never read the rows after fitting. Not
+    /// part of the public API.
+    #[doc(hidden)]
+    pub fn discard_training_state(&mut self) {
+        self.training_source = None;
+        self.training_loo = None;
+        self.partial = None;
+    }
+
     fn check_alpha(&self) -> Result<()> {
         if !self.alpha.is_finite() || self.alpha < 0.0 {
             return Err(Error::InvalidInput(format!(
@@ -384,7 +399,7 @@ impl LeaveOneOutEncoder {
         // Full-sample per-category means: leave-one-out is impossible for rows
         // that were not present during fit. Include each row's own category
         // contribution (this is the explicit opt-in path for new data).
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
         for (name, mapping) in names.iter().zip(encodings.iter()) {
             let s = out.column(name.as_str()).map_err(|e| {
                 Error::InvalidInput(format!(
@@ -419,7 +434,7 @@ impl LeaveOneOutEncoder {
                 })?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
@@ -709,7 +724,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
 
         // Stash the leave-one-out-encoded training frame (the training data
         // with each fitted column replaced by its Float64 LOO encodings).
-        let mut training_loo = x.clone();
+        let mut training_loo = ColumnMap::new(x.clone());
         for (name, loo_col) in names.iter().zip(loo_columns.iter()) {
             training_loo
                 .replace(name.as_str(), loo_col.clone())
@@ -725,7 +740,7 @@ impl FitSupervised<DataFrame, DataFrame> for LeaveOneOutEncoder {
         self.encodings = Some(encodings);
         self.global_mean = Some(global_mean);
         self.training_source = Some(x);
-        self.training_loo = Some(training_loo);
+        self.training_loo = Some(training_loo.finish()?);
         self.fitted = true;
         Ok(())
     }
@@ -853,7 +868,8 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             ));
         }
         if self.training_source.is_none() {
-            // Only a batched fit leaves a fitted encoder without its rows.
+            // Only a batched fit (or `discard_training_state`) leaves a fitted
+            // encoder without its rows.
             return Err(Error::InvalidInput(
                 "LeaveOneOutEncoder.transform: the encoder was fitted in batches, so the \
                  training rows were not kept and there are no leave-one-out encodings. \
@@ -908,7 +924,7 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             )));
         }
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
         for name in names {
             let loo_col = training_loo.column(name.as_str()).map_err(|e| {
                 Error::Computation(format!(
@@ -923,7 +939,7 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
                 ))
             })?;
         }
-        Ok(out)
+        out.finish()
     }
 }
 

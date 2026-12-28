@@ -466,6 +466,71 @@ def test_loo_transform_uses_full_sample_means() -> None:
         assert_frame_equal(enc.transform_unseen(pl.DataFrame({"c": ["b"]})), out[1:2])
 
 
+@pytest.mark.parametrize("method", ["fit", "fit_transform"])
+def test_loo_keeps_no_training_rows(rng, method) -> None:
+    # A saved model must not carry its training data. "secret" has no usable
+    # target, so it is in the training rows but not among the encodings.
+    def saved(n: int) -> bytes:
+        X = pl.DataFrame({"c": ["secret", *["a", "b"] * n], "x": rng.normal(size=2 * n + 1)})
+        enc = featrs.LeaveOneOutEncoder()
+        getattr(enc, method)(X, np.array([np.nan, *rng.normal(size=2 * n)]))
+        return pickle.dumps(enc)
+
+    assert b"secret" not in saved(10)
+    assert len(saved(1000)) == len(saved(10))
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    rows=st.lists(
+        st.tuples(
+            st.sampled_from(["a", "b", "c", "", None]),
+            st.sampled_from(["x", "y", None]),
+            st.floats(width=64) | st.sampled_from([1e16, -1e16, 1.0, -0.0]),
+        ),
+        min_size=1,
+        max_size=30,
+    ),
+    alpha=st.sampled_from([0.0, 1e-16, 0.5, 1e300]),
+)
+def test_loo_fit_matches_the_state_of_fit_transform(rows, alpha) -> None:
+    # fit skips the training encodings, so it learns by another path than
+    # fit_transform. Both must give the same bits, or the same error.
+    c, d, y = zip(*rows, strict=True)
+    X = pl.DataFrame({"c": c, "d": d}, schema={"c": pl.String, "d": pl.String})
+    new = pl.DataFrame(
+        {"c": ["a", "b", "c", "", "new", None], "d": ["x", "y", "new", None] + ["x"] * 2}
+    )
+    results = []
+    for method in ("fit", "fit_transform"):
+        enc = featrs.LeaveOneOutEncoder(alpha=alpha)
+        try:
+            getattr(enc, method)(X, np.array(y))
+        except InvalidInputError as e:
+            results.append(str(e))
+        else:
+            out = enc.transform(new)
+            bits = [[None if v is None else v.hex() for v in out[name]] for name in out.columns]
+            results.append((bits, list(enc.get_feature_names_out())))
+    assert results[0] == results[1]
+
+
+def test_loo_fit_errors_speak_of_fit() -> None:
+    X = pl.DataFrame({"c": ["a", "b"], "x": [1.0, 2.0]})
+    enc = featrs.LeaveOneOutEncoder()
+    for frame, y, match in [
+        (X.select("x"), [1.0, 2.0], r"^LeaveOneOutEncoder\.fit: no String columns found"),
+        (X, ["1", "2"], r"^LeaveOneOutEncoder\.fit: target column .* expected Float64"),
+        (X, [np.nan, np.nan], r"^LeaveOneOutEncoder\.fit: target column contains no non-null"),
+    ]:
+        enc.fit(X, [1.0, 2.0])
+        with pytest.raises(InvalidInputError, match=match):
+            enc.fit(frame, y)
+        with pytest.raises(NotFittedError):
+            enc.transform(X)
+    assert enc.fit(X, [1.0, 2.0]).transform(X)["c"].to_list() == [1.0, 2.0]
+
+
 def test_loo_invalid_alpha() -> None:
     with pytest.raises(InvalidParameterError, match="alpha"):
         featrs.LeaveOneOutEncoder(alpha=-0.1).fit(pl.DataFrame({"c": ["a"]}), [1.0])

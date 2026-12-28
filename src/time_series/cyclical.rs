@@ -7,6 +7,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 use std::collections::HashSet;
 
@@ -161,7 +162,7 @@ impl Transform<DataFrame> for CyclicalEncoder {
         if !self.fitted {
             return Err(Error::NotFitted("CyclicalEncoder".into()));
         }
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
         let two_pi = 2.0 * std::f64::consts::PI;
 
         for (col, period) in &self.columns {
@@ -182,10 +183,7 @@ impl Transform<DataFrame> for CyclicalEncoder {
             })?;
 
             let angle = |v| two_pi * (v % period) / period;
-            let sin_vals: ChunkedArray<Float64Type> =
-                ca.iter().map(|opt| opt.map(|v| angle(v).sin())).collect();
-            let cos_vals: ChunkedArray<Float64Type> =
-                ca.iter().map(|opt| opt.map(|v| angle(v).cos())).collect();
+            let (sin_vals, cos_vals) = sin_cos(ca, angle);
 
             let [sin_name, cos_name] = Self::generated_names(col);
             ensure_new_column(&out, &sin_name, "CyclicalEncoder")?;
@@ -206,8 +204,74 @@ impl Transform<DataFrame> for CyclicalEncoder {
             .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
-        Ok(out)
+        out.finish()
     }
+}
+
+/// The most entries `sin_cos` caches (192 KiB): room for each minute of a day.
+const MAX_CACHE_ENTRIES: usize = 8192;
+
+/// The sine and cosine of `angle(value)` per row, in one chunk. Nulls stay null.
+///
+/// Cyclical columns repeat a few values, so results are cached by the value's
+/// bits, which keeps `0.0` apart from `-0.0` and one NaN payload from another.
+/// Values that share an entry replace each other. When few values repeat, the
+/// lookups cost little next to the sine and cosine, so the cache is always on.
+fn sin_cos(ca: &Float64Chunked, angle: impl Fn(f64) -> f64) -> (Float64Chunked, Float64Chunked) {
+    let encode = |bits: u64| {
+        let angle = angle(f64::from_bits(bits));
+        (bits, angle.sin(), cosine(angle))
+    };
+    // Few rows get a small cache, as filling a large one could take longer
+    // than the rows. Every entry is valid from the start: it holds 0.0.
+    let entries = (ca.len() / 4)
+        .next_power_of_two()
+        .clamp(2, MAX_CACHE_ENTRIES);
+    let shift = u64::BITS - entries.ilog2();
+    let mut cache = vec![encode(0); entries];
+
+    let mut lookup = |value: f64| {
+        let bits = value.to_bits();
+        // Small whole numbers differ only in their high bits. The multiplier
+        // (2^64 / golden ratio) spreads them over the top bits of the product.
+        let entry = &mut cache[(bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize];
+        if entry.0 != bits {
+            *entry = encode(bits);
+        }
+        (entry.1, entry.2)
+    };
+
+    let mut sin = vec![0.0; ca.len()];
+    let mut cos = vec![0.0; ca.len()];
+    let mut rows = sin.iter_mut().zip(&mut cos);
+    for chunk in ca.downcast_iter() {
+        // The chunk leads each `zip`, so its end does not use up a row.
+        if chunk.validity().is_none() {
+            for (&value, (s, c)) in chunk.values().iter().zip(&mut rows) {
+                (*s, *c) = lookup(value);
+            }
+        } else {
+            for (value, (s, c)) in chunk.iter().zip(&mut rows) {
+                if let Some(&value) = value {
+                    (*s, *c) = lookup(value);
+                }
+            }
+        }
+    }
+
+    let validity = ca.has_nulls().then(|| ca.rechunk_validity()).flatten();
+    let name = PlSmallStr::EMPTY;
+    (
+        Float64Chunked::from_vec_validity(name.clone(), sin, validity.clone()),
+        Float64Chunked::from_vec_validity(name, cos, validity),
+    )
+}
+
+/// `angle.cos()`, never inlined next to `angle.sin()`: compilers may merge the
+/// two into one `sincos` call, whose results can differ in the last bit.
+#[inline(never)]
+fn cosine(angle: f64) -> f64 {
+    angle.cos()
 }
 
 impl FeatureNamesOut for CyclicalEncoder {
@@ -222,6 +286,75 @@ impl FeatureNamesOut for CyclicalEncoder {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+    use proptest::strategy::Strategy as _;
+
+    /// `sin_cos` matches one sine and one cosine call per row, bit for bit.
+    fn assert_matches_per_row(vals: &[Option<f64>], chunk_rows: usize, period: f64) {
+        let mut ca = Float64Chunked::from_slice_options(PlSmallStr::EMPTY, &[]);
+        for chunk in vals.chunks(chunk_rows) {
+            ca.append(&Float64Chunked::from_slice_options(
+                PlSmallStr::EMPTY,
+                chunk,
+            ))
+            .unwrap();
+        }
+        let angle = |v: f64| std::f64::consts::TAU * (v % period) / period;
+        let bits = |ca: &Float64Chunked| -> Vec<Option<u64>> {
+            ca.iter().map(|v| v.map(f64::to_bits)).collect()
+        };
+        // Two passes, so that the compiler cannot merge the two calls.
+        let sin: Vec<Option<u64>> = vals
+            .iter()
+            .map(|v| v.map(|v| angle(v).sin().to_bits()))
+            .collect();
+        let cos: Vec<Option<u64>> = vals
+            .iter()
+            .map(|v| v.map(|v| angle(v).cos().to_bits()))
+            .collect();
+
+        let (got_sin, got_cos) = sin_cos(&ca, angle);
+        assert_eq!(bits(&got_sin), sin);
+        assert_eq!(bits(&got_cos), cos);
+    }
+
+    proptest::proptest! {
+        /// Few rows get a small cache, so these values often share an entry.
+        #[test]
+        fn prop_sin_cos_matches_per_row(
+            vals in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::sample::select(vec![
+                        0.0,
+                        -0.0,
+                        1e308,
+                        f64::MIN_POSITIVE / 2.0,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        f64::NAN,
+                        -f64::NAN,
+                        f64::from_bits(0x7FF8_0000_0000_00AB),
+                    ])
+                    .prop_map(Some),
+                    (-30i8..30).prop_map(|v| Some(f64::from(v))),
+                    proptest::num::f64::ANY.prop_map(Some),
+                    proptest::strategy::Just(None),
+                ],
+                1..100,
+            ),
+            chunk_rows in 1usize..100,
+            period in proptest::sample::select(vec![1.0, 7.0, 24.0, 365.25, 1e18]),
+        ) {
+            assert_matches_per_row(&vals, chunk_rows, period);
+        }
+    }
+
+    #[test]
+    fn test_sin_cos_matches_per_row_when_values_outnumber_the_cache() {
+        let vals: Vec<Option<f64>> = (0..5 * MAX_CACHE_ENTRIES)
+            .map(|i| Some((i % (2 * MAX_CACHE_ENTRIES)) as f64 * 0.37))
+            .collect();
+        assert_matches_per_row(&vals, vals.len(), 24.0);
+    }
 
     #[test]
     fn test_cyclical_encoding() {

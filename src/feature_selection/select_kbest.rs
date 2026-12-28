@@ -9,6 +9,8 @@ use crate::traits::output_names::{fitted_state_by, subset_names};
 use crate::traits::{Error, FitSupervised, Result, Transform};
 use crate::util::{add_exact, f64_values};
 use polars::prelude::*;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// Scoring function for [`SelectKBest`].
 ///
@@ -170,128 +172,305 @@ impl ScoreFunction for FClassif {
             )));
         }
 
-        let mut scores = Vec::new();
-
-        for col in x.columns() {
-            let name = col.name().to_string();
-            let Some(ca) = f64_values(col) else {
-                continue;
-            };
-            let vals: Vec<Option<f64>> = ca.iter().collect();
-            let observed: Vec<(f64, f64)> = vals
-                .iter()
-                .zip(&y_vals)
-                .filter_map(|(&xv, &yv)| match (xv, yv) {
-                    (Some(value), Some(target)) => Some((value, target)),
-                    _ => None,
-                })
-                .collect();
-            if observed.is_empty() {
-                return Err(Error::InvalidInput(format!(
-                    "FClassif: column '{name}' has no non-null values. Impute or drop it first."
-                )));
-            }
-
-            let mut observed_classes: Vec<f64> =
-                observed.iter().map(|(_, target)| *target).collect();
-            observed_classes.sort_by(|a, b| a.total_cmp(b));
-            observed_classes.dedup();
-            if observed_classes.len() < 2 {
-                return Err(Error::InvalidInput(format!(
-                    "FClassif: column '{name}' has only one target class after excluding nulls. \
-                     Impute or drop it first."
-                )));
-            }
-            let df_within = observed.len() - observed_classes.len();
-            if df_within == 0 {
-                scores.push((name, 0.0));
-                continue;
-            }
-
-            let feature_origin = observed[0].0;
-            let feature_mean_offset = observed
-                .iter()
-                .map(|(value, _)| value - feature_origin)
-                .sum::<f64>()
-                / observed.len() as f64;
-
-            // Pass 1: collect per-group deviations in origin-shifted space.
-            // Squaring these directly overflows at large-but-finite feature
-            // magnitudes (gh-268: a 1e200-scale feature scores NaN while
-            // noise scores 0.0, so SelectKBest keeps the noise), so pass 2
-            // derives a common scale from the deviations and squares the
-            // scaled values. The F ratio is invariant under a common
-            // rescale of both sums of squares.
-            // Partition rows by exact label, the same equality that built
-            // `observed_classes`, so every row lands in exactly one group and
-            // the group count matches the class count used for the degrees of
-            // freedom. Labels are finite, so `partition_point` finds the
-            // row's own class; -0.0 and 0.0 share one, as `dedup` merged them.
-            let mut group_values = vec![Vec::new(); observed_classes.len()];
-            for &(value, target) in &observed {
-                let index = observed_classes.partition_point(|&class| class < target);
-                group_values[index].push(value);
-            }
-            let mut groups: Vec<(f64, Vec<f64>)> = Vec::with_capacity(observed_classes.len());
-            for group_vals in group_values {
-                let group_origin = group_vals[0];
-                let g_n = group_vals.len() as f64;
-                let group_mean_offset = group_vals
-                    .iter()
-                    .map(|value| value - group_origin)
-                    .sum::<f64>()
-                    / g_n;
-                let group_to_feature_mean =
-                    (group_origin - feature_origin) + group_mean_offset - feature_mean_offset;
-                let devs: Vec<f64> = group_vals
-                    .iter()
-                    .map(|&v| (v - group_origin) - group_mean_offset)
-                    .collect();
-                groups.push((group_to_feature_mean, devs));
-            }
-
-            let mut scale = 0.0f64;
-            for (group_to_feature_mean, devs) in &groups {
-                scale = scale.max(group_to_feature_mean.abs());
-                for &dev in devs {
-                    scale = scale.max(dev.abs());
-                }
-            }
-
-            // Centering happens before the scale is derived. If a finite
-            // input still produces a non-finite deviation, the scaled sums
-            // below would collapse to NaN and the branch at the end would
-            // report a silent 0.0. Reject it instead, as gh-268 permits.
-            if !scale.is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "FClassif: column '{name}' has deviations outside the finite f64 range. \
-                     Center or scale the column before scoring."
-                )));
-            }
-
-            let mut ss_between = 0.0;
-            let mut ss_within = 0.0;
-            for (group_to_feature_mean, devs) in &groups {
-                if scale > 0.0 {
-                    ss_between += (devs.len() as f64) * (group_to_feature_mean / scale).powi(2);
-                    for &dev in devs {
-                        ss_within += (dev / scale).powi(2);
-                    }
-                }
-            }
-
-            let df_between = (observed_classes.len() - 1) as f64;
-            let f_stat = if ss_within == 0.0 {
-                if ss_between > 0.0 { f64::INFINITY } else { 0.0 }
-            } else {
-                (ss_between / df_between) / (ss_within / df_within as f64)
-            };
-
-            scores.push((name, f_stat));
-        }
-
-        Ok(scores)
+        let groups = ClassGroups::new(&y_vals, &classes);
+        score_columns(x, |name, ca| match f_from_groups(ca, &y_vals, &groups) {
+            Some(score) => Ok(score),
+            None => f_from_labels(name, ca, &y_vals),
+        })
     }
+}
+
+/// The fewest feature cells [`score_columns`] spreads over the rayon pool.
+#[cfg(feature = "parallel")]
+const MIN_PARALLEL_CELLS: usize = 64 * 1024;
+
+/// Score every `Float64` column of `x`, in column order.
+///
+/// With the `parallel` feature, large frames are scored on the rayon pool. The
+/// first error in column order is returned either way.
+fn score_columns(
+    x: &DataFrame,
+    score: impl Fn(&str, &Float64Chunked) -> Result<f64> + Sync,
+) -> Result<Vec<(String, f64)>> {
+    let score_one = |col: &Column| {
+        let ca = f64_values(col)?;
+        Some(score(col.name(), ca).map(|score| (col.name().to_string(), score)))
+    };
+    #[cfg(feature = "parallel")]
+    if x.width() > 1 && x.height().saturating_mul(x.width()) >= MIN_PARALLEL_CELLS {
+        // Collecting straight into a `Result` would return any column's error.
+        let scores: Vec<_> = x.columns().par_iter().filter_map(score_one).collect();
+        return scores.into_iter().collect();
+    }
+    x.columns().iter().filter_map(score_one).collect()
+}
+
+/// The target's rows grouped by class, computed once per fit.
+struct ClassGroups {
+    /// Rows with a non-null target: by ascending class, then in row order.
+    rows: Vec<IdxSize>,
+    /// The end of each class in `rows`.
+    ends: Vec<usize>,
+}
+
+impl ClassGroups {
+    /// Group the rows of `y_vals` by the sorted distinct labels `classes`.
+    fn new(y_vals: &[Option<f64>], classes: &[f64]) -> Self {
+        // Labels are finite, so `partition_point` finds the row's own class;
+        // -0.0 and 0.0 share one, as `dedup` merged them.
+        let class_rows = || {
+            y_vals.iter().zip(0..).filter_map(|(y, row)| {
+                y.map(|y| (classes.partition_point(|&class| class < y), row))
+            })
+        };
+        let mut ends = vec![0; classes.len()];
+        for (class, _) in class_rows() {
+            ends[class] += 1;
+        }
+        let mut n_rows = 0;
+        // Each entry starts as its class's first slot, and filling the slots
+        // moves it to the class's end.
+        for end in &mut ends {
+            n_rows += std::mem::replace(end, n_rows);
+        }
+        let mut rows = vec![0; n_rows];
+        for (class, row) in class_rows() {
+            rows[ends[class]] = row;
+            ends[class] += 1;
+        }
+        Self { rows, ends }
+    }
+}
+
+/// The score [`f_from_labels`] computes, from the target's shared `groups`.
+///
+/// Every sum adds the same terms in the same order, so the score has the same
+/// bits. `None` means the column must go through [`f_from_labels`]: it has an
+/// error to report, or a non-finite value, whose `NaN` score carries a sign
+/// that depends on how the operations are compiled.
+fn f_from_groups(ca: &Float64Chunked, y_vals: &[Option<f64>], groups: &ClassGroups) -> Option<f64> {
+    let ca = ca.rechunk();
+    let array = ca.downcast_as_array();
+    let values = array.values().as_slice();
+    let nulls = array.validity().filter(|v| v.unset_bits() > 0);
+
+    let mut observed = array
+        .iter()
+        .zip(y_vals)
+        .filter_map(|(x, y)| y.and(x.copied()))
+        .peekable();
+    let feature_origin = *observed.peek()?;
+    let feature_sum = observed.map(|value| value - feature_origin).sum::<f64>();
+    // A NaN or an infinity anywhere in the column makes this sum non-finite.
+    if !feature_sum.is_finite() {
+        return None;
+    }
+
+    let mut grouped: Vec<f64> = Vec::with_capacity(groups.rows.len());
+    let mut ends = Vec::with_capacity(groups.ends.len());
+    let mut start = 0;
+    for &end in &groups.ends {
+        let rows = groups.rows[start..end].iter().map(|&row| row as usize);
+        let before = grouped.len();
+        match nulls {
+            None => grouped.extend(rows.map(|row| values[row])),
+            Some(valid) => grouped.extend(
+                rows.filter(|&row| valid.get_bit(row))
+                    .map(|row| values[row]),
+            ),
+        }
+        if grouped.len() > before {
+            ends.push(grouped.len());
+        }
+        start = end;
+    }
+    if ends.len() < 2 {
+        return None;
+    }
+    let df_within = grouped.len() - ends.len();
+    if df_within == 0 {
+        return Some(0.0);
+    }
+    let feature_mean_offset = feature_sum / grouped.len() as f64;
+
+    // Replace each value by its deviation from its group's mean.
+    let mut group_means = Vec::with_capacity(ends.len());
+    let mut rest = grouped.as_mut_slice();
+    let mut start = 0;
+    for &end in &ends {
+        let (group, others) = rest.split_at_mut(end - start);
+        let group_origin = group[0];
+        let group_mean_offset =
+            group.iter().map(|value| value - group_origin).sum::<f64>() / group.len() as f64;
+        if !group_mean_offset.is_finite() {
+            return None;
+        }
+        for value in group.iter_mut() {
+            *value = (*value - group_origin) - group_mean_offset;
+        }
+        let group_to_feature_mean =
+            (group_origin - feature_origin) + group_mean_offset - feature_mean_offset;
+        group_means.push((group.len() as f64, group_to_feature_mean));
+        rest = others;
+        start = end;
+    }
+
+    let scale = group_means
+        .iter()
+        .fold(max_abs(&grouped), |scale, (_, mean)| scale.max(mean.abs()));
+    if !scale.is_finite() {
+        return None;
+    }
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let mut ss_between = 0.0;
+    for (len, group_to_feature_mean) in group_means {
+        ss_between += len * (group_to_feature_mean / scale).powi(2);
+    }
+    let mut ss_within = 0.0;
+    for dev in grouped {
+        ss_within += (dev / scale).powi(2);
+    }
+    Some(f_ratio(ss_between, ends.len() - 1, ss_within, df_within))
+}
+
+/// The largest magnitude in `values`, which hold no `NaN`.
+///
+/// The order of the comparisons cannot change the result, so four run at once.
+fn max_abs(values: &[f64]) -> f64 {
+    let mut lanes = [0.0f64; 4];
+    let (chunks, rest) = values.as_chunks::<4>();
+    for chunk in chunks {
+        for (max, value) in lanes.iter_mut().zip(chunk) {
+            *max = max.max(value.abs());
+        }
+    }
+    lanes
+        .iter()
+        .chain(rest)
+        .fold(0.0, |max, value| max.max(value.abs()))
+}
+
+/// The ratio of the between-class to the within-class mean square.
+fn f_ratio(ss_between: f64, df_between: usize, ss_within: f64, df_within: usize) -> f64 {
+    if ss_within == 0.0 {
+        if ss_between > 0.0 { f64::INFINITY } else { 0.0 }
+    } else {
+        (ss_between / df_between as f64) / (ss_within / df_within as f64)
+    }
+}
+
+/// The ANOVA F-value of one column, regrouping the target for it.
+///
+/// [`f_from_groups`] is the faster equivalent for ordinary columns.
+fn f_from_labels(name: &str, ca: &Float64Chunked, y_vals: &[Option<f64>]) -> Result<f64> {
+    let observed: Vec<(f64, f64)> = ca
+        .iter()
+        .zip(y_vals)
+        .filter_map(|(xv, &yv)| match (xv, yv) {
+            (Some(value), Some(target)) => Some((value, target)),
+            _ => None,
+        })
+        .collect();
+    if observed.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "FClassif: column '{name}' has no non-null values. Impute or drop it first."
+        )));
+    }
+
+    let mut observed_classes: Vec<f64> = observed.iter().map(|(_, target)| *target).collect();
+    observed_classes.sort_by(|a, b| a.total_cmp(b));
+    observed_classes.dedup();
+    if observed_classes.len() < 2 {
+        return Err(Error::InvalidInput(format!(
+            "FClassif: column '{name}' has only one target class after excluding nulls. \
+             Impute or drop it first."
+        )));
+    }
+    let df_within = observed.len() - observed_classes.len();
+    if df_within == 0 {
+        return Ok(0.0);
+    }
+
+    let feature_origin = observed[0].0;
+    let feature_mean_offset = observed
+        .iter()
+        .map(|(value, _)| value - feature_origin)
+        .sum::<f64>()
+        / observed.len() as f64;
+
+    // Pass 1: collect per-group deviations in origin-shifted space.
+    // Squaring these directly overflows at large-but-finite feature
+    // magnitudes (gh-268: a 1e200-scale feature scores NaN while
+    // noise scores 0.0, so SelectKBest keeps the noise), so pass 2
+    // derives a common scale from the deviations and squares the
+    // scaled values. The F ratio is invariant under a common
+    // rescale of both sums of squares.
+    // Partition rows by exact label, the same equality that built
+    // `observed_classes`, so every row lands in exactly one group and
+    // the group count matches the class count used for the degrees of
+    // freedom. Labels are finite, so `partition_point` finds the
+    // row's own class; -0.0 and 0.0 share one, as `dedup` merged them.
+    let mut group_values = vec![Vec::new(); observed_classes.len()];
+    for &(value, target) in &observed {
+        let index = observed_classes.partition_point(|&class| class < target);
+        group_values[index].push(value);
+    }
+    let mut groups: Vec<(f64, Vec<f64>)> = Vec::with_capacity(observed_classes.len());
+    for group_vals in group_values {
+        let group_origin = group_vals[0];
+        let g_n = group_vals.len() as f64;
+        let group_mean_offset = group_vals
+            .iter()
+            .map(|value| value - group_origin)
+            .sum::<f64>()
+            / g_n;
+        let group_to_feature_mean =
+            (group_origin - feature_origin) + group_mean_offset - feature_mean_offset;
+        let devs: Vec<f64> = group_vals
+            .iter()
+            .map(|&v| (v - group_origin) - group_mean_offset)
+            .collect();
+        groups.push((group_to_feature_mean, devs));
+    }
+
+    let mut scale = 0.0f64;
+    for (group_to_feature_mean, devs) in &groups {
+        scale = scale.max(group_to_feature_mean.abs());
+        for &dev in devs {
+            scale = scale.max(dev.abs());
+        }
+    }
+
+    // Centering happens before the scale is derived. If a finite
+    // input still produces a non-finite deviation, the scaled sums
+    // below would collapse to NaN and the branch at the end would
+    // report a silent 0.0. Reject it instead, as gh-268 permits.
+    if !scale.is_finite() {
+        return Err(Error::InvalidInput(format!(
+            "FClassif: column '{name}' has deviations outside the finite f64 range. \
+             Center or scale the column before scoring."
+        )));
+    }
+
+    let mut ss_between = 0.0;
+    let mut ss_within = 0.0;
+    for (group_to_feature_mean, devs) in &groups {
+        if scale > 0.0 {
+            ss_between += (devs.len() as f64) * (group_to_feature_mean / scale).powi(2);
+            for &dev in devs {
+                ss_within += (dev / scale).powi(2);
+            }
+        }
+    }
+
+    Ok(f_ratio(
+        ss_between,
+        observed_classes.len() - 1,
+        ss_within,
+        df_within,
+    ))
 }
 
 /// The squared correlation from which [`FRegression`] scores a feature by its
@@ -422,13 +601,7 @@ impl ScoreFunction for FRegression {
             )));
         }
 
-        let mut scores = Vec::new();
-
-        for col in x.columns() {
-            let name = col.name().to_string();
-            let Some(ca) = f64_values(col) else {
-                continue;
-            };
+        score_columns(x, |name, ca| {
             let observed: Vec<(f64, f64)> = ca
                 .iter()
                 .zip(&y_vals)
@@ -443,8 +616,7 @@ impl ScoreFunction for FRegression {
             let n = observed.len() as f64;
             if n < 3.0 {
                 // Fewer than three usable rows leaves no degrees of freedom.
-                scores.push((name, 0.0));
-                continue;
+                return Ok(0.0);
             }
 
             let (feature_origin, target_origin) = observed[0];
@@ -535,10 +707,8 @@ impl ScoreFunction for FRegression {
                 }
             };
 
-            scores.push((name, f_stat));
-        }
-
-        Ok(scores)
+            Ok(f_stat)
+        })
     }
 }
 
@@ -910,6 +1080,80 @@ mod tests {
 
         assert_eq!(result.width(), 1);
         assert_eq!(result.get_column_names()[0].as_str(), "signal");
+    }
+
+    proptest::proptest! {
+        /// Scoring a column from the shared class groups gives the bits of
+        /// regrouping the target for it, and is refused only for a non-finite
+        /// value or an error.
+        #[test]
+        fn test_f_classif_shared_groups_match_regrouping(
+            rows in proptest::collection::vec(
+                (
+                    proptest::option::weighted(0.8, -1e3..1e3_f64),
+                    proptest::option::weighted(0.9, 0..6_u8),
+                ),
+                1..80,
+            ),
+            non_finite in proptest::option::weighted(0.2, (0..80_usize, 0..3_usize)),
+        ) {
+            let (mut values, targets): (Vec<Option<f64>>, Vec<Option<u8>>) =
+                rows.into_iter().unzip();
+            if let Some((row, kind)) = non_finite {
+                let row = row % values.len();
+                values[row] = Some([f64::NAN, f64::INFINITY, f64::NEG_INFINITY][kind]);
+            }
+            let y_vals: Vec<Option<f64>> = targets.iter().map(|y| y.map(f64::from)).collect();
+            let mut classes: Vec<f64> = y_vals.iter().flatten().copied().collect();
+            classes.sort_by(f64::total_cmp);
+            classes.dedup();
+
+            // Split the column in two chunks to cover the rechunked path.
+            let (head, tail) = values.split_at(values.len() / 2);
+            let mut ca = Float64Chunked::new("x".into(), head);
+            ca.append(&Float64Chunked::new("x".into(), tail)).unwrap();
+
+            let fast = f_from_groups(&ca, &y_vals, &ClassGroups::new(&y_vals, &classes));
+            let reference = f_from_labels("x", &ca, &y_vals);
+            let observed_non_finite = values
+                .iter()
+                .zip(&y_vals)
+                .any(|(x, y)| y.is_some() && x.is_some_and(|x| !x.is_finite()));
+            match fast {
+                Some(score) => {
+                    proptest::prop_assert!(!observed_non_finite);
+                    proptest::prop_assert_eq!(score.to_bits(), reference.unwrap().to_bits());
+                }
+                None => proptest::prop_assert!(observed_non_finite || reference.is_err()),
+            }
+        }
+    }
+
+    /// The first failing column is reported, also when columns are scored in
+    /// parallel, and later columns that fail sooner do not replace it.
+    #[test]
+    fn test_f_classif_reports_the_first_failing_column() {
+        let n = 20_000;
+        let ordinary = |name: &str| {
+            let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+            Column::new(name.into(), values)
+        };
+        // Usable in class 0 only, which takes a full scan to notice.
+        let one_class: Vec<Option<f64>> = (0..n).map(|i| (i % 2 == 0).then_some(1.0)).collect();
+        let mut columns = vec![ordinary("a"), Column::new("one_class".into(), one_class)];
+        for i in 0..16 {
+            columns.push(Column::new(
+                format!("empty{i}").into(),
+                vec![None::<f64>; n],
+            ));
+        }
+        let x = DataFrame::new(n, columns).unwrap();
+        let labels: Vec<f64> = (0..n).map(|i| (i % 2) as f64).collect();
+
+        let err = FClassif
+            .score(&x, &Column::new("y".into(), labels))
+            .unwrap_err();
+        assert!(err.to_string().contains("'one_class'"), "{err}");
     }
 
     #[test]

@@ -8,10 +8,12 @@
 //! clips at fixed quantiles rather than at rule-derived fences.
 
 use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{
+    copy_sort_keys, from_sort_key, has_finite_value, interpolate_ranks, map_columns,
+    replace_f64_column, require_f64_columns,
+};
 use polars::prelude::*;
 
-use crate::preprocessing::scaler::percentile_sorted;
 use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
 use crate::streaming::partial_fit::{add_batch, require_started};
 use crate::traits::FeatureNamesOut;
@@ -113,6 +115,10 @@ struct ClipParam {
 /// collapse every value to a single point) returns
 /// [`Error::InvalidInput`]. (The builder stores the values as given — it
 /// returns `Self` and cannot signal an error at configuration time.)
+///
+/// With the `parallel` cargo feature, `fit` spreads the columns of a large
+/// frame over the rayon thread pool, except with [`ClipMethod::ZScore`]. The
+/// result is identical.
 ///
 /// # Example
 ///
@@ -309,6 +315,59 @@ impl Default for OutlierClipper {
     }
 }
 
+/// Raw bounds that clip nothing, for a column whose values are all equal.
+const NO_BOUNDS: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+/// Whether the nonempty values with the given sort keys are all equal, with
+/// `-0.0` equal to `0.0`.
+fn is_constant(keys: &[i64]) -> bool {
+    let first = from_sort_key(keys[0]);
+    keys.iter().all(|&key| from_sort_key(key) == first)
+}
+
+/// The raw [`ClipMethod::IQR`] bounds of the nonempty values with the given
+/// sort keys.
+fn iqr_bounds(keys: &mut [i64], k: f64) -> (f64, f64) {
+    if is_constant(keys) {
+        return NO_BOUNDS;
+    }
+    let last = (keys.len() - 1) as f64;
+    let [q1, q3] = interpolate_ranks(keys, [0.25 * last, 0.75 * last]);
+    let iqr = q3 - q1;
+    (q1 - k * iqr, q3 + k * iqr)
+}
+
+/// The raw [`ClipMethod::MAD`] bounds of the nonempty values with the given
+/// sort keys, which this overwrites.
+fn mad_bounds(keys: &mut [i64], k: f64) -> (f64, f64) {
+    if is_constant(keys) {
+        return NO_BOUNDS;
+    }
+    let middle = [0.5 * (keys.len() - 1) as f64];
+    let [median] = interpolate_ranks(keys, middle);
+    for key in keys.iter_mut() {
+        // The bits of a value without a sign are its sort key.
+        *key = (from_sort_key(*key) - median).abs().to_bits() as i64;
+    }
+    let [mad] = interpolate_ranks(keys, middle);
+    let spread = 1.4826 * mad;
+    (median - k * spread, median + k * spread)
+}
+
+/// The raw [`ClipMethod::ZScore`] bounds of a column with a finite value. The
+/// sums round by their order, which is ascending, so this needs the full sort.
+fn zscore_bounds(ca: &Float64Chunked, k: f64) -> (f64, f64) {
+    let mut vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
+    vals.sort_by(|a, b| a.total_cmp(b));
+    if vals.first() == vals.last() {
+        return NO_BOUNDS;
+    }
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / vals.len() as f64;
+    let std = var.sqrt();
+    (mean - k * std, mean + k * std)
+}
+
 impl Fit<DataFrame> for OutlierClipper {
     type Output = ();
 
@@ -326,7 +385,6 @@ impl Fit<DataFrame> for OutlierClipper {
             ));
         }
 
-        let method = self.method;
         self.check_k("OutlierClipper.fit")?;
 
         let col_names = match &self.columns {
@@ -342,7 +400,8 @@ impl Fit<DataFrame> for OutlierClipper {
             ));
         }
 
-        let mut bounds = Vec::with_capacity(col_names.len());
+        // Every error comes from this loop, before any column is copied.
+        let mut columns = Vec::with_capacity(col_names.len());
 
         for name in &col_names {
             let s = x.column(name.as_str()).map_err(|e| {
@@ -356,11 +415,7 @@ impl Fit<DataFrame> for OutlierClipper {
                     s.dtype()
                 ))
             })?;
-            // Non-null, finite values only: NaN and ±Inf must not poison the
-            // learned bounds (NaN-checked aggregation, cf. issue #35).
-            let mut vals: Vec<f64> = ca.iter().flatten().filter(|v| v.is_finite()).collect();
-
-            if vals.is_empty() {
+            if !has_finite_value(ca) {
                 return Err(Error::Computation(format!(
                     "OutlierClipper: column '{name}' has no non-null, finite values. \
                      Cannot learn bounds from an all-null or all-NaN column. \
@@ -368,38 +423,29 @@ impl Fit<DataFrame> for OutlierClipper {
                 )));
             }
 
-            vals.sort_by(|a, b| a.total_cmp(b));
-
-            let (lo, hi) = if vals.first() == vals.last() {
-                (f64::NEG_INFINITY, f64::INFINITY)
-            } else {
-                match method {
-                    ClipMethod::IQR { k } => {
-                        let q1 = percentile_sorted(&vals, 25.0);
-                        let q3 = percentile_sorted(&vals, 75.0);
-                        let iqr = q3 - q1;
-                        (q1 - k * iqr, q3 + k * iqr)
-                    }
-                    ClipMethod::ZScore { k } => {
-                        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-                        let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()
-                            / vals.len() as f64;
-                        let std = var.sqrt();
-                        (mean - k * std, mean + k * std)
-                    }
-                    ClipMethod::MAD { k } => {
-                        let median = percentile_sorted(&vals, 50.0);
-                        let mut devs: Vec<f64> = vals.iter().map(|v| (v - median).abs()).collect();
-                        devs.sort_by(|a, b| a.total_cmp(b));
-                        let mad = percentile_sorted(&devs, 50.0);
-                        let spread = 1.4826 * mad;
-                        (median - k * spread, median + k * spread)
-                    }
-                }
-            };
-
-            bounds.push(Self::finish_bounds(name, lo, hi));
+            columns.push(ca);
         }
+
+        let find = |rule: fn(&mut [i64], f64) -> (f64, f64), k| {
+            map_columns(&columns, |ca, keys| {
+                // Non-null, finite values only: NaN and ±Inf must not poison
+                // the learned bounds (NaN-checked aggregation, cf. issue #35).
+                copy_sort_keys(ca, f64::is_finite, keys);
+                let (lo, hi) = rule(keys, k);
+                Ok(Self::finish_bounds(ca.name(), lo, hi))
+            })
+        };
+        let bounds = match self.method {
+            ClipMethod::IQR { k } => find(iqr_bounds, k)?,
+            ClipMethod::MAD { k } => find(mad_bounds, k)?,
+            ClipMethod::ZScore { k } => columns
+                .iter()
+                .map(|ca| {
+                    let (lo, hi) = zscore_bounds(ca, k);
+                    Self::finish_bounds(ca.name(), lo, hi)
+                })
+                .collect(),
+        };
 
         self.bounds = Some(bounds);
         self.fitted = true;
@@ -572,7 +618,58 @@ impl FeatureNamesOut for OutlierClipper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preprocessing::scaler::percentile_sorted;
     use approx::assert_relative_eq;
+
+    proptest::proptest! {
+        /// The `IQR` and `MAD` bounds are those of percentiles of the fully
+        /// sorted values, bit for bit. The few distinct values bring ties,
+        /// constant columns, mixed zeros and overflowing distances.
+        #[test]
+        fn prop_bounds_match_a_full_sort(
+            picks in proptest::collection::vec((0usize..12, -1e3f64..1e3), 1..120),
+            distinct in 1usize..12,
+        ) {
+            let special = [0.0, -0.0, 0.91, 1.0, f64::MAX, f64::MIN];
+            let cells = picks.iter().map(|&(i, v)| special.get(i % distinct).copied().unwrap_or(v));
+            let mut values: Vec<f64> = cells.collect();
+            let df = df!("x" => &values).unwrap();
+            values.sort_by(f64::total_cmp);
+            let k = 1.5;
+
+            let (q1, q3) = (percentile_sorted(&values, 25.0), percentile_sorted(&values, 75.0));
+            let iqr = q3 - q1;
+            let median = percentile_sorted(&values, 50.0);
+            let mut distances: Vec<f64> = values.iter().map(|v| (v - median).abs()).collect();
+            distances.sort_by(f64::total_cmp);
+            let spread = 1.4826 * percentile_sorted(&distances, 50.0);
+            for (method, lo, hi) in [
+                (ClipMethod::IQR { k }, q1 - k * iqr, q3 + k * iqr),
+                (ClipMethod::MAD { k }, median - k * spread, median + k * spread),
+            ] {
+                let (lo, hi) = if values.first() == values.last() { NO_BOUNDS } else { (lo, hi) };
+                let expected = OutlierClipper::finish_bounds("x", lo, hi);
+                let mut clipper = OutlierClipper::new().method(method);
+                clipper.fit(df.clone()).unwrap();
+                let found = &clipper.bounds.as_ref().unwrap()[0];
+                proptest::prop_assert_eq!(found.lo.to_bits(), expected.lo.to_bits());
+                proptest::prop_assert_eq!(found.hi.to_bits(), expected.hi.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn test_fit_reports_the_first_bad_column() {
+        let df = df!("good" => [1.0, 2.0], "bad" => [f64::NAN, f64::INFINITY]).unwrap();
+        for (columns, message) in [
+            (["good", "bad", "gone"], "column 'bad' has no non-null"),
+            (["good", "gone", "bad"], "column 'gone' not found"),
+        ] {
+            let error = OutlierClipper::new().columns(&columns).fit(df.clone());
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
 
     fn df_with(values: &[f64]) -> DataFrame {
         let a = Column::from(Series::new("a".into(), values));

@@ -16,7 +16,9 @@
 
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use featrs::traits::{FeatureNamesOut, Fit, FitSupervised, InverseTransform, Transform};
+use featrs::traits::{
+    FeatureNamesOut, Fit, FitPartial, FitSupervised, InverseTransform, Transform,
+};
 use polars::prelude::DataFrame;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -128,6 +130,48 @@ where
         let mut guard = write(lock)?;
         FitSupervised::fit(&mut *guard, x.clone(), y)?;
         output(guard.transform(x)?)
+    })
+}
+
+// `LeaveOneOutEncoder` keeps the training frame and its encoded copy after
+// `fit`, for a `transform` of that same frame. Python's `transform` encodes
+// every frame with the full-sample means instead, so here both would only cost
+// memory and ship the training data inside every pickle.
+
+/// Fit a `LeaveOneOutEncoder` without keeping any training row.
+pub fn fit_leave_one_out(
+    py: Python<'_>,
+    lock: &RwLock<featrs::LeaveOneOutEncoder>,
+    x: DataFrame,
+    y: DataFrame,
+) -> PyResult<()> {
+    run(py, || {
+        let mut guard = write(lock)?;
+        // One batch gives the encodings of `fit`, bit for bit, without
+        // computing the training rows' own. Its errors speak of batches, so
+        // let `fit` name the problem.
+        if guard.fit_batches([(x.clone(), y.clone())]).is_err() {
+            FitSupervised::fit(&mut *guard, x, y)?;
+        }
+        guard.discard_training_state();
+        Ok(())
+    })
+}
+
+/// Fit a `LeaveOneOutEncoder` and return the leave-one-out encodings of the
+/// training rows, without keeping the rows.
+pub fn fit_transform_leave_one_out(
+    py: Python<'_>,
+    lock: &RwLock<featrs::LeaveOneOutEncoder>,
+    x: DataFrame,
+    y: DataFrame,
+) -> PyResult<PyDataFrame> {
+    run(py, || {
+        let mut guard = write(lock)?;
+        FitSupervised::fit(&mut *guard, x.clone(), y)?;
+        let out = guard.transform(x);
+        guard.discard_training_state();
+        output(out?)
     })
 }
 
@@ -263,7 +307,7 @@ where
 /// native_transformer! {
 ///     /// Docs.
 ///     class StandardScaler(featrs::StandardScaler) {
-///         kind: unsupervised,   // or `supervised`
+///         kind: unsupervised,   // or `supervised`, or `leave_one_out`
 ///         inverse: yes,         // or `no`
 ///         serde: yes,           // or `no`
 ///         #[pyo3(signature = (with_mean = true, with_std = true))]
@@ -388,6 +432,9 @@ macro_rules! __flag {
     (supervised: supervised) => {
         true
     };
+    (supervised: leave_one_out) => {
+        true
+    };
     (supervised: unsupervised) => {
         false
     };
@@ -411,6 +458,10 @@ macro_rules! __fit {
         let y = $crate::native::require_y($y)?;
         $crate::native::fit_supervised($py, $lock, $x, y)
     }};
+    (leave_one_out, $py:expr, $lock:expr, $x:expr, $y:expr) => {{
+        let y = $crate::native::require_y($y)?;
+        $crate::native::fit_leave_one_out($py, $lock, $x, y)
+    }};
 }
 pub(crate) use __fit;
 
@@ -423,6 +474,10 @@ macro_rules! __fit_transform {
     (supervised, $py:expr, $lock:expr, $x:expr, $y:expr) => {{
         let y = $crate::native::require_y($y)?;
         $crate::native::fit_transform_supervised($py, $lock, $x, y)
+    }};
+    (leave_one_out, $py:expr, $lock:expr, $x:expr, $y:expr) => {{
+        let y = $crate::native::require_y($y)?;
+        $crate::native::fit_transform_leave_one_out($py, $lock, $x, y)
     }};
 }
 pub(crate) use __fit_transform;

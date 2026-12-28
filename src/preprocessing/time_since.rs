@@ -14,15 +14,14 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::resolve_datetime_columns;
+use crate::util::{ColumnMap, resolve_datetime_columns};
 use polars::prelude::TimeUnit as PolarsTimeUnit;
+use polars::prelude::arity::unary_elementwise_values;
 use polars::prelude::*;
 
 /// Number of microseconds in one day (used to floor a fixed reference to the
 /// containing day for `Date` columns).
 const MICROS_PER_DAY_I64: i64 = 86_400_000_000;
-/// Number of nanoseconds in one day.
-const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 /// The unit in which elapsed time is expressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,17 +49,6 @@ impl TimeUnit {
             TimeUnit::Hours => "hours",
             TimeUnit::Days => "days",
             TimeUnit::Weeks => "weeks",
-        }
-    }
-
-    /// Nanoseconds per unit.
-    fn nanos_per_unit(self) -> i128 {
-        match self {
-            TimeUnit::Seconds => 1_000_000_000,
-            TimeUnit::Minutes => 60_000_000_000,
-            TimeUnit::Hours => 3_600_000_000_000,
-            TimeUnit::Days => NANOS_PER_DAY,
-            TimeUnit::Weeks => 7 * NANOS_PER_DAY,
         }
     }
 
@@ -294,6 +282,56 @@ fn all_null_error(col: &str, which: &str) -> Error {
     ))
 }
 
+/// Elapsed time since `reference` (in nanoseconds), in units of `UNIT` seconds.
+fn elapsed<const UNIT: i64>(
+    ca: &Int64Chunked,
+    tu: PolarsTimeUnit,
+    reference: i128,
+) -> Float64Chunked {
+    match tu {
+        PolarsTimeUnit::Nanoseconds => elapsed_ticks::<UNIT, 1>(ca, reference),
+        PolarsTimeUnit::Microseconds => elapsed_ticks::<UNIT, 1_000>(ca, reference),
+        PolarsTimeUnit::Milliseconds => elapsed_ticks::<UNIT, 1_000_000>(ca, reference),
+    }
+}
+
+/// [`elapsed`] for ticks of `TICK` nanoseconds.
+fn elapsed_ticks<const UNIT: i64, const TICK: i64>(
+    ca: &Int64Chunked,
+    reference: i128,
+) -> Float64Chunked {
+    let nanos_per_unit = const { UNIT * 1_000_000_000 };
+    let ticks_per_unit = const { UNIT * 1_000_000_000 / TICK };
+    let exact = |v: i64| {
+        // Subtract in nanoseconds so a reference between two native ticks is
+        // not rounded to the column's unit. i128 keeps it exact even for
+        // extreme i64 timestamps.
+        let delta_nanos = i128::from(v) * i128::from(TICK) - reference;
+        // Split before casting so a large nanosecond delta cannot round away
+        // from a representable whole unit.
+        let whole = delta_nanos / i128::from(nanos_per_unit);
+        let remainder = delta_nanos % i128::from(nanos_per_unit);
+        whole as f64 + remainder as f64 / nanos_per_unit as f64
+    };
+    // i128 division is slow. When the reference is a whole number of ticks, the
+    // same two integers come from an i64 division, unless the difference
+    // overflows.
+    let whole_ticks = reference % i128::from(TICK) == 0;
+    match i64::try_from(reference / i128::from(TICK)) {
+        Ok(reference) if whole_ticks => {
+            unary_elementwise_values(ca, |v: i64| match v.checked_sub(reference) {
+                Some(delta) => {
+                    let whole = delta / ticks_per_unit;
+                    let remainder = delta % ticks_per_unit * TICK;
+                    whole as f64 + remainder as f64 / nanos_per_unit as f64
+                }
+                None => exact(v),
+            })
+        }
+        _ => unary_elementwise_values(ca, exact),
+    }
+}
+
 /// Compute the elapsed-time `Float64` series for one column.
 fn elapsed_series(
     s: &Series,
@@ -306,30 +344,21 @@ fn elapsed_series(
 
     let result: ChunkedArray<Float64Type> = match (s.dtype(), reference) {
         (DataType::Date, ReferenceValue::Days(days)) => {
-            let ca = s.to_physical_repr().i32().map_err(c_err)?.clone();
-            ca.iter()
-                .map(|opt| opt.map(|v| unit.convert_days((v as i64 - *days) as f64)))
-                .collect()
+            let physical = s.to_physical_repr();
+            let ca = physical.i32().map_err(c_err)?;
+            unary_elementwise_values(ca, |v| unit.convert_days((i64::from(v) - days) as f64))
         }
         (DataType::Datetime(tu, _), ReferenceValue::Nanos(nanos)) => {
-            let ca = s.to_physical_repr().i64().map_err(c_err)?.clone();
-            let nanos_per_unit = unit.nanos_per_unit();
-            let nanos_per_unit_f64 = nanos_per_unit as f64;
-            ca.iter()
-                .map(|opt| {
-                    opt.map(|v| {
-                        // Subtract in nanoseconds so a reference between two
-                        // native ticks is not rounded to the column's unit.
-                        // i128 keeps it exact even for extreme i64 timestamps.
-                        let delta_nanos = native_to_nanos(v, *tu) - nanos;
-                        // Split before casting so a large nanosecond delta
-                        // cannot round away from a representable whole unit.
-                        let whole = delta_nanos / nanos_per_unit;
-                        let remainder = delta_nanos % nanos_per_unit;
-                        whole as f64 + remainder as f64 / nanos_per_unit_f64
-                    })
-                })
-                .collect()
+            let physical = s.to_physical_repr();
+            let ca = physical.i64().map_err(c_err)?;
+            // One arm per unit, so that each divides by a constant.
+            match unit {
+                TimeUnit::Seconds => elapsed::<1>(ca, *tu, *nanos),
+                TimeUnit::Minutes => elapsed::<60>(ca, *tu, *nanos),
+                TimeUnit::Hours => elapsed::<3_600>(ca, *tu, *nanos),
+                TimeUnit::Days => elapsed::<86_400>(ca, *tu, *nanos),
+                TimeUnit::Weeks => elapsed::<604_800>(ca, *tu, *nanos),
+            }
         }
         (other, _) => {
             return Err(Error::InvalidInput(format!(
@@ -339,7 +368,8 @@ fn elapsed_series(
             )));
         }
     };
-    Ok(result.into_series())
+    // One chunk, however many the input has.
+    Ok(result.rechunk().into_owned().into_series())
 }
 
 impl Fit<DataFrame> for TimeSince {
@@ -412,7 +442,7 @@ impl Transform<DataFrame> for TimeSince {
             ));
         }
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         // The transform input may contain columns absent at fit time; guard
         // against silently overwriting them, mirroring the fit-time check.
@@ -445,7 +475,7 @@ impl Transform<DataFrame> for TimeSince {
                 .map_err(|e| Error::Computation(format!("TimeSince.transform: {e}")))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
@@ -1069,5 +1099,48 @@ mod tests {
         xf.fit(df.clone()).unwrap();
         xf = xf.reference(ReferenceTime::Max);
         assert!(matches!(xf.transform(df).unwrap_err(), Error::NotFitted(_)));
+    }
+
+    /// Every division path must match exact nanosecond arithmetic, bit for bit.
+    #[test]
+    fn elapsed_matches_nanosecond_arithmetic() {
+        let units = [
+            (TimeUnit::Seconds, 1),
+            (TimeUnit::Minutes, 60),
+            (TimeUnit::Hours, 3_600),
+            (TimeUnit::Days, 86_400),
+            (TimeUnit::Weeks, 604_800),
+        ];
+        // The limits overflow an i64 subtraction from most references.
+        let mut values = vec![None, Some(i64::MIN), Some(i64::MAX), Some(0), Some(-1)];
+        values.extend((-50..50).map(|i| Some(T0 + i * 7_919_000_000_123)));
+        for tu in [
+            PolarsTimeUnit::Milliseconds,
+            PolarsTimeUnit::Microseconds,
+            PolarsTimeUnit::Nanoseconds,
+        ] {
+            let s = Int64Chunked::new("t".into(), &values)
+                .into_datetime(tu, None)
+                .into_series();
+            // Whole ticks, a fraction of a tick, and more than i64 ticks.
+            for reference in [0, T0 * 1_000, T0 * 1_000 + 1, -1, i64::MIN, i64::MAX] {
+                for reference in [i128::from(reference), i128::from(reference) * 1_000_000] {
+                    for (unit, seconds) in units {
+                        let nanos = i128::from(seconds) * 1_000_000_000;
+                        let expected = values.iter().map(|v| {
+                            v.map(|v| {
+                                let delta = native_to_nanos(v, tu) - reference;
+                                let part = (delta % nanos) as f64 / nanos as f64;
+                                ((delta / nanos) as f64 + part).to_bits()
+                            })
+                        });
+                        let out = elapsed_series(&s, &ReferenceValue::Nanos(reference), unit, "t");
+                        let out = out.unwrap();
+                        let bits = out.f64().unwrap().iter().map(|v| v.map(f64::to_bits));
+                        assert!(bits.eq(expected), "{tu:?} {reference} {unit:?}");
+                    }
+                }
+            }
+        }
     }
 }
