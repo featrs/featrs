@@ -14,7 +14,7 @@ use crate::traits::output_names::{
     ensure_fitted, ensure_required_present, with_fresh_generated_names,
 };
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::resolve_datetime_columns;
+use crate::util::{ColumnMap, resolve_datetime_columns};
 use polars::prelude::TimeUnit as PolarsTimeUnit;
 use polars::prelude::*;
 
@@ -412,7 +412,7 @@ impl Transform<DataFrame> for TimeSince {
             ));
         }
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         // The transform input may contain columns absent at fit time; guard
         // against silently overwriting them, mirroring the fit-time check.
@@ -445,7 +445,7 @@ impl Transform<DataFrame> for TimeSince {
                 .map_err(|e| Error::Computation(format!("TimeSince.transform: {e}")))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use polars::prelude::{
     ChunkApply, ChunkFilter, ChunkedArray, Column, DataFrame, DataType, Float64Type, IntoSeries,
-    Series, StringChunked,
+    PlHashMap, PlSmallStr, PolarsResult, Series, StringChunked, polars_ensure, polars_err,
 };
 
 use crate::traits::{Error, Result};
@@ -393,6 +393,70 @@ pub(crate) fn check_generated_name_collisions(
         used.insert(name);
     }
     Ok(())
+}
+
+/// A frame that a transformer is adding columns to or replacing columns in.
+///
+/// `DataFrame::with_column`, and `replace` with another dtype, drop the frame's
+/// cached name index. A loop that looks up one column and writes one column
+/// then rehashes every name per step, which is quadratic in the frame width.
+/// This keeps a single index for the whole loop. Like the frame, it frees a
+/// replaced column at once.
+pub(crate) struct ColumnMap {
+    height: usize,
+    columns: Vec<Column>,
+    index: PlHashMap<PlSmallStr, usize>,
+}
+
+impl ColumnMap {
+    pub(crate) fn new(df: DataFrame) -> Self {
+        let height = df.height();
+        let columns = df.into_columns();
+        let index = columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| (column.name().clone(), i))
+            .collect();
+        Self {
+            height,
+            columns,
+            index,
+        }
+    }
+
+    pub(crate) fn column(&self, name: &str) -> PolarsResult<&Column> {
+        match self.index.get(name) {
+            Some(&i) => Ok(&self.columns[i]),
+            None => Err(polars_err!(col_not_found = name)),
+        }
+    }
+
+    /// Replace the column of the same name, or append `column`.
+    pub(crate) fn with_column(&mut self, column: Column) -> PolarsResult<()> {
+        polars_ensure!(
+            column.len() == self.height,
+            ShapeMismatch: "unable to add a column of length {} to a DataFrame of height {}",
+            column.len(), self.height
+        );
+        match self.index.get(column.name()) {
+            Some(&i) => self.columns[i] = column,
+            None => {
+                self.index.insert(column.name().clone(), self.columns.len());
+                self.columns.push(column);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the existing column `name`; the new column takes that name.
+    pub(crate) fn replace(&mut self, name: &str, column: Column) -> PolarsResult<()> {
+        self.column(name)?;
+        self.with_column(column.with_name(name.into()))
+    }
+
+    pub(crate) fn finish(self) -> Result<DataFrame> {
+        DataFrame::new(self.height, self.columns).map_err(|e| Error::Computation(e.to_string()))
+    }
 }
 
 /// The non-null, finite values of a `Float64` column.
@@ -1052,5 +1116,59 @@ mod tests {
         let err = check_output_cells("Test", usize::MAX, 2, usize::MAX).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
         assert!(err.to_string().contains("overflows"), "{err}");
+    }
+
+    fn numbered_frame(width: usize) -> DataFrame {
+        let columns = (0..width)
+            .map(|i| Column::new(format!("c{i}").into(), [i as f64, -1.0]))
+            .collect();
+        DataFrame::new(2, columns).unwrap()
+    }
+
+    proptest::proptest! {
+        /// Looking up, appending and replacing match the same calls on a
+        /// `DataFrame`, including sources written earlier in the loop, repeated
+        /// output names, a changed dtype and missing columns.
+        #[test]
+        fn column_map_matches_a_data_frame(
+            width in 0usize..8,
+            steps in proptest::collection::vec(
+                (0usize..12, 0usize..12, proptest::bool::ANY, proptest::bool::ANY),
+                0..12,
+            ),
+        ) {
+            let mut frame = numbered_frame(width);
+            let mut map = ColumnMap::new(frame.clone());
+            for (i, (source, target, replace, cast)) in steps.into_iter().enumerate() {
+                let (source, target) = (format!("c{source}"), format!("c{target}"));
+                let expected = frame.column(&source).cloned().map_err(|e| e.to_string());
+                let found = map.column(&source).cloned().map_err(|e| e.to_string());
+                proptest::prop_assert_eq!(&found, &expected);
+                let Ok(found) = found else { continue };
+                let mut column = found * (i as f64 + 2.0);
+                if cast {
+                    column = column.cast(&DataType::Float32).unwrap();
+                }
+                let (expected, written) = if replace {
+                    (
+                        frame.replace(&target, column.clone()).map(drop),
+                        map.replace(&target, column),
+                    )
+                } else {
+                    let column = column.with_name(target.into());
+                    (
+                        frame.with_column(column.clone()).map(drop),
+                        map.with_column(column),
+                    )
+                };
+                proptest::prop_assert_eq!(
+                    written.map_err(|e| e.to_string()),
+                    expected.map_err(|e| e.to_string())
+                );
+            }
+            let out = map.finish().unwrap();
+            proptest::prop_assert_eq!(out.schema(), frame.schema());
+            proptest::prop_assert!(out.equals_missing(&frame));
+        }
     }
 }

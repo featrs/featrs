@@ -7,7 +7,7 @@ use super::statistics::{window_mean, window_std_dev, window_sum};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::DEFAULT_MAX_ROLLING_WORK;
+use crate::util::{ColumnMap, DEFAULT_MAX_ROLLING_WORK};
 use polars::prelude::*;
 
 use super::{OutputNamePlanner, column_names, ensure_new_column, null_unrepresentable};
@@ -123,8 +123,8 @@ impl RollingAggregator {
         self
     }
 
-    fn source<'a>(frame: &'a DataFrame, col: &str) -> Result<&'a Column> {
-        frame.column(col).map_err(|e| {
+    fn source<'a>(found: PolarsResult<&'a Column>, col: &str) -> Result<&'a Column> {
+        found.map_err(|e| {
             Error::InvalidInput(format!(
                 "RollingAggregator.transform: column '{col}' not found. {e}"
             ))
@@ -142,7 +142,7 @@ impl RollingAggregator {
             budget.charge(self.columns.len(), x.height())?;
         } else if x.height() >= self.window_size {
             for name in &self.columns {
-                let col = Self::source(x, name)?;
+                let col = Self::source(x.column(name), name)?;
                 let nulls = col.null_count();
                 let windows = if nulls == 0 {
                     x.height() - self.window_size + 1
@@ -373,10 +373,10 @@ impl Transform<DataFrame> for RollingAggregator {
             return Err(Error::NotFitted("RollingAggregator".into()));
         }
         let mut budget = self.reserve_work(&x)?;
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
 
         for col in &self.columns {
-            let s = Self::source(&out, col)?.as_materialized_series();
+            let s = Self::source(out.column(col), col)?.as_materialized_series();
             let rolled_name = self.generated_name(col);
             ensure_new_column(&out, &rolled_name, "RollingAggregator")?;
             let rolled = self.rolling_series(s, &mut budget)?;
@@ -386,7 +386,7 @@ impl Transform<DataFrame> for RollingAggregator {
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 

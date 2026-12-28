@@ -10,6 +10,7 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_required_present, identity_names};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, FitSupervised, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 use std::collections::HashMap;
 
@@ -516,7 +517,7 @@ impl Transform<DataFrame> for TargetEncoder {
                 }
             };
 
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
         for (name, mapping) in names.iter().zip(encodings.iter()) {
             let encoded = {
                 let s = out.column(name.as_str()).map_err(|e| {
@@ -553,7 +554,7 @@ impl Transform<DataFrame> for TargetEncoder {
             })?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 

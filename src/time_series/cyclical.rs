@@ -7,6 +7,7 @@
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 use std::collections::HashSet;
 
@@ -161,7 +162,7 @@ impl Transform<DataFrame> for CyclicalEncoder {
         if !self.fitted {
             return Err(Error::NotFitted("CyclicalEncoder".into()));
         }
-        let mut out = x;
+        let mut out = ColumnMap::new(x);
         let two_pi = 2.0 * std::f64::consts::PI;
 
         for (col, period) in &self.columns {
@@ -206,7 +207,7 @@ impl Transform<DataFrame> for CyclicalEncoder {
             .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 

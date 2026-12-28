@@ -8,6 +8,7 @@ use super::statistics::{ExactSum, RunningStdDev};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
+use crate::util::ColumnMap;
 use polars::prelude::*;
 
 use super::{OutputNamePlanner, column_names, ensure_new_column, null_unrepresentable};
@@ -230,7 +231,7 @@ impl Transform<DataFrame> for ExpandingAggregator {
         if !self.fitted {
             return Err(Error::NotFitted("ExpandingAggregator".into()));
         }
-        let mut out = x.clone();
+        let mut out = ColumnMap::new(x.clone());
 
         for col in &self.columns {
             // Read each source from the input `x`, not the growing output
@@ -253,7 +254,7 @@ impl Transform<DataFrame> for ExpandingAggregator {
                 .map_err(|e| Error::Computation(e.to_string()))?;
         }
 
-        Ok(out)
+        out.finish()
     }
 }
 
