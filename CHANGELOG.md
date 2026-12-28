@@ -132,13 +132,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `FClassif` leaves out rows with a `NaN` or infinite feature value, as it does
-  nulls and as `FRegression` does. A single `NaN` used to rank the column last,
-  and an infinity was an error (#740).
+- `DatetimeFeatures.transform` no longer panics on a column with a timezone
+  and a null whose stored value is out of range, as in a pandas column with
+  `NaT`. A null gives null features. A `Datetime` that is not null and lies
+  outside the years -262143 to 262142 in UTC returns `Error::InvalidInput`
+  instead of panicking (#785).
+- `QuantileTransformer` finds the whole run of equal fitted quantiles that a
+  frequent value leaves, and gives the value the middle rank of that run.
+  Rounding could leave the run out of order, and the rank could then be far
+  off (0.98 instead of 0.58 in one case). The fitted quantiles now always
+  ascend, and some others change in the last digit. Refit a saved transformer
+  to get the corrected quantiles (#786).
 - `AutoScaler` no longer chooses a different scaler when the same data is in
   smaller units. It compared the standard deviation and the IQR with a fixed
   `1e-12`; a column now counts as constant when its minimum equals its
   maximum, as in `StandardScaler` (#742).
+- `FClassif` leaves out rows with a `NaN` or infinite feature value, as it does
+  nulls and as `FRegression` does. A single `NaN` used to rank the column last,
+  and an infinity was an error (#740).
 - `CachedPipeline` names itself, not `Pipeline`, when a step returns the wrong
   number of rows or no columns (#745).
 - `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step
