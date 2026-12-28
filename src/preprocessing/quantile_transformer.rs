@@ -467,7 +467,8 @@ impl HasInverse for QuantileTransformer {}
 /// so we avoid the asymptotes.
 const PROBIT_EPSILON: f64 = 1e-15;
 
-/// Compute `n_quantiles` evenly-spaced quantile references from a sorted slice.
+/// Compute `n_quantiles` evenly-spaced quantile references from a sorted slice,
+/// in ascending order.
 ///
 /// Uses linear interpolation between adjacent values (matching scikit-learn's
 /// `np.percentile(..., interpolation='linear')`).
@@ -479,14 +480,26 @@ fn compute_quantile_references(sorted: &[f64], n_quantiles: usize) -> Vec<f64> {
         return vec![percentile_at(sorted, 0.5)];
     }
     let mut refs = Vec::with_capacity(n_quantiles);
+    let mut largest = f64::NEG_INFINITY;
     for i in 0..n_quantiles {
         let q = i as f64 / (n_quantiles - 1) as f64;
-        refs.push(percentile_at(sorted, q));
+        // Between the same two values, rounding can put a later quantile a step
+        // below an earlier one.
+        let quantile = percentile_at(sorted, q);
+        if quantile > largest {
+            largest = quantile;
+        }
+        refs.push(largest);
     }
     refs
 }
 
 /// Compute the `q`-quantile (0 ≤ q ≤ 1) from a sorted slice using linear interpolation.
+///
+/// The result lies between the two values around the quantile, so between two
+/// equal values it is that value. Rounding alone would not ensure that, and the
+/// references inside a run of ties have to be equal for the run to be found
+/// (#786).
 fn percentile_at(sorted: &[f64], q: f64) -> f64 {
     let n = sorted.len();
     if n == 1 {
@@ -499,7 +512,8 @@ fn percentile_at(sorted: &[f64], q: f64) -> f64 {
         sorted[lo]
     } else {
         let frac = pos - lo as f64;
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+        let between = sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+        between.clamp(sorted[lo], sorted[hi])
     }
 }
 
@@ -578,8 +592,9 @@ fn interpolate_rank(v: f64, lo: usize, references: &[f64]) -> f64 {
 /// A reference grid prepared for ranking many values, with the same result as
 /// [`map_value_to_rank`].
 ///
-/// Interpolation can leave tied references out of order by one rounding step,
-/// and what a binary search finds in such a grid depends on its path. The path
+/// A grid fitted before #786 was fixed, and saved since, can have tied references
+/// out of order by one rounding step, and what a binary search finds in such a
+/// grid depends on its path. The path
 /// depends only on how the value compares with each reference, so the search
 /// runs once for each distinct reference and for each gap between two of them.
 struct RankTable<'a> {
@@ -743,7 +758,7 @@ mod tests {
     /// `--features parallel`. Its parts are too short for either.
     #[test]
     fn test_a_long_column_gets_the_ranks_of_its_parts() {
-        // Interpolating between the many ties at 0.91 misses it by a step.
+        // Interpolating between the many ties at 0.91 can round away from it.
         let cell = |i: usize| match i % 5 {
             0 => (i * 7919 % 100_003) as f64 / 1e5,
             _ => 0.91,
@@ -753,7 +768,7 @@ mod tests {
             let mut qt = QuantileTransformer::new().output_distribution(output);
             qt.fit(long.clone()).unwrap();
             let grid = &qt.references.as_ref().unwrap()[0].references;
-            assert!(!grid.is_sorted(), "the grid should be out of order");
+            assert!(grid.is_sorted());
             let whole = column_values(&qt.transform(long.clone()).unwrap(), "x");
             for start in (0..100_000).step_by(1000) {
                 let part = qt.transform(long.slice(start as i64, 1000)).unwrap();
@@ -775,6 +790,51 @@ mod tests {
         qt.fit(make_test_df()).unwrap();
         let expected: [(&str, &[f64]); 2] = [("a", &[1.0, 3.0, 5.0]), ("b", &[10.0, 30.0, 50.0])];
         assert_eq!(qt.quantiles().unwrap(), expected);
+    }
+
+    proptest::proptest! {
+        /// #786: a value that fills a run of references gets its middle rank.
+        #[test]
+        fn prop_references_ascend_and_ties_stay_equal(
+            common in -1e3f64..1e3,
+            ties in 1usize..400,
+            others in proptest::collection::vec(-1e3f64..1e3, 1..100),
+            n_quantiles in 2usize..300,
+        ) {
+            let mut sorted = others;
+            sorted.extend(std::iter::repeat_n(common, ties));
+            sorted.sort_by(f64::total_cmp);
+            let references = compute_quantile_references(&sorted, n_quantiles);
+            proptest::prop_assert!(references.is_sorted());
+
+            // The references whose two neighbours are both `common`.
+            let first = sorted.partition_point(|v| *v < common) as f64;
+            let last = sorted.partition_point(|v| *v <= common) as f64 - 1.0;
+            for (i, reference) in references.iter().enumerate() {
+                let q = i as f64 / (n_quantiles - 1) as f64;
+                let at = q * (sorted.len() - 1) as f64;
+                if first <= at && at <= last {
+                    proptest::prop_assert_eq!(*reference, common);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_dominant_value_gets_the_same_rank_for_every_grid() {
+        // 80% of the rows are 0.91, above 0.18 of the rows (#786).
+        let cell = |i: usize| match i % 5 {
+            0 => (i / 5) as f64 / 2000.0,
+            _ => 0.91,
+        };
+        let df = make_single_col(&(0..10_000).map(cell).collect::<Vec<_>>());
+        for n_quantiles in (100..=1000).step_by(100) {
+            let mut qt = QuantileTransformer::new().n_quantiles(n_quantiles);
+            qt.fit(df.clone()).unwrap();
+            let out = qt.transform(make_single_col(&[0.91; 3])).unwrap();
+            let rank = column_values(&out, "x")[0];
+            assert!((rank - 0.582).abs() < 0.01, "{n_quantiles}: {rank}");
+        }
     }
 
     #[test]
