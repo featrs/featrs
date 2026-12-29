@@ -57,13 +57,29 @@
 //!
 //! The mean, minimum and maximum stay exact in all three cases, except for the
 //! subnormal mean. The minimum and maximum of a zero and a negative zero keep
-//! whichever was added first.
+//! whichever was added first, on every platform.
 
 use super::batch_columns::{BatchColumns, batch_column, for_each_task};
 use crate::traits::{Error, Result};
 use polars::prelude::*;
 #[cfg(feature = "quantiles")]
 use tdigest::TDigest;
+
+/// `f64::min` leaves the sign of a tie between `0.0` and `-0.0` to the
+/// platform. Return `a` when the two compare equal, so the first value keeps
+/// its sign.
+#[inline]
+fn min_keep_first(a: f64, b: f64) -> f64 {
+    if a <= b || b.is_nan() { a } else { b }
+}
+
+/// `f64::max` leaves the sign of a tie between `0.0` and `-0.0` to the
+/// platform. Return `a` when the two compare equal, so the first value keeps
+/// its sign.
+#[inline]
+fn max_keep_first(a: f64, b: f64) -> f64 {
+    if a >= b || b.is_nan() { a } else { b }
+}
 
 /// Running count, mean, variance, minimum and maximum of a stream of values.
 ///
@@ -163,8 +179,8 @@ impl OnlineStatistics {
             self.min = x;
             self.max = x;
         } else {
-            self.min = self.min.min(x);
-            self.max = self.max.max(x);
+            self.min = min_keep_first(self.min, x);
+            self.max = max_keep_first(self.max, x);
         }
         self.count += 1;
         (self.origin, self.quarter_mean) = rebased(self.origin, self.quarter_mean, x);
@@ -287,8 +303,8 @@ impl OnlineStatistics {
         // the result itself is not representable.
         self.quarter_m2 += other.quarter_m2 + (delta * (n_self / n)) * delta * n_other;
         self.count = total;
-        self.min = self.min.min(other.min);
-        self.max = self.max.max(other.max);
+        self.min = min_keep_first(self.min, other.min);
+        self.max = max_keep_first(self.max, other.max);
     }
 
     /// Number of finite values added.
@@ -693,8 +709,8 @@ impl Lanes {
             );
             // The same calls as in `add`, so that a tie of both zeros keeps the
             // same one.
-            self.min[l] = self.min[l].min(or(self.min[l], x));
-            self.max[l] = self.max[l].max(or(self.max[l], x));
+            self.min[l] = min_keep_first(self.min[l], or(self.min[l], x));
+            self.max[l] = max_keep_first(self.max[l], or(self.max[l], x));
         }
         true
     }
@@ -747,6 +763,36 @@ mod tests {
         assert_eq!(s.population_variance(), 0.0);
         assert!(s.variance().is_nan(), "sample variance needs two values");
         assert!(s.std().is_nan());
+    }
+
+    /// A tie between `0.0` and `-0.0` keeps the sign of the value added
+    /// first, whichever order the two arrive in.
+    #[test]
+    fn test_tied_zeros_keep_the_first_value() {
+        for (xs, negative) in [([0.0, -0.0], false), ([-0.0, 0.0], true)] {
+            let s = stats_of(&xs);
+            assert_eq!(s.min(), 0.0);
+            assert_eq!(s.max(), 0.0);
+            assert_eq!(s.min().is_sign_negative(), negative, "min for {xs:?}");
+            assert_eq!(s.max().is_sign_negative(), negative, "max for {xs:?}");
+        }
+    }
+
+    /// Merging two accumulators applies the same rule: the left side was
+    /// added first, so its zero keeps its sign on a tie.
+    #[test]
+    fn test_tied_zeros_in_merge_keep_the_left_side() {
+        let mut left = stats_of(&[0.0]);
+        left.merge(&stats_of(&[-0.0])).unwrap();
+        assert_eq!((left.min(), left.max()), (0.0, 0.0));
+        assert!(!left.min().is_sign_negative());
+        assert!(!left.max().is_sign_negative());
+
+        let mut right = stats_of(&[-0.0]);
+        right.merge(&stats_of(&[0.0])).unwrap();
+        assert_eq!((right.min(), right.max()), (-0.0, -0.0));
+        assert!(right.min().is_sign_negative());
+        assert!(right.max().is_sign_negative());
     }
 
     #[test]
