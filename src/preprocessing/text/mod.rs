@@ -122,13 +122,15 @@ fn count_frame(terms: &[String], counts: Vec<Vec<f64>>, n_rows: usize) -> Result
     DataFrame::new(n_rows, columns).map_err(|e| Error::Computation(e.to_string()))
 }
 
-/// Check that `terms` and `vocabulary` describe the same columns.
+/// Check that `terms` and `vocabulary` describe the same columns. `fit` never
+/// learns an empty term.
 fn check_vocabulary(vocabulary: &HashMap<String, u32>, terms: &[String], who: &str) -> Result<()> {
     let matching = vocabulary.len() == terms.len()
         && terms.iter().enumerate().all(|(i, term)| {
-            vocabulary
-                .get(term)
-                .is_some_and(|&index| index as usize == i)
+            !term.is_empty()
+                && vocabulary
+                    .get(term)
+                    .is_some_and(|&index| index as usize == i)
         });
     ensure_consistent(matching, who)
 }

@@ -1206,10 +1206,10 @@ impl Default for BinaryEncoder {
     }
 }
 
-/// Whether every fitted column has a bit count, and none is wider than the
+/// Whether every fitted column has a bit count from 1 to the width of the
 /// `u32` category IDs.
 fn valid_bits(names: &[String], bits: &[usize]) -> bool {
-    names.len() == bits.len() && bits.iter().all(|&b| b <= u32::BITS as usize)
+    names.len() == bits.len() && bits.iter().all(|b| (1..=u32::BITS as usize).contains(b))
 }
 
 /// Reject a frame whose binary-encoded output would repeat a column name.

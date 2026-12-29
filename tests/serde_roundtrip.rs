@@ -1028,6 +1028,7 @@ fn inconsistent_state_is_an_error() {
     for (field, value) in [
         ("n_bits", json!([])),
         ("n_bits", json!([64, 64])),
+        ("n_bits", json!([0, 0])),
         ("category_ids", json!([])),
     ] {
         let t = load_edited(BinaryEncoder::new(), df.clone(), |s| {
@@ -1065,8 +1066,16 @@ fn inconsistent_state_is_an_error() {
     assert_inconsistent(t.transform(df.clone()), "MaxAbsScaler");
     assert_inconsistent(t.inverse_transform(df.clone()), "MaxAbsScaler inverse");
 
-    for mode in [EncodeMode::Ordinal, EncodeMode::OneHot] {
-        for edges in [json!([]), json!([1.0])] {
+    for (mode, edges) in [
+        (EncodeMode::Ordinal, vec![json!([]), json!([1.0])]),
+        (EncodeMode::OneHot, vec![json!([]), json!([1.0])]),
+        // With one bin, dropping the first would leave no column.
+        (
+            EncodeMode::OneHotDropFirst,
+            vec![json!([]), json!([1.0]), json!([1.0, 2.0])],
+        ),
+    ] {
+        for edges in edges {
             let bins = KBinsDiscretizer::new().n_bins(2).encode(mode);
             let t = load_edited(bins, df.clone(), |s| {
                 s["bin_edges"][0]["edges"] = edges.clone()
@@ -1096,5 +1105,41 @@ fn inconsistent_state_is_an_error() {
             edit(&mut s["count_vectorizer"])
         });
         assert_inconsistent(t.transform(df.clone()), "TFIDFVectorizer");
+    }
+
+    // `fit` never learns an empty term.
+    let empty_term = |s: &mut serde_json::Value| {
+        s["terms"] = json!([""]);
+        s["vocabulary"] = json!({"": 0});
+    };
+    let t = load_edited(
+        CharacterNGramVectorizer::new().column(&column),
+        df.clone(),
+        empty_term,
+    );
+    assert_inconsistent(
+        t.transform(df.clone()),
+        "CharacterNGramVectorizer empty term",
+    );
+
+    // A weight too few, and weights for an empty vocabulary.
+    for empty in [false, true] {
+        let t = load_edited(TFIDFVectorizer::new().column(&column), df.clone(), |s| {
+            if empty {
+                s["count_vectorizer"]["terms"] = json!([]);
+                s["count_vectorizer"]["vocabulary"] = json!({});
+            } else {
+                s["idf"].as_array_mut().unwrap().pop();
+            }
+        });
+        match t.transform(df.clone()) {
+            Err(Error::Computation(message)) => {
+                assert!(
+                    message.contains("inverse document frequencies"),
+                    "{message}"
+                )
+            }
+            other => panic!("TFIDFVectorizer idf: expected an error, got {other:?}"),
+        }
     }
 }
