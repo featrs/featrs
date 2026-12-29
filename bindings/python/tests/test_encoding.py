@@ -872,3 +872,11 @@ def test_categorical_columns_that_are_not_encoded_keep_their_dtype() -> None:
     assert marked.select(X.columns).schema == X.schema
     cleaned = featrs.StringCleaner(columns=["cat"], trim=True).fit_transform(X)
     assert cleaned.schema == {"cat": pl.String, "text": pl.String, "other": cat.dtype}
+    # A plain string selects the column of that name, not one whose name it contains.
+    X = pl.DataFrame({"category": cat, "cat": cat})
+    for grouper in (
+        featrs.StringCleaner(columns="category"),
+        featrs.RareCategoryGrouper(columns="category", min_frequency=1),
+    ):
+        out = grouper.fit_transform(X)
+        assert out.schema == {"category": pl.String, "cat": cat.dtype}
