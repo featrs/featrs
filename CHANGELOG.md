@@ -132,6 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A batch that fails in `FitPartial::fit_batches` now drops the statistics of
+  the batches before it, so a later `finalize_fit` returns an error instead of
+  fitting on part of the data (#789).
 - Python: NumPy output is always writeable and never shares memory with the
   input. A selector that kept every column, such as `VarianceThreshold` or
   `CorrelationThreshold`, returned a read-only array, and for Fortran-order

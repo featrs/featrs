@@ -524,3 +524,13 @@ fn variance_threshold_nothing_selected_error_matches_fit() {
         "got: {eager_err}"
     );
 }
+
+/// A rejected batch leaves nothing for `finalize_fit` to fit on (issue #789).
+#[test]
+fn failed_fit_batches_drops_the_earlier_batches() {
+    let parts = batches(2_000, 2);
+    let bad = df!("y" => [1.0, 2.0]).unwrap();
+    let mut scaler = StandardScaler::new();
+    assert!(scaler.fit_batches([parts[0].clone(), bad]).is_err());
+    assert!(scaler.finalize_fit().is_err());
+}

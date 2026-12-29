@@ -109,6 +109,9 @@ pub trait FitPartial<X> {
     /// Equivalent to [`reset_partial_fit`](Self::reset_partial_fit), one
     /// [`partial_fit`](Self::partial_fit) per batch, then
     /// [`finalize_fit`](Self::finalize_fit).
+    ///
+    /// A batch that `partial_fit` rejects drops the statistics of the batches
+    /// before it, so a later `finalize_fit` cannot fit on part of the data.
     fn fit_batches<I>(&mut self, batches: I) -> Result<()>
     where
         I: IntoIterator<Item = X>,
@@ -116,7 +119,10 @@ pub trait FitPartial<X> {
     {
         self.reset_partial_fit();
         for batch in batches {
-            self.partial_fit(batch)?;
+            if let Err(error) = self.partial_fit(batch) {
+                self.reset_partial_fit();
+                return Err(error);
+            }
         }
         self.finalize_fit()
     }
