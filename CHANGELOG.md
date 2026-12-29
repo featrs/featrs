@@ -135,6 +135,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A batch that fails in `FitPartial::fit_batches` now drops the statistics of
   the batches before it, so a later `finalize_fit` returns an error instead of
   fitting on part of the data (#789).
+- Python: NumPy output is always writeable and never shares memory with the
+  input. A selector that kept every column, such as `VarianceThreshold` or
+  `CorrelationThreshold`, returned a read-only array, and for Fortran-order
+  `float64` input that array was a view of the caller's data (#787).
 - `DatetimeFeatures.transform` no longer panics on a column with a timezone
   and a null whose stored value is out of range, as in a pandas column with
   `NaT`. A null gives null features. A `Datetime` that is not null and lies
@@ -150,6 +154,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   smaller units. It compared the standard deviation and the IQR with a fixed
   `1e-12`; a column now counts as constant when its minimum equals its
   maximum, as in `StandardScaler` (#742).
+- `FClassif` leaves out rows with a `NaN` or infinite feature value, as it does
+  nulls and as `FRegression` does. A single `NaN` used to rank the column last,
+  and an infinity was an error (#740).
 - `CachedPipeline` names itself, not `Pipeline`, when a step returns the wrong
   number of rows or no columns (#745).
 - `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step

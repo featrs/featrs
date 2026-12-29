@@ -856,3 +856,43 @@ proptest! {
         assert_no_violations("wild", &df);
     }
 }
+
+/// A `NaN` or infinite feature value is left out like a null, so the column
+/// keeps its score and its rank (gh-740).
+#[test]
+fn f_classif_leaves_out_non_finite_rows() {
+    use featrs::feature_selection::select_kbest::{FClassif, SelectKBest};
+    use featrs::feature_selection::select_percentile::SelectPercentile;
+    use featrs::traits::FitSupervised;
+
+    let target = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let y = DataFrame::new(8, vec![Series::new("y".into(), &target).into()]).unwrap();
+    let frame = |cell: Option<f64>| {
+        let mut signal = [0.0, 0.1, 0.2, 0.3, 10.0, 10.1, 10.2, 10.3].map(Some);
+        signal[3] = cell;
+        let noise = [1.0, 4.0, 2.0, 3.0, 2.0, 4.0, 1.0, 5.0];
+        let columns = vec![
+            Series::new("signal".into(), &signal).into(),
+            Series::new("noise".into(), &noise).into(),
+        ];
+        DataFrame::new(8, columns).unwrap()
+    };
+    let mut expected = SelectKBest::new(1, Box::new(FClassif::new()));
+    expected.fit(frame(None), y.clone()).unwrap();
+    assert_eq!(expected.scores().unwrap()[0].0, "signal");
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut k_best = SelectKBest::new(1, Box::new(FClassif::new()));
+        k_best.fit(frame(Some(bad)), y.clone()).unwrap();
+        assert_eq!(k_best.scores(), expected.scores(), "{bad}");
+
+        let mut percentile = SelectPercentile::new().percentile(50.0);
+        percentile.fit(frame(Some(bad)), y.clone()).unwrap();
+        assert_eq!(percentile.scores(), expected.scores(), "{bad}");
+
+        let all_bad = Series::new("all_bad".into(), &[bad; 8]).into();
+        let x = DataFrame::new(8, vec![all_bad]).unwrap();
+        let err = k_best.fit(x, y.clone()).unwrap_err().to_string();
+        assert!(err.contains("'all_bad' has no finite values"), "{err}");
+    }
+}
