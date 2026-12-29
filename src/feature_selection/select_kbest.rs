@@ -98,9 +98,9 @@ pub(crate) mod score_fn_serde {
 /// is the within-group sum of squares. Higher F-values indicate stronger
 /// class separation. With positive residual degrees of freedom, a feature
 /// with zero within-class variance and non-zero between-class variance scores
-/// positive infinity. A constant feature scores zero. Rows with a null feature
-/// value or null target are excluded per column, and the degrees of freedom are
-/// computed from the remaining observations. A feature with no usable values,
+/// positive infinity. A constant feature scores zero. Rows with a null, `NaN` or
+/// infinite feature value, or a null target, are excluded per column, and the
+/// degrees of freedom are computed from the remaining observations. A feature with no usable values,
 /// or with fewer than two observed target classes, is rejected. If each
 /// observed class has just one row, the F-statistic is undefined and the
 /// feature scores zero. Deviations outside the finite `f64` range are rejected
@@ -246,8 +246,7 @@ impl ClassGroups {
 ///
 /// Every sum adds the same terms in the same order, so the score has the same
 /// bits. `None` means the column must go through [`f_from_labels`]: it has an
-/// error to report, or a non-finite value, whose `NaN` score carries a sign
-/// that depends on how the operations are compiled.
+/// error to report, or a non-finite value, whose row is left out there.
 fn f_from_groups(ca: &Float64Chunked, y_vals: &[Option<f64>], groups: &ClassGroups) -> Option<f64> {
     let ca = ca.rechunk();
     let array = ca.downcast_as_array();
@@ -369,13 +368,14 @@ fn f_from_labels(name: &str, ca: &Float64Chunked, y_vals: &[Option<f64>]) -> Res
         .iter()
         .zip(y_vals)
         .filter_map(|(xv, &yv)| match (xv, yv) {
-            (Some(value), Some(target)) => Some((value, target)),
+            (Some(value), Some(target)) if value.is_finite() => Some((value, target)),
             _ => None,
         })
         .collect();
     if observed.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "FClassif: column '{name}' has no non-null values. Impute or drop it first."
+            "FClassif: column '{name}' has no finite values on rows with a target. \
+             Impute or drop it first."
         )));
     }
 
@@ -384,8 +384,8 @@ fn f_from_labels(name: &str, ca: &Float64Chunked, y_vals: &[Option<f64>]) -> Res
     observed_classes.dedup();
     if observed_classes.len() < 2 {
         return Err(Error::InvalidInput(format!(
-            "FClassif: column '{name}' has only one target class after excluding nulls. \
-             Impute or drop it first."
+            "FClassif: column '{name}' has only one target class after excluding \
+             rows with a null, NaN or infinite value. Impute or drop it first."
         )));
     }
     let df_within = observed.len() - observed_classes.len();
@@ -1483,7 +1483,7 @@ mod tests {
 
         let error = FClassif::new().score(&features, &target).unwrap_err();
 
-        assert!(error.to_string().contains("no non-null values"));
+        assert!(error.to_string().contains("no finite values"));
     }
 
     #[test]
