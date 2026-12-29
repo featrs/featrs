@@ -126,6 +126,19 @@ def test_fortran_float64_array_is_not_copied() -> None:
     assert np.shares_memory(_columns_major(arr), arr)
 
 
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("cls", [featrs.VarianceThreshold, featrs.CorrelationThreshold])
+def test_numpy_output_of_a_pass_through_selector_is_a_writeable_copy(cls: type, order: str) -> None:
+    # Both selectors keep every column, so the input's buffers reach the output.
+    X = np.array(np.random.default_rng(0).normal(size=(1000, 3)), order=order)
+    expected = X.copy()
+    out = cls().fit(X).transform(X)
+    assert out.flags.writeable
+    assert not np.shares_memory(out, X)
+    X[0, 0] = 99.0
+    np.testing.assert_array_equal(out, expected)
+
+
 def test_list_of_lists_and_array_like() -> None:
     out = featrs.MinMaxScaler().fit_transform([[0.0, 1.0], [2.0, 3.0]])
     np.testing.assert_allclose(out, [[0.0, 0.0], [1.0, 1.0]])
