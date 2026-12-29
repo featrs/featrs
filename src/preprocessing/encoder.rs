@@ -1353,7 +1353,12 @@ impl Transform<DataFrame> for BinaryEncoder {
             "transform",
         )?;
         ensure_consistent(
-            ids.len() == names.len() && valid_bits(names, bits),
+            ids.len() == names.len()
+                && valid_bits(names, bits)
+                && ids.iter().zip(bits).all(|(ids, &width)| {
+                    // An ID wider than its bits would share another one's code.
+                    ids.values().all(|&id| u64::from(id) >> width == 0)
+                }),
             "BinaryEncoder",
         )?;
 

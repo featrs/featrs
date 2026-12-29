@@ -894,6 +894,9 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
             }
         };
 
+        let encodings = self.encodings.as_ref().map_or(0, |e| e.len());
+        ensure_consistent(names.len() == encodings, "LeaveOneOutEncoder")?;
+
         // The per-row leave-one-out encodings are only meaningful for the exact
         // training frame. Detect it by matching every training column by name,
         // value-for-value including nulls, in any order — so a column reorder of

@@ -1040,6 +1040,13 @@ fn inconsistent_state_is_an_error() {
         }
     }
 
+    // Four categories need two bits.
+    let four = df!("c" => ["a", "b", "c", "d"]).unwrap();
+    let t = load_edited(BinaryEncoder::new(), four.clone(), |s| {
+        s["n_bits"] = json!([1])
+    });
+    assert_inconsistent(t.transform(four), "BinaryEncoder narrow");
+
     let t = load_edited(FrequencyEncoder::new(), df.clone(), |s| {
         s["mappings"] = json!([])
     });
@@ -1055,6 +1062,10 @@ fn inconsistent_state_is_an_error() {
     let mut loo = LeaveOneOutEncoder::new();
     loo.fit(df.clone(), y_binary()).unwrap();
     let mut state = serde_json::to_value(&loo).unwrap();
+    let mut no_names = state.clone();
+    no_names["column_names"] = json!([]);
+    let unnamed: LeaveOneOutEncoder = serde_json::from_value(no_names).unwrap();
+    assert_inconsistent(unnamed.transform(df.clone()), "LeaveOneOutEncoder training");
     state["encodings"] = json!([]);
     let loo: LeaveOneOutEncoder = serde_json::from_value(state).unwrap();
     assert_inconsistent(loo.transform_unseen(df), "LeaveOneOutEncoder");
@@ -1121,6 +1132,13 @@ fn inconsistent_state_is_an_error() {
         t.transform(df.clone()),
         "CharacterNGramVectorizer empty term",
     );
+
+    for range in [json!([0, 0]), json!([2, 1])] {
+        let t = load_edited(CountVectorizer::new().column(&column), df.clone(), |s| {
+            s["ngram_range"] = range.clone()
+        });
+        assert_inconsistent(t.transform(df.clone()), "CountVectorizer ngram_range");
+    }
 
     // A weight too few, and weights for an empty vocabulary.
     for empty in [false, true] {
