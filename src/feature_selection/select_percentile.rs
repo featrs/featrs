@@ -646,7 +646,7 @@ mod tests {
         );
     }
 
-    /// An `f32` rounds the first four percentages up, which must not add a
+    /// An `f32` rounds the first five percentages up, which must not add a
     /// column to a whole number of columns (gh-741).
     #[test]
     fn test_percentile_rounded_by_f32_keeps_whole_count() {
@@ -662,7 +662,8 @@ mod tests {
             (0.8_f32, 125, 1),
             (1.6, 125, 2),
             (0.1, 1000, 1),
-            ((100.0_f64 / 13.0) as f32, 13, 1),
+            ((100.0_f64 / 31.0) as f32, 31, 1),
+            ((300.0_f64 / 7.0) as f32, 7, 3),
             // Not a rounding matter: the next `f32` above 28 keeps one more.
             (28.0_f32.next_up(), 25, 8),
             (((100.0_f64 / 7.0) as f32).next_up(), 7, 2),
