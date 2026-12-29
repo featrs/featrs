@@ -15,7 +15,8 @@ Copy behaviour (measured in ``benchmarks/conversion.py``; see
   and needs ``pyarrow``.
 * **numpy.ndarray** (and anything ``numpy.asarray`` accepts): copied into one
   Polars column per feature. Output is built with
-  ``polars.DataFrame.to_numpy``, which copies into a new 2-D array.
+  ``polars.DataFrame.to_numpy(writable=True)``: a new, writeable 2-D array that
+  never shares memory with the input.
 
 Missing values: Polars separates ``null`` (missing) from ``NaN`` (a float
 value). NumPy and pandas have no ``null`` for floats, so ``NaN`` in NumPy or
@@ -292,7 +293,12 @@ def from_polars(
     if kind == "polars":
         return df
     if kind == "numpy":
-        return np.empty((n_rows, 0)) if empty and n_rows is not None else df.to_numpy()
+        if empty and n_rows is not None:
+            return np.empty((n_rows, 0))
+        # When the columns are already adjacent in memory, a plain ``to_numpy``
+        # returns a read-only view of them, which can be the caller's own array.
+        # ``writable`` copies in that case only.
+        return df.to_numpy(writable=True)
     try:
         out = df.to_pandas()
     except ModuleNotFoundError as e:  # pragma: no cover - depends on environment
