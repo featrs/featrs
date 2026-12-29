@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python: NumPy output is always writeable and never shares memory with the
+  input. A selector that kept every column, such as `VarianceThreshold` or
+  `CorrelationThreshold`, returned a read-only array, and for Fortran-order
+  `float64` input that array was a view of the caller's data (#787).
 - `DatetimeFeatures.transform` no longer panics on a column with a timezone
   and a null whose stored value is out of range, as in a pandas column with
   `NaT`. A null gives null features. A `Datetime` that is not null and lies

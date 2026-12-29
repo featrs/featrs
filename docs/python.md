@@ -144,7 +144,7 @@ sequenceDiagram
 | `polars.DataFrame` | passed to Rust through pyo3-polars (Arrow C Data Interface) | **No.** Measured: a round trip through Rust returns columns that share the input's buffers, and costs ~20 µs whatever the row count (see [Performance](#performance)) | `polars.DataFrame` |
 | `polars.LazyFrame` | `.collect()` first | the collect materialises the query | `polars.DataFrame` |
 | `pandas.DataFrame` | `polars.from_pandas` | yes, in general | `pandas.DataFrame` (index restored when the row count is unchanged) |
-| `numpy.ndarray` / array-like | one Polars column per feature | yes | `numpy.ndarray` (`DataFrame.to_numpy`, a copy) |
+| `numpy.ndarray` / array-like | one Polars column per feature | yes | `numpy.ndarray` (`DataFrame.to_numpy(writable=True)`, a writeable copy) |
 | `pyarrow.Table` / any `__arrow_c_stream__` producer | `polars.DataFrame(obj)` | depends on the producer | `polars.DataFrame` |
 | scipy sparse matrices | rejected | | |
 
