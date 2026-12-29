@@ -132,6 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A batch that fails in `FitPartial::fit_batches` now drops the statistics of
+  the batches before it, so a later `finalize_fit` returns an error instead of
+  fitting on part of the data (#789).
 - `DatetimeFeatures.transform` no longer panics on a column with a timezone
   and a null whose stored value is out of range, as in a pandas column with
   `NaT`. A null gives null features. A `Datetime` that is not null and lies
