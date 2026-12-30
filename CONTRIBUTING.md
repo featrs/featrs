@@ -21,8 +21,9 @@ cargo test
 
 1. Create a struct with `fitted: bool` and parameter fields
 2. Implement `Fit<DataFrame>` (with `type Output = ()` for a transformer that fits
-   in place) and `Transform<DataFrame>`. Supervised transformers implement
-   `FitSupervised<DataFrame, DataFrame>` instead of `Fit`
+   in place), `Transform<DataFrame>`, and `FeatureNamesOut`, and ensure the type
+   is `Send + Sync` (all required by `DataFrameTransformer`). Supervised
+   transformers implement `FitSupervised<DataFrame, DataFrame>` instead of `Fit`
 3. Add module docs (`//!`), struct docs (`///`), and constructor docs
 4. Add tests in a `#[cfg(test)] mod tests` block
 5. Register the module in the parent `mod.rs`
@@ -64,8 +65,8 @@ plain `cargo` commands at the root skip). Build and test it with maturin:
 ```bash
 cd bindings/python
 uv venv .venv
-uv pip install --python .venv/bin/python maturin pytest hypothesis \
-    polars numpy pandas pyarrow scikit-learn scipy ruff mypy psutil
+uv pip install --python .venv/bin/python --group lint maturin pytest hypothesis \
+    polars numpy pandas pyarrow scikit-learn scipy psutil
 .venv/bin/maturin develop
 .venv/bin/python -m pytest
 .venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/mypy
@@ -110,8 +111,11 @@ Releases follow the GitHub milestones:
 Milestone titles must start with a version: `v0.6.0`, `0.6.0`, `v1.0.0`, etc.
 Patch milestones (`0.6.1`) are rejected; patch releases are automated
 nightlies. To publish a nightly on demand, run the `Nightly release` workflow
-manually; it still publishes only when `main` has code changes since the last
-tag. To retry a failed milestone release, run the `Milestone release` workflow
+manually; when `main` has code changes since the last tag (excluding
+`Cargo.toml` version bumps, `Cargo.lock`, `CHANGELOG.md`, `*.md`, `.github/`,
+`docs/`, and `bindings/`), it cuts a new patch release, and when there are no
+new code changes, it still retries a missing crates.io publish or GitHub release
+for the latest tag. To retry a failed milestone release, run the `Milestone release` workflow
 manually with the milestone number.
 
 Do not bump `Cargo.toml`, edit a release section by hand, or push `v*` tags
