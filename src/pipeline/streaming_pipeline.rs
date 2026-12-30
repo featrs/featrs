@@ -62,10 +62,17 @@ impl<T> StreamingTransformer for T where T: DataFrameTransformer + FitPartial<Da
 ///
 /// # Errors and state
 ///
-/// A failed `fit_batches` leaves the pipeline unfitted, whether the source,
-/// a transform or a step failed, so `transform` returns
-/// [`Error::NotFitted`] until a later fit succeeds. Batches with no rows are
+/// A failed [`fit_batches`] (or [`resume_fit_batches`]) leaves the pipeline
+/// unfitted, whether the source, a transform or a step failed, so `transform`
+/// returns [`Error::NotFitted`] until a fit finishes every step. Steps that
+/// had already finalized before the failure are kept, and the failing step's
+/// partial statistics are dropped, so [`resume_fit_batches`] can continue from
+/// that step without refitting earlier ones. Calling [`fit_batches`] again
+/// discards every step and starts from scratch. Batches with no rows are
 /// skipped.
+///
+/// [`fit_batches`]: StreamingPipeline::fit_batches
+/// [`resume_fit_batches`]: StreamingPipeline::resume_fit_batches
 ///
 /// # Validation
 ///
@@ -103,7 +110,10 @@ impl<T> StreamingTransformer for T where T: DataFrameTransformer + FitPartial<Da
 /// ```
 pub struct StreamingPipeline {
     steps: Vec<(String, Box<dyn StreamingTransformer>)>,
-    fitted: bool,
+    /// Number of leading steps (`0..fitted_steps`) whose `finalize_fit` has
+    /// completed for the current fit. The pipeline is fitted when
+    /// `fitted_steps == steps.len()`.
+    fitted_steps: usize,
 }
 
 impl StreamingPipeline {
@@ -131,13 +141,17 @@ impl StreamingPipeline {
         }
         Ok(Self {
             steps,
-            fitted: false,
+            fitted_steps: 0,
         })
     }
 
     /// Returns a reference to the pipeline steps.
     pub fn steps(&self) -> &[(String, Box<dyn StreamingTransformer>)] {
         &self.steps
+    }
+
+    fn is_fitted(&self) -> bool {
+        self.fitted_steps == self.steps.len()
     }
 
     /// Fit every step on the batches `source` yields, one pass per step.
@@ -148,8 +162,11 @@ impl StreamingPipeline {
     /// chunk can report an IO or parse error, which `fit_batches` returns
     /// unchanged. Batches with no rows are skipped.
     ///
-    /// Any previous fit is discarded first, and a failure leaves the pipeline
-    /// unfitted.
+    /// Any previous fit (including steps finished before an earlier failure)
+    /// is discarded first. A failure leaves the pipeline unfitted, drops the
+    /// failing step's partial statistics, and keeps earlier finalized steps so
+    /// [`resume_fit_batches`](Self::resume_fit_batches) can continue from the
+    /// failing step.
     ///
     /// # Errors
     ///
@@ -159,16 +176,111 @@ impl StreamingPipeline {
     /// instance) reports [`Error::InvalidInput`] from `finalize_fit`.
     ///
     /// [`partial_fit`]: FitPartial::partial_fit
-    pub fn fit_batches<F, I>(&mut self, mut source: F) -> Result<()>
+    pub fn fit_batches<F, I>(&mut self, source: F) -> Result<()>
     where
         F: FnMut() -> I,
         I: IntoIterator<Item = Result<DataFrame>>,
     {
-        self.fitted = false;
-        for k in 0..self.steps.len() {
-            let (done, rest) = self.steps.split_at_mut(k);
-            let (name, step) = &mut rest[0];
+        self.fitted_steps = 0;
+        for (_, step) in &mut self.steps {
             step.reset_partial_fit();
+        }
+        self.fit_from(source)
+    }
+
+    /// Continue fitting from the first step without a finished fit.
+    ///
+    /// After a failed [`fit_batches`](Self::fit_batches) or
+    /// `resume_fit_batches` call, steps that had already finalized are kept
+    /// and `source` is called once per remaining step. If no steps have
+    /// finished yet, this fits from step 0 like `fit_batches`. If the
+    /// pipeline is already fitted, this makes no calls to `source` and returns
+    /// `Ok(())`; call [`fit_batches`](Self::fit_batches) to refit from
+    /// scratch.
+    ///
+    /// `source` must yield the same batches that were passed to the earlier
+    /// steps; see the [type documentation](StreamingPipeline#one-pass-per-step).
+    /// A failure drops the failing step's partial statistics while keeping any
+    /// steps finalized before it, so `resume_fit_batches` can be retried again.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`fit_batches`](Self::fit_batches).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use featrs::prelude::*;
+    /// use polars::prelude::*;
+    /// use std::cell::Cell;
+    ///
+    /// let batches = vec![
+    ///     df!("x" => [1.0, 2.0])?,
+    ///     df!("x" => [3.0, 4.0])?,
+    /// ];
+    ///
+    /// let mut pipeline = StreamingPipeline::new(vec![
+    ///     ("standard".into(), Box::new(StandardScaler::new())),
+    ///     ("minmax".into(), Box::new(MinMaxScaler::new())),
+    /// ])?;
+    ///
+    /// // Fail partway through the second step's pass.
+    /// let pass = Cell::new(0);
+    /// let err = pipeline.fit_batches(|| {
+    ///     pass.set(pass.get() + 1);
+    ///     let fail = pass.get() == 2;
+    ///     batches.clone().into_iter().enumerate().map(move |(i, b)| {
+    ///         if fail && i == 1 {
+    ///             Err(Error::Computation("transient read error".into()))
+    ///         } else {
+    ///             Ok(b)
+    ///         }
+    ///     })
+    /// });
+    /// assert!(err.is_err());
+    ///
+    /// // Resume from step 1 with only one pass over the source.
+    /// let resume_passes = Cell::new(0);
+    /// pipeline.resume_fit_batches(|| {
+    ///     resume_passes.set(resume_passes.get() + 1);
+    ///     batches.clone().into_iter().map(Ok)
+    /// })?;
+    /// assert_eq!(resume_passes.get(), 1);
+    /// assert_eq!(pipeline.transform(df!("x" => [2.5])?)?.height(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn resume_fit_batches<F, I>(&mut self, source: F) -> Result<()>
+    where
+        F: FnMut() -> I,
+        I: IntoIterator<Item = Result<DataFrame>>,
+    {
+        if self.fitted_steps == 0 {
+            return self.fit_batches(source);
+        }
+        self.fit_from(source)
+    }
+
+    fn fit_from<F, I>(&mut self, mut source: F) -> Result<()>
+    where
+        F: FnMut() -> I,
+        I: IntoIterator<Item = Result<DataFrame>>,
+    {
+        while self.fitted_steps < self.steps.len() {
+            self.fit_step(self.fitted_steps, &mut source)?;
+            self.fitted_steps += 1;
+        }
+        Ok(())
+    }
+
+    fn fit_step<F, I>(&mut self, k: usize, source: &mut F) -> Result<()>
+    where
+        F: FnMut() -> I,
+        I: IntoIterator<Item = Result<DataFrame>>,
+    {
+        let (done, rest) = self.steps.split_at_mut(k);
+        let (name, step) = &mut rest[0];
+        step.reset_partial_fit();
+        let result = (|| {
             for batch in source() {
                 let mut x = batch?;
                 if x.height() == 0 {
@@ -185,10 +297,12 @@ impl StreamingPipeline {
                     .map_err(|e| wrap_step_error_for(OWNER, e, k, name, "partial_fit"))?;
             }
             step.finalize_fit()
-                .map_err(|e| wrap_step_error_for(OWNER, e, k, name, "finalize_fit"))?;
+                .map_err(|e| wrap_step_error_for(OWNER, e, k, name, "finalize_fit"))
+        })();
+        if result.is_err() {
+            step.reset_partial_fit();
         }
-        self.fitted = true;
-        Ok(())
+        result
     }
 }
 
@@ -196,7 +310,7 @@ impl Transform<DataFrame> for StreamingPipeline {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        if !self.fitted {
+        if !self.is_fitted() {
             return Err(Error::NotFitted(
                 "StreamingPipeline has not been fitted. \
                  Call .fit_batches(source) before .transform()."
@@ -220,7 +334,7 @@ impl Transform<DataFrame> for StreamingPipeline {
 impl FeatureNamesOut for StreamingPipeline {
     /// Thread the input names through every step's output plan, in order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        if !self.fitted {
+        if !self.is_fitted() {
             return Err(Error::NotFitted(
                 "StreamingPipeline has not been fitted. \
                  Call .fit_batches(source) before .feature_names_out()."
@@ -545,5 +659,564 @@ mod tests {
             joined.vstack_mut(p).unwrap();
         }
         assert_frames_close(&joined, &pipeline.transform(full).unwrap());
+    }
+
+    #[test]
+    fn resume_fit_batches_continues_from_failed_step_and_matches_uninterrupted() {
+        let full = full_frame();
+        let batches = chunks(&full, 10);
+        let (s1, _) = chain(&["standard", "variance", "minmax"]);
+        let mut baseline = StreamingPipeline::new(s1).unwrap();
+        baseline.fit_batches(ok_source(batches.clone())).unwrap();
+        let expected = baseline.transform(full.clone()).unwrap();
+
+        let (s2, _) = chain(&["standard", "variance", "minmax"]);
+        let mut pipeline = StreamingPipeline::new(s2).unwrap();
+
+        // Fail on the last batch of step 2 (3rd pass) after earlier batches ran.
+        let passes = Cell::new(0);
+        let last = batches.len() - 1;
+        let err = pipeline
+            .fit_batches(|| {
+                passes.set(passes.get() + 1);
+                let fail = passes.get() == 3;
+                batches.clone().into_iter().enumerate().map(move |(i, b)| {
+                    if fail && i == last {
+                        Err(Error::Computation("connection dropped".into()))
+                    } else {
+                        Ok(b)
+                    }
+                })
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Computation(m) if m == "connection dropped"),
+            "{err:?}"
+        );
+        assert_eq!(passes.get(), 3);
+        assert!(matches!(
+            pipeline.transform(full.clone()),
+            Err(Error::NotFitted(_))
+        ));
+        assert!(matches!(
+            pipeline.feature_names_out(&["a".to_string()]),
+            Err(Error::NotFitted(_))
+        ));
+
+        // Resume runs only step 2 (1 pass) and produces identical output.
+        let resume_passes = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                resume_passes.set(resume_passes.get() + 1);
+                batches.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(resume_passes.get(), 1);
+        assert!(pipeline.transform(full).unwrap().equals_missing(&expected));
+    }
+
+    #[test]
+    fn resume_fit_batches_handles_repeated_failures_across_steps() {
+        let full = full_frame();
+        let batches = chunks(&full, 8);
+        let (s1, _) = chain(&["standard", "variance", "minmax", "maxabs"]);
+        let mut baseline = StreamingPipeline::new(s1).unwrap();
+        baseline.fit_batches(ok_source(batches.clone())).unwrap();
+        let expected = baseline.transform(full.clone()).unwrap();
+
+        let (s2, _) = chain(&["standard", "variance", "minmax", "maxabs"]);
+        let mut pipeline = StreamingPipeline::new(s2).unwrap();
+
+        // Fail on step 1 during fit_batches.
+        let p = Cell::new(0);
+        assert!(
+            pipeline
+                .fit_batches(|| {
+                    p.set(p.get() + 1);
+                    let fail = p.get() == 2;
+                    batches.clone().into_iter().enumerate().map(move |(i, b)| {
+                        if fail && i == 2 {
+                            Err(Error::Computation("blip 1".into()))
+                        } else {
+                            Ok(b)
+                        }
+                    })
+                })
+                .is_err()
+        );
+        assert_eq!(p.get(), 2);
+
+        // Fail on step 1 again during resume_fit_batches.
+        let p = Cell::new(0);
+        assert!(
+            pipeline
+                .resume_fit_batches(|| {
+                    p.set(p.get() + 1);
+                    batches.clone().into_iter().enumerate().map(|(i, b)| {
+                        if i == 1 {
+                            Err(Error::Computation("blip 2".into()))
+                        } else {
+                            Ok(b)
+                        }
+                    })
+                })
+                .is_err()
+        );
+        assert_eq!(p.get(), 1);
+
+        // Step 1 finishes, then step 2 fails.
+        let p = Cell::new(0);
+        assert!(
+            pipeline
+                .resume_fit_batches(|| {
+                    p.set(p.get() + 1);
+                    let fail = p.get() == 2;
+                    batches.clone().into_iter().enumerate().map(move |(i, b)| {
+                        if fail && i == 3 {
+                            Err(Error::Computation("blip 3".into()))
+                        } else {
+                            Ok(b)
+                        }
+                    })
+                })
+                .is_err()
+        );
+        assert_eq!(p.get(), 2);
+
+        // Final resume finishes steps 2 and 3 (2 passes).
+        let p = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                p.set(p.get() + 1);
+                batches.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(p.get(), 2);
+        assert!(pipeline.transform(full).unwrap().equals_missing(&expected));
+    }
+
+    #[test]
+    fn resume_fit_batches_on_fresh_and_already_fitted_pipeline() {
+        let full = full_frame();
+        let batches = chunks(&full, 10);
+        let (s1, _) = chain(&["standard", "variance", "minmax"]);
+        let mut baseline = StreamingPipeline::new(s1).unwrap();
+        baseline.fit_batches(ok_source(batches.clone())).unwrap();
+        let expected = baseline.transform(full.clone()).unwrap();
+
+        // Fresh pipeline: resume_fit_batches fits all 3 steps.
+        let (s2, _) = chain(&["standard", "variance", "minmax"]);
+        let mut pipeline = StreamingPipeline::new(s2).unwrap();
+        let passes = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                passes.set(passes.get() + 1);
+                batches.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(passes.get(), 3);
+        assert!(
+            pipeline
+                .transform(full.clone())
+                .unwrap()
+                .equals_missing(&expected)
+        );
+
+        // Already fitted: resume_fit_batches makes 0 passes and keeps the fit.
+        let extra_passes = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                extra_passes.set(extra_passes.get() + 1);
+                batches.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(extra_passes.get(), 0);
+        assert!(pipeline.transform(full).unwrap().equals_missing(&expected));
+    }
+
+    #[test]
+    fn fit_batches_starts_from_scratch_after_partial_failure() {
+        let full = full_frame();
+        let shifted = df!(
+            "a" => full.column("a").unwrap().f64().unwrap().apply(|v| v.map(|x| x * 3.0 + 100.0)),
+            "b" => full.column("b").unwrap().f64().unwrap().apply(|v| v.map(|x| x * 2.0 - 50.0)),
+            "c" => full.column("c").unwrap().f64().unwrap().clone(),
+            "d" => full.column("d").unwrap().f64().unwrap().apply(|v| v.map(|x| x - 7.0)),
+        )
+        .unwrap();
+        let batches_a = chunks(&full, 10);
+        let batches_b = chunks(&shifted, 10);
+
+        let (s1, _) = chain(&["standard", "variance", "minmax"]);
+        let mut baseline_b = StreamingPipeline::new(s1).unwrap();
+        baseline_b
+            .fit_batches(ok_source(batches_b.clone()))
+            .unwrap();
+        let expected_b = baseline_b.transform(shifted.clone()).unwrap();
+
+        let (s2, _) = chain(&["standard", "variance", "minmax"]);
+        let mut pipeline = StreamingPipeline::new(s2).unwrap();
+
+        // Fail on step 2 with dataset A (steps 0 and 1 finished on A).
+        let p = Cell::new(0);
+        assert!(
+            pipeline
+                .fit_batches(|| {
+                    p.set(p.get() + 1);
+                    let fail = p.get() == 3;
+                    batches_a
+                        .clone()
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(i, b)| {
+                            if fail && i == 1 {
+                                Err(Error::Computation("boom".into()))
+                            } else {
+                                Ok(b)
+                            }
+                        })
+                })
+                .is_err()
+        );
+        assert_eq!(p.get(), 3);
+
+        // fit_batches starts from scratch (3 passes) on dataset B, discarding steps 0 and 1.
+        let p = Cell::new(0);
+        pipeline
+            .fit_batches(|| {
+                p.set(p.get() + 1);
+                batches_b.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(p.get(), 3);
+        assert!(
+            pipeline
+                .transform(shifted.clone())
+                .unwrap()
+                .equals_missing(&expected_b)
+        );
+
+        // A new fit_batches that fails at step 1 discards the old full fit and
+        // lets resume_fit_batches finish on the new dataset.
+        let p = Cell::new(0);
+        assert!(
+            pipeline
+                .fit_batches(|| {
+                    p.set(p.get() + 1);
+                    let fail = p.get() == 2;
+                    batches_a
+                        .clone()
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(i, b)| {
+                            if fail && i == 0 {
+                                Err(Error::Computation("boom 2".into()))
+                            } else {
+                                Ok(b)
+                            }
+                        })
+                })
+                .is_err()
+        );
+        assert_eq!(p.get(), 2);
+        // Step 2 must not hold stale fitted state from dataset B.
+        assert!(matches!(
+            pipeline.steps()[2].1.transform(shifted),
+            Err(Error::NotFitted(_))
+        ));
+
+        let (s3, _) = chain(&["standard", "variance", "minmax"]);
+        let mut baseline_a = StreamingPipeline::new(s3).unwrap();
+        baseline_a
+            .fit_batches(ok_source(batches_a.clone()))
+            .unwrap();
+        let expected_a = baseline_a.transform(full.clone()).unwrap();
+
+        let p = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                p.set(p.get() + 1);
+                batches_a.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(p.get(), 2);
+        assert!(
+            pipeline
+                .transform(full)
+                .unwrap()
+                .equals_missing(&expected_a)
+        );
+    }
+
+    #[test]
+    fn failed_step_drops_partial_statistics_before_resume() {
+        let full = full_frame();
+        let batches = chunks(&full, 10);
+        let (s, _) = chain(&["standard", "minmax"]);
+        let mut pipeline = StreamingPipeline::new(s).unwrap();
+
+        // Step 0 succeeds; step 1 sees 2 batches then fails.
+        let p = Cell::new(0);
+        assert!(
+            pipeline
+                .fit_batches(|| {
+                    p.set(p.get() + 1);
+                    let fail = p.get() == 2;
+                    batches.clone().into_iter().enumerate().map(move |(i, b)| {
+                        if fail && i == 2 {
+                            Err(Error::Computation("io error".into()))
+                        } else {
+                            Ok(b)
+                        }
+                    })
+                })
+                .is_err()
+        );
+
+        // Immediately after failure (before any retry), step 1 must hold no
+        // partial statistics, so calling `finalize_fit` directly fails with
+        // "no batch with rows".
+        let err = pipeline.steps[1].1.finalize_fit().unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("no batch with rows"),
+            "unexpected error: {err}"
+        );
+
+        // Resuming on the healthy source still finishes cleanly.
+        pipeline
+            .resume_fit_batches(ok_source(batches.clone()))
+            .unwrap();
+        let (s2, _) = chain(&["standard", "minmax"]);
+        let mut baseline = StreamingPipeline::new(s2).unwrap();
+        baseline.fit_batches(ok_source(batches)).unwrap();
+        assert!(
+            pipeline
+                .transform(full.clone())
+                .unwrap()
+                .equals_missing(&baseline.transform(full).unwrap())
+        );
+    }
+
+    #[test]
+    fn resume_fit_batches_does_not_refit_earlier_steps_and_resets_prefitted_fresh_steps() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Counts {
+            partial: AtomicUsize,
+            finalize: AtomicUsize,
+            reset: AtomicUsize,
+        }
+
+        impl Counts {
+            fn snapshot(&self) -> (usize, usize, usize) {
+                (
+                    self.partial.load(Ordering::Relaxed),
+                    self.finalize.load(Ordering::Relaxed),
+                    self.reset.load(Ordering::Relaxed),
+                )
+            }
+        }
+
+        struct CountingStep {
+            inner: StandardScaler,
+            counts: Arc<Counts>,
+        }
+
+        impl Fit<DataFrame> for CountingStep {
+            type Output = ();
+            fn fit(&mut self, x: DataFrame) -> Result<()> {
+                self.inner.fit(x)
+            }
+        }
+
+        impl Transform<DataFrame> for CountingStep {
+            type Output = DataFrame;
+            fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+                self.inner.transform(x)
+            }
+        }
+
+        impl FeatureNamesOut for CountingStep {
+            fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
+                self.inner.feature_names_out(input_columns)
+            }
+        }
+
+        impl FitPartial<DataFrame> for CountingStep {
+            fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+                self.counts.partial.fetch_add(1, Ordering::Relaxed);
+                self.inner.partial_fit(x)
+            }
+            fn finalize_fit(&mut self) -> Result<()> {
+                self.counts.finalize.fetch_add(1, Ordering::Relaxed);
+                self.inner.finalize_fit()
+            }
+            fn reset_partial_fit(&mut self) {
+                self.counts.reset.fetch_add(1, Ordering::Relaxed);
+                self.inner.reset_partial_fit();
+            }
+        }
+
+        let full = full_frame();
+        let batches = chunks(&full, 10);
+
+        // Pre-fit a step before passing it into `new`; a fresh `resume_fit_batches`
+        // that fails on step 0 must clear that pre-fitted trailing step too.
+        let mut prefitted = StandardScaler::new();
+        prefitted.fit(full.clone()).unwrap();
+        let mut fresh = StreamingPipeline::new(vec![
+            ("s0".into(), Box::new(StandardScaler::new())),
+            ("s1".into(), Box::new(prefitted)),
+        ])
+        .unwrap();
+        assert!(fresh.resume_fit_batches(ok_source(vec![])).is_err());
+        assert!(matches!(
+            fresh.steps()[1].1.transform(full),
+            Err(Error::NotFitted(_))
+        ));
+
+        let c0 = Arc::new(Counts::default());
+        let c1 = Arc::new(Counts::default());
+        let c2 = Arc::new(Counts::default());
+        let mut pipeline = StreamingPipeline::new(vec![
+            (
+                "s0".into(),
+                Box::new(CountingStep {
+                    inner: StandardScaler::new(),
+                    counts: Arc::clone(&c0),
+                }),
+            ),
+            (
+                "s1".into(),
+                Box::new(CountingStep {
+                    inner: StandardScaler::new(),
+                    counts: Arc::clone(&c1),
+                }),
+            ),
+            (
+                "s2".into(),
+                Box::new(CountingStep {
+                    inner: StandardScaler::new(),
+                    counts: Arc::clone(&c2),
+                }),
+            ),
+        ])
+        .unwrap();
+
+        // Fail on step 2 after steps 0 and 1 finalized.
+        let p = Cell::new(0);
+        assert!(
+            pipeline
+                .fit_batches(|| {
+                    p.set(p.get() + 1);
+                    let fail = p.get() == 3;
+                    batches.clone().into_iter().enumerate().map(move |(i, b)| {
+                        if fail && i == 1 {
+                            Err(Error::Computation("transient".into()))
+                        } else {
+                            Ok(b)
+                        }
+                    })
+                })
+                .is_err()
+        );
+        let s0_before = c0.snapshot();
+        let s1_before = c1.snapshot();
+
+        pipeline.resume_fit_batches(ok_source(batches)).unwrap();
+
+        // Earlier steps received zero additional fit/reset calls during resume.
+        assert_eq!(c0.snapshot(), s0_before);
+        assert_eq!(c1.snapshot(), s1_before);
+        assert_eq!(c2.finalize.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn resume_fit_batches_recovers_after_transform_partial_fit_and_finalize_errors() {
+        let full = full_frame();
+        let batches = chunks(&full, 10);
+        let (s1, _) = chain(&["standard", "minmax"]);
+        let mut baseline = StreamingPipeline::new(s1).unwrap();
+        baseline.fit_batches(ok_source(batches.clone())).unwrap();
+        let expected = baseline.transform(full.clone()).unwrap();
+
+        // 1. Upstream transform error on step 1 (missing column on pass 2).
+        let (s, _) = chain(&["standard", "minmax"]);
+        let mut pipeline = StreamingPipeline::new(s).unwrap();
+        let p = Cell::new(0);
+        let err = pipeline
+            .fit_batches(|| {
+                p.set(p.get() + 1);
+                if p.get() == 1 {
+                    batches.clone().into_iter().map(Ok).collect::<Vec<_>>()
+                } else {
+                    vec![Ok(full.select(["a", "b"]).unwrap())]
+                }
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("step 0 ('standard')"), "{err}");
+        let r = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                r.set(r.get() + 1);
+                batches.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(r.get(), 1);
+        assert!(
+            pipeline
+                .transform(full.clone())
+                .unwrap()
+                .equals_missing(&expected)
+        );
+
+        // 2. partial_fit error on step 0 (wrong dtype), then resume from step 0.
+        let (s, _) = chain(&["standard", "minmax"]);
+        let mut pipeline = StreamingPipeline::new(s).unwrap();
+        let bad = df!("x" => [1_i64, 2, 3]).unwrap();
+        let err = pipeline.fit_batches(ok_source(vec![bad])).unwrap_err();
+        assert!(err.to_string().contains("partial_fit"), "{err}");
+        let r = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                r.set(r.get() + 1);
+                batches.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(r.get(), 2);
+        assert!(
+            pipeline
+                .transform(full.clone())
+                .unwrap()
+                .equals_missing(&expected)
+        );
+
+        // 3. finalize_fit error on step 1 (empty pass 2), then resume only step 1.
+        let (s, _) = chain(&["standard", "minmax"]);
+        let mut pipeline = StreamingPipeline::new(s).unwrap();
+        let p = Cell::new(0);
+        let err = pipeline
+            .fit_batches(|| {
+                p.set(p.get() + 1);
+                if p.get() == 1 {
+                    batches.clone().into_iter().map(Ok).collect::<Vec<_>>()
+                } else {
+                    vec![]
+                }
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("finalize_fit"), "{err}");
+        let r = Cell::new(0);
+        pipeline
+            .resume_fit_batches(|| {
+                r.set(r.get() + 1);
+                batches.clone().into_iter().map(Ok)
+            })
+            .unwrap();
+        assert_eq!(r.get(), 1);
+        assert!(pipeline.transform(full).unwrap().equals_missing(&expected));
     }
 }

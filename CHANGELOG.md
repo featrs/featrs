@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `StreamingPipeline::resume_fit_batches`, which continues fitting from the
+  first step without a finished fit after a failed `fit_batches` or
+  `resume_fit_batches` call instead of refitting earlier steps (#788).
 - `DriftDetector` (experimental) in `src/automation/drift_detector.rs`: fit it
   on a reference frame, then `detect` reports which columns of a later frame
   have shifted, using a Kolmogorov–Smirnov, chi-squared, PSI, Jensen-Shannon
@@ -159,6 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an infinity was an error (#740).
 - `CachedPipeline` names itself, not `Pipeline`, when a step returns the wrong
   number of rows or no columns (#745).
+- `SelectPercentile` no longer keeps one column too many for a percentile that
+  an `f32` rounds up, such as `0.8` of 125 columns (#741).
 - `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step
   that returns no columns, as `Pipeline` does (#746).
 - `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,
