@@ -181,9 +181,9 @@ class FeatrsTransformer:
         df, container = to_polars(X, array_dtype=self._array_dtype)
         if self._casts_categoricals:
             # An unselected column passes through, so it keeps its dtype.
-            selected = column_list(getattr(self, "columns", None))
+            selected = getattr(self, "columns", None)
             if selected is None:
-                selected = column_list(getattr(self, "column", None))
+                selected = getattr(self, "column", None)
             df = categoricals_as_strings(df, selected)
         return df, container
 

@@ -708,6 +708,18 @@ def test_string_cleaner_errors() -> None:
         enc.transform(pl.DataFrame({"u": ["a"]}))
 
 
+@pytest.mark.parametrize(
+    "cls", [featrs.FeatureHasher, featrs.RareCategoryGrouper, featrs.StringCleaner]
+)
+def test_columns_is_read_only_when_the_native_transformer_is_made(cls) -> None:
+    """A value that is not a sequence is a parameter error, and an iterator is read once."""
+    df = pl.DataFrame({"t": ["a", "b"]})
+    with pytest.raises(InvalidParameterError, match="not iterable"):
+        cls(columns=1).fit(df)
+    expected = cls(columns=["t"]).fit(df).transform(df)
+    assert cls(columns=(c for c in ["t"])).fit(df).transform(df).equals(expected)
+
+
 # ---------------------------------------------------------------------------
 # Shared edge cases
 # ---------------------------------------------------------------------------
