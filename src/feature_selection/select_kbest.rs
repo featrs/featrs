@@ -716,8 +716,8 @@ impl ScoreFunction for FRegression {
 ///
 /// `SelectKBest` is supervised: it implements [`FitSupervised`] and requires a
 /// target `y` at `fit` time. Only `Float64` feature columns are scored; columns
-/// of other dtypes are silently skipped. The target `y` must be a single column; further validation is delegated
-/// to the selected [`ScoreFunction`]. [`FClassif`] requires at least two
+/// of other dtypes are silently skipped. The target `y` must be a single
+/// column; further validation is delegated to the selected [`ScoreFunction`]. [`FClassif`] requires at least two
 /// distinct classes and accepts `Float64`, `String`, or `Categorical` class
 /// labels. [`FRegression`] accepts a continuous `Float64` target; a constant
 /// target is also allowed and gives every feature a score of `0.0`. Custom
