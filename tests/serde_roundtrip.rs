@@ -1027,8 +1027,8 @@ fn inconsistent_state_is_an_error() {
     let df = categorical_df();
     for (field, value) in [
         ("n_bits", json!([])),
-        ("n_bits", json!([64, 64])),
-        ("n_bits", json!([0, 0])),
+        ("n_bits", json!([64])),
+        ("n_bits", json!([0])),
         ("category_ids", json!([])),
     ] {
         let t = load_edited(BinaryEncoder::new(), df.clone(), |s| {
@@ -1139,6 +1139,26 @@ fn inconsistent_state_is_an_error() {
         });
         assert_inconsistent(t.transform(df.clone()), "CountVectorizer ngram_range");
     }
+
+    // Saved unigrams that the saved range does not count.
+    for range in [json!([2, 2]), json!([2, 3])] {
+        let t = load_edited(CountVectorizer::new().column(&column), df.clone(), |s| {
+            s["ngram_range"] = range.clone()
+        });
+        assert_inconsistent(t.transform(df.clone()), "CountVectorizer term length");
+    }
+    // A unigram pattern can match a space, so its terms are not measured.
+    let phrase = CountVectorizer::new()
+        .column(&column)
+        .tokenizer(Tokenizer::WordRegex(".+".into()));
+    let t = load_edited(phrase, df.clone(), |_| {});
+    assert!(
+        t.vocabulary()
+            .unwrap()
+            .iter()
+            .any(|term| term.contains(' '))
+    );
+    assert!(t.transform(df.clone()).is_ok());
 
     // A weight too few, and weights for an empty vocabulary.
     for empty in [false, true] {

@@ -588,6 +588,13 @@ impl CountVectorizer {
         check_vocabulary(vocabulary, &self.terms, "CountVectorizer")?;
         let (lo, hi) = self.ngram_range;
         ensure_consistent(lo >= 1 && lo <= hi, "CountVectorizer")?;
+        // Above unigrams no token contains a space, so the spaces in a term
+        // give its length.
+        let length_in_range = |term: &String| (lo..=hi).contains(&(term.matches(' ').count() + 1));
+        ensure_consistent(
+            hi == 1 || self.terms.iter().all(length_in_range),
+            "CountVectorizer",
+        )?;
         let ca = text_column(x, column, "CountVectorizer", "transform")?;
 
         if vocabulary.is_empty() {
