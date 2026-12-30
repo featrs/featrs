@@ -204,7 +204,7 @@ impl Transform<DataFrame> for SelectPercentile {
 }
 
 impl FeatureNamesOut for SelectPercentile {
-    /// The learned column subset, in selection order.
+    /// The learned column subset, in input column order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         subset_names(
             self.fitted,
