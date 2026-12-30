@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `StreamingPipeline::resume_fit_batches`, which continues fitting from the
+  first step without a finished fit after a failed `fit_batches` or
+  `resume_fit_batches` call instead of refitting earlier steps (#788).
 - `DriftDetector` (experimental) in `src/automation/drift_detector.rs`: fit it
   on a reference frame, then `detect` reports which columns of a later frame
   have shifted, using a Kolmogorov–Smirnov, chi-squared, PSI, Jensen-Shannon
