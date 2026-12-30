@@ -159,6 +159,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an infinity was an error (#740).
 - `CachedPipeline` names itself, not `Pipeline`, when a step returns the wrong
   number of rows or no columns (#745).
+- `SelectPercentile` no longer keeps one column too many for a percentile that
+  an `f32` rounds up, such as `0.8` of 125 columns (#741).
 - `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step
   that returns no columns, as `Pipeline` does (#746).
 - `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,

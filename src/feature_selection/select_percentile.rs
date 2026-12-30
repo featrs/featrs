@@ -156,7 +156,16 @@ impl FitSupervised<DataFrame, DataFrame> for SelectPercentile {
         // `7.000000000000001` and keeps eight columns, while
         // `28.0 * 25.0 / 100.0` is exactly seven.
         let exact = f64::from(self.percentile) * n as f64 / 100.0;
-        let keep = exact.ceil() as usize;
+        // An `f32` holds most decimals inexactly: `0.8` of 125 columns comes
+        // to `1.000000015`. Take the whole number when its own percentage is
+        // the same `f32`, instead of keeping one more column (gh-741).
+        let whole = exact.round();
+        let keep = if (whole * 100.0 / n as f64) as f32 == self.percentile {
+            whole
+        } else {
+            exact.ceil()
+        };
+        let keep = keep as usize;
         let keep = keep.clamp(1, n);
         let top: Vec<String> = scores
             .iter()
@@ -635,5 +644,47 @@ mod tests {
             sp.transform(features).unwrap().get_column_names(),
             &["linear"]
         );
+    }
+
+    /// An `f32` rounds the first five percentages up, which must not add a
+    /// column to a whole number of columns (gh-741).
+    #[test]
+    fn test_percentile_rounded_by_f32_keeps_whole_count() {
+        struct ByName;
+        impl ScoreFunction for ByName {
+            fn score(&self, x: &DataFrame, _: &Column) -> Result<Vec<(String, f64)>> {
+                let names = x.get_column_names();
+                Ok(names.iter().map(|n| (n.to_string(), 1.0)).collect())
+            }
+        }
+
+        for (p, n, expected) in [
+            (0.8_f32, 125, 1),
+            (1.6, 125, 2),
+            (0.1, 1000, 1),
+            ((100.0_f64 / 31.0) as f32, 31, 1),
+            ((300.0_f64 / 7.0) as f32, 7, 3),
+            // Not a rounding matter: the next `f32` above 28 keeps one more.
+            (28.0_f32.next_up(), 25, 8),
+            (((100.0_f64 / 7.0) as f32).next_up(), 7, 2),
+            (28.4, 25, 8),
+        ] {
+            let cols = (0..n)
+                .map(|i| Column::from(Series::new(format!("c{i}").into(), &[0.0_f64, 1.0])))
+                .collect();
+            let y = Column::from(Series::new("y".into(), &[0.0_f64, 1.0]));
+            let mut selector = SelectPercentile::new()
+                .percentile(p)
+                .score_func(Box::new(ByName));
+            let x = DataFrame::new(2, cols).unwrap();
+            selector
+                .fit(x.clone(), DataFrame::new(2, vec![y]).unwrap())
+                .unwrap();
+            assert_eq!(
+                selector.transform(x).unwrap().width(),
+                expected,
+                "{p}% of {n}"
+            );
+        }
     }
 }
