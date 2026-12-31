@@ -280,6 +280,20 @@ def test_get_feature_names_out_keeps_learned_text_for_array_fit() -> None:
     assert list(vectorizer.get_feature_names_out(["a"])) == ["x0", "x1"]
 
 
+@pytest.mark.parametrize(
+    ("y", "expected"),
+    [
+        ([2**53, 2**53 + 1, np.nan], [0.0, 1.0, None]),
+        ((2**63, 2**63 - 1), [1.0, 0.0]),
+        ([[2**53 + 1], [2**53], [np.nan]], [1.0, 0.0, None]),
+        ([0.25, 1.5, np.nan], [0.25, 1.5, None]),
+        (["a", np.nan, "nan"], ["a", None, "nan"]),
+    ],
+)
+def test_classification_preserves_sequence_labels(y, expected) -> None:
+    assert target_to_polars(y, len(y), classification=True)["target"].to_list() == expected
+
+
 def test_target_conversion() -> None:
     assert target_to_polars([1, 2, 3], 3).dtypes == [pl.Float64]
     assert target_to_polars(np.array(["a", "b"]), 2).dtypes == [pl.String]

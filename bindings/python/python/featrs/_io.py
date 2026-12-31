@@ -249,6 +249,9 @@ def to_polars(X: Any, *, array_dtype: ArrayDtype = "infer") -> tuple[pl.DataFram
 
 def _classification_array(y: Any) -> npt.NDArray[Any]:
     """Extract nullable integer labels before NumPy can round them to floats."""
+    if isinstance(y, Sequence):
+        # With a NaN or a mix of signed and unsigned integers, NumPy can infer float64.
+        return np.asarray(y, dtype=object)
     module = type(y).__module__
     if module.startswith("pandas"):
         dtype = getattr(y, "dtype", None)
