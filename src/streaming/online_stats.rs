@@ -1211,7 +1211,7 @@ mod tests {
         let before = s.clone();
         let mut other = OnlineStatistics::new();
         other.add(2.0);
-        other.count = 1;
+        other.add(f64::NAN);
         let err = s.merge(&other).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
         assert_eq!(s.count, before.count);
