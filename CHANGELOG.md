@@ -166,6 +166,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an `f32` rounds up, such as `0.8` of 125 columns (#741).
 - `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step
   that returns no columns, as `Pipeline` does (#746).
+- Python: every transformer with a `columns` parameter accepts one name as a
+  plain string. `LogTransformer`, `Winsorizer`, `OutlierClipper`,
+  `MissingIndicator`, `FeatureHasher`, `RareCategoryGrouper` and
+  `StringCleaner` used to reject it (#743).
 - `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,
   like the other encoders, instead of marking itself fitted with no categories
   (#744).

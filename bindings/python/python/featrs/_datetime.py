@@ -42,7 +42,7 @@ class DatetimeFeatures(FeatrsTransformer):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         ``Date``/``Datetime`` columns to read. ``None`` uses every ``Date``
         and ``Datetime`` column seen in ``fit``.
     components : sequence of str, default=("year", "month", "day")
@@ -112,7 +112,7 @@ class TimeSince(FeatrsTransformer):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         ``Date``/``Datetime`` columns to read. ``None`` uses every ``Date``
         and ``Datetime`` column seen in ``fit``.
     unit : {"seconds", "minutes", "hours", "days", "weeks"}, default="days"
@@ -165,7 +165,7 @@ class HolidayEncoder(FeatrsTransformer):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         ``Date``/``Datetime`` columns to read. ``None`` uses every ``Date``
         and ``Datetime`` column seen in ``fit``.
     country : {"US", "GB", "DE", "FR", "JP", "IN"}, default="US"

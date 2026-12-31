@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import numpy as np
 import numpy.typing as npt
 
-from ._base import FeatrsTransformer
+from ._base import FeatrsTransformer, column_list
 from ._io import ArrayDtype
 from ._scaling import _by_input
 
@@ -173,7 +173,7 @@ class MissingIndicator(FeatrsTransformer):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to mark. ``None`` marks every column of the training frame.
 
     Attributes
@@ -203,8 +203,7 @@ class MissingIndicator(FeatrsTransformer):
         self.columns = columns
 
     def _native_params(self) -> dict[str, Any]:
-        cols = self.columns
-        return {"columns": cols if cols is None or isinstance(cols, str) else list(cols)}
+        return {"columns": column_list(self.columns)}
 
     @property
     def features_(self) -> npt.NDArray[np.intp]:

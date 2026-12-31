@@ -588,8 +588,6 @@ def test_feature_hasher_field_aware_and_column_selection() -> None:
         featrs.FeatureHasher(n_features=0).fit(df)
     with pytest.raises(InvalidParameterError):
         featrs.FeatureHasher(n_features=-3).fit(df)
-    with pytest.raises(InvalidParameterError, match="sequence"):
-        featrs.FeatureHasher(columns="a").fit(df)  # type: ignore[arg-type]
 
 
 def test_feature_hasher_nulls_contribute_nothing() -> None:
@@ -708,6 +706,18 @@ def test_string_cleaner_errors() -> None:
     enc = featrs.StringCleaner(columns=["t"]).fit(pl.DataFrame({"t": ["a"]}))
     with pytest.raises(InvalidInputError, match="'t'"):
         enc.transform(pl.DataFrame({"u": ["a"]}))
+
+
+@pytest.mark.parametrize(
+    "cls", [featrs.FeatureHasher, featrs.RareCategoryGrouper, featrs.StringCleaner]
+)
+def test_columns_is_read_only_when_the_native_transformer_is_made(cls) -> None:
+    """A value that is not a sequence is a parameter error, and an iterator is read once."""
+    df = pl.DataFrame({"t": ["a", "b"]})
+    with pytest.raises(InvalidParameterError, match="not iterable"):
+        cls(columns=1).fit(df)
+    expected = cls(columns=["t"]).fit(df).transform(df)
+    assert cls(columns=(c for c in ["t"])).fit(df).transform(df).equals(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -874,3 +884,11 @@ def test_categorical_columns_that_are_not_encoded_keep_their_dtype() -> None:
     assert marked.select(X.columns).schema == X.schema
     cleaned = featrs.StringCleaner(columns=["cat"], trim=True).fit_transform(X)
     assert cleaned.schema == {"cat": pl.String, "text": pl.String, "other": cat.dtype}
+    # A plain string selects the column of that name, not one whose name it contains.
+    X = pl.DataFrame({"category": cat, "cat": cat})
+    for grouper in (
+        featrs.StringCleaner(columns="category"),
+        featrs.RareCategoryGrouper(columns="category", min_frequency=1),
+    ):
+        out = grouper.fit_transform(X)
+        assert out.schema == {"category": pl.String, "cat": cat.dtype}
