@@ -245,9 +245,21 @@ impl OnlineStatistics {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidInput`] if only one of the two estimates quantiles;
-    /// `self` is left unchanged.
+    /// [`Error::InvalidInput`] if the counts overflow or only one of the two
+    /// estimates quantiles; `self` is left unchanged.
     pub fn merge(&mut self, other: &OnlineStatistics) -> Result<()> {
+        let count = self.count.checked_add(other.count).ok_or_else(|| {
+            Error::InvalidInput("OnlineStatistics.merge: finite value count overflows u64.".into())
+        })?;
+        let non_finite = self
+            .non_finite
+            .checked_add(other.non_finite)
+            .ok_or_else(|| {
+                Error::InvalidInput(
+                    "OnlineStatistics.merge: non-finite value count overflows u64.".into(),
+                )
+            })?;
+
         #[cfg(feature = "quantiles")]
         if self.digest.is_some() != other.digest.is_some() {
             return Err(Error::InvalidInput(
@@ -257,17 +269,17 @@ impl OnlineStatistics {
             ));
         }
 
-        self.non_finite += other.non_finite;
+        self.non_finite = non_finite;
         if other.count > 0 {
             if self.count == 0 {
-                self.count = other.count;
+                self.count = count;
                 self.origin = other.origin;
                 self.quarter_mean = other.quarter_mean;
                 self.quarter_m2 = other.quarter_m2;
                 self.min = other.min;
                 self.max = other.max;
             } else {
-                self.merge_moments(other);
+                self.merge_moments(other, count);
             }
         }
 
@@ -284,10 +296,9 @@ impl OnlineStatistics {
 
     /// Chan et al.'s pairwise update, with `other` re-based onto this
     /// accumulator's origin. Both counts are non-zero.
-    fn merge_moments(&mut self, other: &OnlineStatistics) {
+    fn merge_moments(&mut self, other: &OnlineStatistics, total: u64) {
         let n_self = self.count as f64;
         let n_other = other.count as f64;
-        let total = self.count + other.count;
         let n = total as f64;
 
         let near = self.mean().abs().max(other.mean().abs());
@@ -886,6 +897,23 @@ mod tests {
         let mut a = stats_of(&[f64::NAN, 1.0]);
         a.merge(&stats_of(&[f64::INFINITY])).unwrap();
         assert_eq!((a.count(), a.non_finite_count()), (1, 2));
+    }
+
+    #[test]
+    fn test_merge_rejects_overflow_without_changing_either_count() {
+        for value in [1.0, f64::NAN] {
+            let mut stats = stats_of(&[value]);
+            for _ in 0..63 {
+                stats.merge(&stats.clone()).unwrap();
+            }
+
+            // A finite-count overflow must not add the other side's skipped value.
+            let mut other = stats.clone();
+            other.add(f64::NAN);
+            let before = (stats.count(), stats.non_finite_count());
+            assert!(matches!(stats.merge(&other), Err(Error::InvalidInput(_))));
+            assert_eq!((stats.count(), stats.non_finite_count()), before);
+        }
     }
 
     /// A small spread on a large common offset keeps its variance: the
