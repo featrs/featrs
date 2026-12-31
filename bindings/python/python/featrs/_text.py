@@ -285,8 +285,8 @@ class TFIDFVectorizer(_Vectorizer):
     sublinear_tf : bool, default=False
         Replace each count by ``1 + ln(count)`` before ``tf_weighting``.
     max_output_cells : int or None, default=None
-        Largest dense count matrix ``fit``/``transform`` build; ``None``
-        uses featrs' default of 100,000,000 cells.
+        Largest dense output ``transform`` builds; ``None`` uses featrs'
+        default of 100,000,000 cells.
     max_ngram_work : int or None, default=None
         Per-document limit on candidate UTF-8 bytes as in :class:`CountVectorizer`
         (``None`` uses 256 MiB). It applies separately to vocabulary learning

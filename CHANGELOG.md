@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Transform::transform_batch`, a provided method that transforms one batch of
   a stream. It calls `transform` unless a transformer overrides it (#646).
 
+### Changed
+
+- `TFIDFVectorizer.fit` no longer checks `max_output_cells`. If the dense
+  output would exceed the limit, `transform` now raises the error. You can
+  fit on the full corpus and transform it in smaller batches (#790).
+
 ### Changed (breaking)
 
 - Python `LeaveOneOutEncoder.transform` encodes any frame with the
