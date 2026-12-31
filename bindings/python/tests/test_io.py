@@ -69,6 +69,29 @@ def test_pandas_nan_becomes_null_and_index_is_restored() -> None:
     assert np.isnan(out["a"].iloc[1])
 
 
+@pytest.mark.parametrize(
+    ("dtype", "large_id"),
+    [("Int64", 2**53 + 1), ("UInt64", 2**63 + 11)],
+)
+def test_pandas_output_preserves_nullable_large_integers(dtype, large_id) -> None:
+    index = pd.Index(["a", "b", "c"], name="row")
+    pdf = pd.DataFrame(
+        {
+            "id": pd.array([large_id, None, large_id + 1], dtype=dtype),
+            "row": [1, 2, 3],
+            "x": [1.0, np.nan, 3.0],
+        },
+        index=index,
+    )
+    out = featrs.StandardScaler().fit_transform(pdf)
+    assert out.index.equals(index)
+    assert int(out["id"].iloc[0]) == large_id
+    assert pd.isna(out["id"].iloc[1])
+    assert int(out["id"].iloc[2]) == large_id + 1
+    assert out["row"].dtype == pdf["row"].dtype
+    assert np.isnan(out["x"].iloc[1])
+
+
 def test_polars_nan_is_a_value() -> None:
     df = pl.DataFrame({"a": [1.0, float("nan"), 3.0]})
     converted, _ = to_polars(df)

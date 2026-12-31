@@ -350,6 +350,34 @@ def test_supervised_target_errors(make, classification) -> None:
 @pytest.mark.parametrize(
     "make",
     [
+        featrs.SelectKBest,
+        featrs.SelectPercentile,
+        featrs.MutualInformationSelector,
+    ],
+)
+@pytest.mark.parametrize(
+    ("make_target", "nullable"),
+    [
+        pytest.param(lambda y: np.array(y, dtype=np.int64), False, id="numpy"),
+        pytest.param(lambda y: np.array(y, dtype=object), True, id="numpy-object"),
+        pytest.param(pl.Series, True, id="polars-series"),
+        pytest.param(lambda y: pl.Series(y).to_frame(), True, id="polars-frame"),
+        pytest.param(lambda y: pd.Series(y, dtype="Int64"), True, id="pandas-series"),
+        pytest.param(lambda y: pd.Series(y, dtype="Int64").to_frame(), True, id="pandas-frame"),
+    ],
+)
+def test_classification_preserves_large_integer_labels(make, make_target, nullable) -> None:
+    X = np.array([0.0, 0.1, 0.3, 0.2, 5.0, 5.1, 5.6, 5.4, 2.5, 2.6])[:, None]
+    labels = [2**53] * 4 + [2**53 + 1] * 4
+    expected = make().fit(X[:8], [0.0] * 4 + [1.0] * 4).scores_
+    y = make_target([*labels, None, None] if nullable else labels)
+    actual = make().fit(X[: len(y)], y).scores_
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
         lambda: featrs.SelectKBest(k=2, score_func="f_regression"),
         lambda: featrs.SelectPercentile(percentile=50, score_func="f_regression"),
         lambda: featrs.MutualInformationSelector(k=2, task="regression"),
