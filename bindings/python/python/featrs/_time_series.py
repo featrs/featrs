@@ -48,7 +48,7 @@ class Lagger(_WindowTransformer):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to lag. ``None`` lags every input column. Any dtype can be
         lagged.
     periods : int or sequence of int, default=(1,)
@@ -91,7 +91,7 @@ class RollingAggregator(_WindowTransformer):
         Window length in rows, ``>= 2``. Required.
     function : {"mean", "std", "min", "max", "sum"}, default="mean"
         Statistic over each window.
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         ``Float64`` columns to aggregate. ``None`` uses every input column
         (all must be ``Float64``).
     max_rolling_work : int or None, default=None
@@ -158,7 +158,7 @@ class ExpandingAggregator(_WindowTransformer):
     min_periods : int, default=1
         Number of non-missing values needed before a value is produced,
         ``>= 1``.
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         ``Float64`` columns to aggregate. ``None`` uses every input column
         (all must be ``Float64``).
 
@@ -227,7 +227,7 @@ class ExponentiallyWeightedMovingAverage(_WindowTransformer):
         Number of non-missing values needed before a value is produced.
     ignore_na : bool, default=False
         How missing values are handled (see Notes).
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         ``Float64`` columns to smooth. ``None`` uses every input column
         (all must be ``Float64``).
 
@@ -307,7 +307,7 @@ class Difference(_WindowTransformer):
         rejected at fit for both differences and percentage changes.
     pct_change : bool, default=False
         Compute the relative change instead of the difference.
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         ``Float64`` columns to difference. ``None`` uses every input column
         (all must be ``Float64``).
 

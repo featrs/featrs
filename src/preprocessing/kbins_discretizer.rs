@@ -18,7 +18,7 @@
 use crate::streaming::online_stats::{OnlineStatistics, PerColumnOnlineStatistics};
 use crate::streaming::partial_fit::require_started;
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_required_present, fitted_state};
+use crate::traits::output_names::{ensure_consistent, ensure_required_present, fitted_state};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
@@ -405,6 +405,22 @@ impl KBinsDiscretizer {
         })
     }
 
+    /// Check that every fitted column has the edges [`finish_edges`] leaves it:
+    /// one bin, or two when the first is dropped.
+    ///
+    /// [`finish_edges`]: Self::finish_edges
+    fn ensure_edges(&self, bins: &[BinEdges]) -> Result<()> {
+        let least = if self.encode == EncodeMode::OneHotDropFirst {
+            3
+        } else {
+            2
+        };
+        ensure_consistent(
+            bins.iter().all(|b| b.edges.len() >= least),
+            "KBinsDiscretizer",
+        )
+    }
+
     /// Reject name collisions up front: in one-hot mode `transform` replaces
     /// each discretized column with `{column}_bin_{j}` columns and passes
     /// every other column through, so a generated name equal to a
@@ -460,7 +476,7 @@ impl KBinsDiscretizer {
             .as_ref()?
             .iter()
             .find(|b| b.column == column)
-            .map(|b| b.edges.len() - 1)
+            .and_then(|b| b.edges.len().checked_sub(1))
     }
 }
 
@@ -1061,6 +1077,7 @@ impl Transform<DataFrame> for KBinsDiscretizer {
             "KBinsDiscretizer",
             "transform",
         )?;
+        self.ensure_edges(bins)?;
         // The one-hot modes walk the input columns, so a fitted column that is
         // absent would never be visited and would vanish from the output.
         // Reject it up front in every mode, as Ordinal already did.
@@ -1161,6 +1178,7 @@ impl FeatureNamesOut for KBinsDiscretizer {
             "KBinsDiscretizer",
             "feature_names_out",
         )?;
+        self.ensure_edges(bins)?;
         // `transform` errors in every mode when a fitted column is missing.
         let required: Vec<String> = bins.iter().map(|b| b.column.clone()).collect();
         ensure_required_present(input_columns, &required, "KBinsDiscretizer")?;

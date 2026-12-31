@@ -182,8 +182,8 @@ class FeatrsTransformer:
         if self._casts_categoricals:
             # An unselected column passes through, so it keeps its dtype.
             selected = getattr(self, "columns", None)
-            if selected is None and getattr(self, "column", None) is not None:
-                selected = [getattr(self, "column", None)]
+            if selected is None:
+                selected = getattr(self, "column", None)
             df = categoricals_as_strings(df, selected)
         return df, container
 

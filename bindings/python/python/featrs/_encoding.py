@@ -20,7 +20,7 @@ import numpy as np
 import numpy.typing as npt
 import polars as pl
 
-from ._base import FeatrsTransformer, SupervisedMixin
+from ._base import FeatrsTransformer, SupervisedMixin, column_list
 from ._io import ArrayDtype, Container
 
 __all__ = [
@@ -60,13 +60,10 @@ class _ColumnSelection(_StringEncoder):
         return df, container
 
     def _selected_columns(self) -> list[str]:
-        if self.columns is None:
+        columns = column_list(self.columns)
+        if columns is None:
             return list(self.__dict__.get("_string_columns", []))
-        if isinstance(self.columns, str):
-            raise ValueError(
-                f"columns must be a sequence of column names, not the string {self.columns!r}"
-            )
-        return [str(c) for c in self.columns]
+        return columns
 
 
 def _categories(est: FeatrsTransformer) -> list[npt.NDArray[np.object_]]:
@@ -412,7 +409,7 @@ class FeatureHasher(_ColumnSelection):
     ----------
     n_features : int, default=1024
         Number of buckets (output columns), ``>= 1``.
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to hash. ``None`` hashes every ``String`` column seen by
         ``fit``.
     field_aware : bool, default=False
@@ -471,7 +468,7 @@ class RareCategoryGrouper(_ColumnSelection):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to group. ``None`` groups every ``String`` column seen by
         ``fit``.
     min_frequency : int or float, default=5
@@ -537,7 +534,7 @@ class StringCleaner(_ColumnSelection):
 
     Parameters
     ----------
-    columns : sequence of str or None, default=None
+    columns : str, sequence of str or None, default=None
         Columns to clean. ``None`` cleans every ``String`` column seen by
         ``fit``.
     trim : bool, default=False

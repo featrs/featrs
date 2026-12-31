@@ -93,11 +93,16 @@ pub enum MITask {
 /// A feature left with fewer than two rows, or with a single label, is scored
 /// `0.0`; when every label is unique, every feature scores `0.0`.
 ///
-/// `n_neighbors` is clamped to `[1, rows - 1]` per feature, so asking for more
-/// neighbours than there are usable rows is safe rather than an error — but a
-/// neighbourhood that wide is a poor estimate, and clamping all the way to
-/// `rows - 1` scores every feature `0.0`. Keep `n_neighbors` well below the
-/// number of usable rows.
+/// For [`MITask::Classification`], `n_neighbors` is clamped separately for
+/// each class to `[1, class_size - 1]`, after singleton classes are excluded.
+/// For [`MITask::Regression`], it is clamped per feature to
+/// `[1, usable_rows - 1]`. The regression estimator counts marginal neighbours
+/// using a strict distance comparison, excluding points tied at the joint
+/// neighbour radius. Therefore, a neighbourhood of `usable_rows - 1` does not
+/// necessarily produce a `0.0` score. For example, the paired feature and
+/// target values `[(0, 0), (1, 1), (2, 2), (3, 3)]` score `1/3` when
+/// `n_neighbors >= 3`. Large neighbourhoods can still make the estimate less
+/// informative.
 ///
 /// # Rows and columns
 ///
@@ -883,7 +888,7 @@ impl Nearest {
 }
 
 impl FeatureNamesOut for MutualInformationSelector {
-    /// The learned column subset, in selection order.
+    /// The learned column subset, in input column order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         subset_names(
             self.fitted,

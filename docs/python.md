@@ -215,7 +215,10 @@ optional dependency:
 - Pickling and `copy.deepcopy` of fitted transformers.
 
 `sklearn.utils.estimator_checks.check_estimator` runs for every transformer
-that can take a numeric array, in `tests/test_contract.py`. Checks that fail
+that can take a numeric array, in `tests/test_contract.py`, except
+`LabelEncoder`, `RareCategoryGrouper` and `StringCleaner` (which are skipped
+in `tests/cases_encoding.py` because their single-column or string-output
+contracts do not match the checks). Checks that fail
 because of a documented semantic difference are listed per transformer, with
 the reason, in `tests/cases_*.py` (the `expected_failed_checks` of each case).
 `check_estimator` also warns that featrs classes do not inherit from
@@ -380,9 +383,13 @@ for measured results and how they were produced, and
   platform covers every supported CPython, including new releases.
 - CI tests the oldest (3.11) and newest (3.15) supported versions on Linux,
   and the oldest supported versions of the dependencies (polars 1.28,
-  numpy 1.26, pandas 2.1, scikit-learn 1.6), on every pull request. Pushes
-  to `main` and every release also build the wheel for each platform and run
-  the test suite against it on Linux (x86_64 and arm64), macOS and Windows.
+  numpy 1.26, pandas 2.1, scikit-learn 1.6), on pull requests that touch
+  `src/**`, `bindings/**`, `Cargo.toml` or `.github/workflows/python.yml`.
+  PRs that only change documentation (such as `README.md` or `docs/python.md`)
+  skip Python CI, including `tests/test_docs.py`. Pushes to `main` and every
+  release also build wheels for Linux (`x86_64`, `aarch64`), macOS
+  (`aarch64`, `x86_64`) and Windows (`x64`), and run the test suite against
+  each wheel except Intel macOS (`x86_64`).
 - PyPy and free-threaded CPython are not supported.
 
 ## Versioning
@@ -390,9 +397,11 @@ for measured results and how they were produced, and
 The Python package is versioned independently of the Rust crate. Its version
 is the `version` in `bindings/python/Cargo.toml`. A release is made by
 pushing a `py-v<version>` tag, which starts
-`.github/workflows/python-release.yml`: it builds and tests every wheel, then
-waits for approval on the `pypi` environment before publishing through PyPI
-trusted publishing.
+`.github/workflows/python-release.yml`: it builds wheels for all five
+platform targets and smoke-tests Linux (`x86_64`, `aarch64`), macOS
+(`aarch64`) and Windows (`x64`) — Intel macOS (`x86_64`) is built but not
+smoke-tested — then waits for approval on the `pypi` environment before
+publishing through PyPI trusted publishing.
 
 ## Building and testing locally
 
@@ -403,8 +412,8 @@ Python side:
 ```bash
 cd bindings/python
 uv venv .venv
-uv pip install --python .venv/bin/python maturin pytest hypothesis \
-    polars numpy pandas pyarrow scikit-learn scipy ruff mypy psutil
+uv pip install --python .venv/bin/python --group lint maturin pytest hypothesis \
+    polars numpy pandas pyarrow scikit-learn scipy psutil
 
 # Build the extension and install featrs in editable mode.
 .venv/bin/maturin develop            # debug build: fast to compile
