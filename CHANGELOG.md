@@ -141,6 +141,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `serde_json` now round-trips valid fitted `OutlierClipper`, `SelectKBest`,
+  and `SelectPercentile` instances that hold non-finite bounds or scores
+  (such as constant-column `OutlierClipper` pass-through bounds or `+inf`
+  perfect-separation scores), encoding non-finite values as `"inf"`, `"-inf"`,
+  or `"NaN"` in human-readable formats while keeping binary formats unchanged.
+  `OutlierClipper::transform` also rejects tampered `NaN` bounds with an
+  error instead of flattening or panicking (#821).
 - A batch that fails in `FitPartial::fit_batches` now drops the statistics of
   the batches before it, so a later `finalize_fit` returns an error instead of
   fitting on part of the data (#789).

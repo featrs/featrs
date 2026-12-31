@@ -1050,6 +1050,185 @@ pub(crate) fn check_output_cells(
     }
 }
 
+/// Lossless serde helpers for `f64` fields that can legitimately hold non-finite
+/// values (`+inf`, `-inf`, or `NaN`).
+///
+/// Binary formats (MessagePack, bincode, etc.) write and read native `f64`
+/// values unchanged. Human-readable formats (such as JSON, which otherwise
+/// serializes non-finite floats as `null`) encode finite values as native
+/// numbers and non-finite values as `"inf"`, `"-inf"`, or `"NaN"`.
+#[cfg(feature = "serde")]
+pub(crate) mod serde_f64 {
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serialize an `f64`, encoding non-finite values as strings in
+    /// human-readable formats while keeping binary formats unchanged.
+    pub(crate) fn serialize<S: Serializer>(
+        value: &f64,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if !serializer.is_human_readable() || value.is_finite() {
+            serializer.serialize_f64(*value)
+        } else if value.is_nan() {
+            serializer.serialize_str("NaN")
+        } else if value.is_sign_positive() {
+            serializer.serialize_str("inf")
+        } else {
+            serializer.serialize_str("-inf")
+        }
+    }
+
+    /// Deserialize an `f64` written by [`serialize`].
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<f64, D::Error> {
+        if !deserializer.is_human_readable() {
+            return f64::deserialize(deserializer);
+        }
+
+        struct NonFiniteF64Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for NonFiniteF64Visitor {
+            type Value = f64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a finite number or \"inf\", \"-inf\", or \"NaN\"")
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> std::result::Result<f64, E> {
+                Ok(value)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> std::result::Result<f64, E> {
+                Ok(value as f64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> std::result::Result<f64, E> {
+                Ok(value as f64)
+            }
+
+            fn visit_i128<E: serde::de::Error>(self, value: i128) -> std::result::Result<f64, E> {
+                Ok(value as f64)
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, value: u128) -> std::result::Result<f64, E> {
+                Ok(value as f64)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> std::result::Result<f64, E> {
+                match value {
+                    "inf" | "+inf" | "Infinity" | "+Infinity" => Ok(f64::INFINITY),
+                    "-inf" | "-Infinity" => Ok(f64::NEG_INFINITY),
+                    "NaN" | "nan" => Ok(f64::NAN),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(value), &self)),
+                }
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<f64, A::Error> {
+                // `serde_json` with `arbitrary_precision` enabled delivers JSON
+                // numbers through `deserialize_any` as a single-entry map keyed
+                // by `"$serde_json::private::Number"`.
+                const NUMBER_KEY: &str = "$serde_json::private::Number";
+                match map.next_key::<String>()? {
+                    Some(key) if key == NUMBER_KEY => {
+                        let raw = map.next_value::<String>()?;
+                        if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::invalid_type(
+                                serde::de::Unexpected::Map,
+                                &self,
+                            ));
+                        }
+                        let parsed = raw.parse::<f64>().map_err(|_| {
+                            serde::de::Error::invalid_value(serde::de::Unexpected::Str(&raw), &self)
+                        })?;
+                        if !parsed.is_finite() {
+                            return Err(serde::de::Error::invalid_value(
+                                serde::de::Unexpected::Str(&raw),
+                                &self,
+                            ));
+                        }
+                        Ok(parsed)
+                    }
+                    _ => Err(serde::de::Error::invalid_type(
+                        serde::de::Unexpected::Map,
+                        &self,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(NonFiniteF64Visitor)
+    }
+
+    /// Wrapper applying [`serialize`] / [`deserialize`] inside container types.
+    struct LosslessF64(f64);
+
+    impl Serialize for LosslessF64 {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for LosslessF64 {
+        fn deserialize<D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            deserialize(deserializer).map(Self)
+        }
+    }
+
+    /// Lossless serde for `Option<Vec<(String, f64)>>` score lists.
+    pub(crate) mod opt_named {
+        use super::{LosslessF64, SerializeSeq};
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        /// Serialize an optional `(name, value)` list with lossless `f64` values.
+        pub(crate) fn serialize<S: Serializer>(
+            values: &Option<Vec<(String, f64)>>,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            match values {
+                None => serializer.serialize_none(),
+                Some(pairs) => {
+                    struct Pairs<'a>(&'a [(String, f64)]);
+
+                    impl Serialize for Pairs<'_> {
+                        fn serialize<S: Serializer>(
+                            &self,
+                            serializer: S,
+                        ) -> std::result::Result<S::Ok, S::Error> {
+                            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                            for (name, value) in self.0 {
+                                seq.serialize_element(&(name.as_str(), LosslessF64(*value)))?;
+                            }
+                            seq.end()
+                        }
+                    }
+
+                    serializer.serialize_some(&Pairs(pairs))
+                }
+            }
+        }
+
+        /// Deserialize an optional `(name, value)` list with lossless `f64` values.
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Option<Vec<(String, f64)>>, D::Error> {
+            let pairs = Option::<Vec<(String, LosslessF64)>>::deserialize(deserializer)?;
+            Ok(pairs.map(|items| {
+                items
+                    .into_iter()
+                    .map(|(name, LosslessF64(value))| (name, value))
+                    .collect()
+            }))
+        }
+    }
+}
+
 /// Exercise all three entry points, simulating a previously fitted model
 /// that was loaded without running the current fit checks.
 #[cfg(test)]
@@ -1241,6 +1420,85 @@ mod tests {
         let err = check_output_cells("Test", usize::MAX, 2, usize::MAX).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
         assert!(err.to_string().contains("overflows"), "{err}");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serde_f64_roundtrips_finite_and_non_finite_values() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Scalar {
+            #[serde(with = "serde_f64")]
+            v: f64,
+        }
+
+        for value in [
+            0.0,
+            -0.0,
+            1.5,
+            -42.25,
+            f64::MIN,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let json = serde_json::to_string(&Scalar { v: value }).unwrap();
+            let from_json: Scalar = serde_json::from_str(&json).unwrap();
+            let mp = rmp_serde::to_vec(&Scalar { v: value }).unwrap();
+            let from_mp: Scalar = rmp_serde::from_slice(&mp).unwrap();
+            let mp_named = rmp_serde::to_vec_named(&Scalar { v: value }).unwrap();
+            let from_mp_named: Scalar = rmp_serde::from_slice(&mp_named).unwrap();
+
+            for restored in [from_json.v, from_mp.v, from_mp_named.v] {
+                if value.is_nan() {
+                    assert!(restored.is_nan(), "expected NaN for {json}");
+                } else {
+                    assert_eq!(restored.to_bits(), value.to_bits(), "mismatch for {json}");
+                }
+            }
+        }
+
+        // JSON integers, arbitrary_precision number maps, and non-finite
+        // string aliases deserialize cleanly.
+        for (raw, expected) in [
+            (r#"{"v":0}"#, 0.0),
+            (r#"{"v":42}"#, 42.0),
+            (r#"{"v":-7}"#, -7.0),
+            (r#"{"v":{"$serde_json::private::Number":"1.5"}}"#, 1.5),
+            (r#"{"v":{"$serde_json::private::Number":"-0.0"}}"#, -0.0),
+            (r#"{"v":"inf"}"#, f64::INFINITY),
+            (r#"{"v":"+inf"}"#, f64::INFINITY),
+            (r#"{"v":"Infinity"}"#, f64::INFINITY),
+            (r#"{"v":"+Infinity"}"#, f64::INFINITY),
+            (r#"{"v":"-inf"}"#, f64::NEG_INFINITY),
+            (r#"{"v":"-Infinity"}"#, f64::NEG_INFINITY),
+        ] {
+            let parsed: Scalar = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed.v.to_bits(), expected.to_bits(), "raw={raw}");
+        }
+        for raw in [r#"{"v":"NaN"}"#, r#"{"v":"nan"}"#] {
+            let parsed: Scalar = serde_json::from_str(raw).unwrap();
+            assert!(parsed.v.is_nan(), "raw={raw}");
+        }
+
+        // Null, booleans, arbitrary strings, and malformed objects are rejected.
+        for bad in [
+            r#"{"v":null}"#,
+            r#"{"v":true}"#,
+            r#"{"v":"1.5"}"#,
+            r#"{"v":"bogus"}"#,
+            r#"{"v":""}"#,
+            r#"{"v":{}}"#,
+            r#"{"v":{"other":"1.5"}}"#,
+            r#"{"v":{"$serde_json::private::Number":"inf"}}"#,
+            r#"{"v":{"$serde_json::private::Number":"1e400"}}"#,
+            r#"{"v":{"$serde_json::private::Number":"1.5","extra":1}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Scalar>(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 
     fn numbered_frame(width: usize) -> DataFrame {

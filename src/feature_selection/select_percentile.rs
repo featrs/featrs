@@ -53,6 +53,10 @@ pub struct SelectPercentile {
     )]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "crate::util::serde_f64::opt_named")
+    )]
     scores: Option<Vec<(String, f64)>>,
 }
 

@@ -752,6 +752,10 @@ pub struct SelectKBest {
     #[cfg_attr(feature = "serde", serde(with = "score_fn_serde"))]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "crate::util::serde_f64::opt_named")
+    )]
     scores: Option<Vec<(String, f64)>>,
 }
 

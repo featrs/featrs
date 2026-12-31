@@ -7,7 +7,9 @@
 //! [`Winsorizer`](crate::preprocessing::winsorizer::Winsorizer), which
 //! clips at fixed quantiles rather than at rule-derived fences.
 
-use crate::traits::output_names::{ensure_required_present, fitted_state, identity_names};
+use crate::traits::output_names::{
+    ensure_consistent, ensure_required_present, fitted_state, identity_names,
+};
 use crate::util::{
     copy_sort_keys, from_sort_key, has_finite_value, interpolate_ranks, map_columns,
     replace_f64_column, require_f64_columns,
@@ -63,7 +65,9 @@ pub enum ClipMethod {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct ClipParam {
     name: String,
+    #[cfg_attr(feature = "serde", serde(with = "crate::util::serde_f64"))]
     lo: f64,
+    #[cfg_attr(feature = "serde", serde(with = "crate::util::serde_f64"))]
     hi: f64,
 }
 
@@ -587,6 +591,7 @@ impl Transform<DataFrame> for OutlierClipper {
 
         let mut out = x;
         for p in bounds {
+            ensure_consistent(!p.lo.is_nan() && !p.hi.is_nan(), "OutlierClipper")?;
             // lo <= hi holds for every rule (IQR: Q1 - k·IQR <= Q3 + k·IQR
             // since k > 0 and Q1 <= Q3; z-score and MAD are symmetric around
             // a center), but each bound is a sum of rounded products, so a

@@ -1181,3 +1181,290 @@ fn inconsistent_state_is_an_error() {
         }
     }
 }
+
+fn roundtrip_all_formats<T: Serialize + DeserializeOwned>(value: &T) -> [T; 4] {
+    let json_str = serde_json::to_string(value).expect("JSON string serialize should succeed");
+    let from_json_str: T =
+        serde_json::from_str(&json_str).expect("JSON string deserialize should succeed");
+    let json_val = serde_json::to_value(value).expect("JSON value serialize should succeed");
+    let from_json_val: T =
+        serde_json::from_value(json_val).expect("JSON value deserialize should succeed");
+    let mp_named = rmp_serde::to_vec_named(value).expect("MessagePack named serialize");
+    let from_mp_named: T = rmp_serde::from_slice(&mp_named).expect("MessagePack named deserialize");
+    let mp_pos = rmp_serde::to_vec(value).expect("MessagePack positional serialize");
+    let from_mp_pos: T =
+        rmp_serde::from_slice(&mp_pos).expect("MessagePack positional deserialize");
+    [from_json_str, from_json_val, from_mp_named, from_mp_pos]
+}
+
+/// Fitted `OutlierClipper` instances with infinite bounds (constant columns,
+/// zero-spread columns, one-sided overflow, and batched fits) round-trip
+/// losslessly through JSON and both MessagePack encodings (gh-821).
+#[test]
+fn outlier_clipper_infinite_bounds_roundtrip_json_and_msgpack() {
+    let constant = frame(3, vec![f64_col("x", &[1.0, 1.0, 1.0])]);
+    let extreme = frame(
+        5,
+        vec![f64_col(
+            "x",
+            &[f64::NEG_INFINITY, -1e100, 1.0, 1e100, f64::INFINITY],
+        )],
+    );
+
+    for method in [
+        ClipMethod::IQR { k: 1.5 },
+        ClipMethod::ZScore { k: 3.0 },
+        ClipMethod::MAD { k: 3.0 },
+    ] {
+        let mut clipper = OutlierClipper::new().method(method);
+        clipper.fit(constant.clone()).unwrap();
+        let expected = clipper.transform(extreme.clone()).unwrap();
+        for restored in roundtrip_all_formats(&clipper) {
+            assert_frames_identical(&expected, &restored.transform(extreme.clone()).unwrap());
+            assert_eq!(
+                clipper.feature_names_out(&names(&extreme)).unwrap(),
+                restored.feature_names_out(&names(&extreme)).unwrap()
+            );
+        }
+    }
+
+    // Mix of constant (-inf/+inf), finite, and one-sided infinite (+inf hi,
+    // finite lo: q1=0, q3=1e308 -> lo=-1.5e308, hi=+inf) columns in one frame.
+    let mixed = frame(
+        4,
+        vec![
+            f64_col("const", &[5.0, 5.0, 5.0, 5.0]),
+            f64_col("finite", &[1.0, 2.0, 3.0, 4.0]),
+            f64_col("one_sided", &[0.0, 0.0, 1e308, 1e308]),
+        ],
+    );
+    let probe = frame(
+        3,
+        vec![
+            f64_col("const", &[f64::NEG_INFINITY, 5.0, f64::INFINITY]),
+            f64_col("finite", &[-100.0, 2.5, 100.0]),
+            f64_col("one_sided", &[f64::NEG_INFINITY, 1e308, f64::INFINITY]),
+        ],
+    );
+    let mut clipper = OutlierClipper::new();
+    clipper.fit(mixed).unwrap();
+    let expected = clipper.transform(probe.clone()).unwrap();
+    for restored in roundtrip_all_formats(&clipper) {
+        assert_frames_identical(&expected, &restored.transform(probe.clone()).unwrap());
+    }
+
+    // Batched fit (`FitPartial`) on a constant column also produces (-inf, +inf).
+    let mut batched = OutlierClipper::new().method(ClipMethod::ZScore { k: 2.0 });
+    batched.partial_fit(constant).unwrap();
+    batched.finalize_fit().unwrap();
+    let expected = batched.transform(extreme.clone()).unwrap();
+    for restored in roundtrip_all_formats(&batched) {
+        assert_frames_identical(&expected, &restored.transform(extreme.clone()).unwrap());
+    }
+
+    // Tampered NaN bounds (one-sided or both) must fail with an inconsistent
+    // state error rather than flattening the column or panicking in clamp.
+    for (lo, hi) in [("NaN", "inf"), ("-inf", "NaN"), ("NaN", "NaN")] {
+        let mut json = serde_json::to_value(&batched).unwrap();
+        json["bounds"][0]["lo"] = serde_json::json!(lo);
+        json["bounds"][0]["hi"] = serde_json::json!(hi);
+        let tampered: OutlierClipper = serde_json::from_value(json).unwrap();
+        assert_inconsistent(
+            tampered.transform(extreme.clone()),
+            "OutlierClipper NaN bounds",
+        );
+    }
+
+    // Legacy null bounds in JSON remain an error rather than silently changing.
+    let mut json = serde_json::to_value(&batched).unwrap();
+    json["bounds"][0]["lo"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<OutlierClipper>(json).is_err());
+
+    // MessagePack wire format stays identical to plain f64 fields.
+    #[derive(Serialize)]
+    struct PlainClipParam {
+        name: String,
+        lo: f64,
+        hi: f64,
+    }
+    #[derive(Serialize)]
+    struct PlainClipper {
+        fitted: bool,
+        columns: Option<Vec<String>>,
+        method: ClipMethod,
+        bounds: Option<Vec<PlainClipParam>>,
+    }
+    let plain = PlainClipper {
+        fitted: true,
+        columns: None,
+        method: ClipMethod::ZScore { k: 2.0 },
+        bounds: Some(vec![PlainClipParam {
+            name: "x".into(),
+            lo: f64::NEG_INFINITY,
+            hi: f64::INFINITY,
+        }]),
+    };
+    assert_eq!(
+        rmp_serde::to_vec(&batched).unwrap(),
+        rmp_serde::to_vec(&plain).unwrap()
+    );
+    assert_eq!(
+        rmp_serde::to_vec_named(&batched).unwrap(),
+        rmp_serde::to_vec_named(&plain).unwrap()
+    );
+}
+
+/// Fitted `SelectKBest` and `SelectPercentile` instances with `+inf` scores
+/// (perfect class separation and exact linear regression) round-trip
+/// losslessly through JSON and both MessagePack encodings (gh-821).
+#[test]
+fn selectors_infinite_scores_roundtrip_json_and_msgpack() {
+    let class_x = frame(
+        4,
+        vec![
+            f64_col("perfect", &[0.0, 0.0, 1.0, 1.0]),
+            f64_col("noisy", &[0.0, 1.0, 1.0, 2.0]),
+            f64_col("flat", &[3.0, 3.0, 3.0, 3.0]),
+        ],
+    );
+    let class_y = frame(4, vec![f64_col("y", &[0.0, 0.0, 1.0, 1.0])]);
+
+    let reg_x = frame(
+        5,
+        vec![
+            f64_col("exact", &[1.0, 2.0, 3.0, 4.0, 5.0]),
+            f64_col("partial", &[1.0, 2.0, 2.0, 4.0, 5.0]),
+            f64_col("flat", &[7.0, 7.0, 7.0, 7.0, 7.0]),
+        ],
+    );
+    let reg_y = frame(5, vec![f64_col("y", &[3.0, 5.0, 7.0, 9.0, 11.0])]);
+
+    // SelectKBest: FClassif & FRegression
+    for (x, y, scorer) in [
+        (
+            class_x.clone(),
+            class_y.clone(),
+            Box::new(FClassif::new())
+                as Box<dyn featrs::feature_selection::select_kbest::ScoreFunction>,
+        ),
+        (
+            reg_x.clone(),
+            reg_y.clone(),
+            Box::new(FRegression::new())
+                as Box<dyn featrs::feature_selection::select_kbest::ScoreFunction>,
+        ),
+    ] {
+        let mut skb = SelectKBest::new(2, scorer);
+        // Unfitted (scores: None) must also round-trip in JSON.
+        for restored in roundtrip_all_formats(&skb) {
+            assert!(restored.scores().is_none());
+            assert!(matches!(
+                restored.transform(x.clone()),
+                Err(Error::NotFitted(_))
+            ));
+        }
+
+        skb.fit(x.clone(), y).unwrap();
+        let expected_scores = skb.scores().unwrap();
+        assert_eq!(expected_scores[0].1, f64::INFINITY);
+        let expected = skb.transform(x.clone()).unwrap();
+        let expected_names = skb.feature_names_out(&names(&x)).unwrap();
+
+        for restored in roundtrip_all_formats(&skb) {
+            assert_eq!(restored.scores(), Some(expected_scores));
+            assert_frames_identical(&expected, &restored.transform(x.clone()).unwrap());
+            assert_eq!(
+                expected_names,
+                restored.feature_names_out(&names(&x)).unwrap()
+            );
+        }
+
+        // Null score in JSON is rejected rather than accepted.
+        let mut json = serde_json::to_value(&skb).unwrap();
+        json["scores"][0][1] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<SelectKBest>(json).is_err());
+    }
+
+    // SelectPercentile: FClassif & FRegression
+    for (x, y, scorer) in [
+        (
+            class_x.clone(),
+            class_y.clone(),
+            Box::new(FClassif::new())
+                as Box<dyn featrs::feature_selection::select_kbest::ScoreFunction>,
+        ),
+        (
+            reg_x,
+            reg_y,
+            Box::new(FRegression::new())
+                as Box<dyn featrs::feature_selection::select_kbest::ScoreFunction>,
+        ),
+    ] {
+        let mut sp = SelectPercentile::new().percentile(50.0).score_func(scorer);
+        for restored in roundtrip_all_formats(&sp) {
+            assert!(restored.scores().is_none());
+            assert!(matches!(
+                restored.transform(x.clone()),
+                Err(Error::NotFitted(_))
+            ));
+        }
+
+        sp.fit(x.clone(), y).unwrap();
+        let expected_scores = sp.scores().unwrap();
+        assert_eq!(expected_scores[0].1, f64::INFINITY);
+        let expected = sp.transform(x.clone()).unwrap();
+        let expected_names = sp.feature_names_out(&names(&x)).unwrap();
+
+        for restored in roundtrip_all_formats(&sp) {
+            assert_eq!(restored.scores(), Some(expected_scores));
+            assert_frames_identical(&expected, &restored.transform(x.clone()).unwrap());
+            assert_eq!(
+                expected_names,
+                restored.feature_names_out(&names(&x)).unwrap()
+            );
+        }
+
+        let mut json = serde_json::to_value(&sp).unwrap();
+        json["scores"][0][1] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<SelectPercentile>(json).is_err());
+    }
+
+    // Omitting optional `scores` in JSON still defaults to `None`.
+    let mut skb_missing_scores =
+        serde_json::to_value(SelectKBest::new(1, Box::new(FClassif::new()))).unwrap();
+    skb_missing_scores.as_object_mut().unwrap().remove("scores");
+    let skb_restored: SelectKBest = serde_json::from_value(skb_missing_scores).unwrap();
+    assert!(skb_restored.scores().is_none());
+
+    let mut sp_missing_scores = serde_json::to_value(SelectPercentile::new()).unwrap();
+    sp_missing_scores.as_object_mut().unwrap().remove("scores");
+    let sp_restored: SelectPercentile = serde_json::from_value(sp_missing_scores).unwrap();
+    assert!(sp_restored.scores().is_none());
+
+    // MessagePack wire format stays identical to plain Option<Vec<(String, f64)>>.
+    let mut skb = SelectKBest::new(1, Box::new(FClassif::new()));
+    skb.fit(class_x, class_y).unwrap();
+    #[derive(Serialize)]
+    struct PlainSelectKBest {
+        fitted: bool,
+        k: usize,
+        score_fn: &'static str,
+        selected_columns: Option<Vec<String>>,
+        scores: Option<Vec<(String, f64)>>,
+    }
+    let plain = PlainSelectKBest {
+        fitted: true,
+        k: 1,
+        score_fn: "f_classif",
+        selected_columns: Some(vec!["perfect".into()]),
+        scores: skb.scores().map(|s| s.to_vec()),
+    };
+    assert_eq!(
+        rmp_serde::to_vec(&skb).unwrap(),
+        rmp_serde::to_vec(&plain).unwrap()
+    );
+    assert_eq!(
+        rmp_serde::to_vec_named(&skb).unwrap(),
+        rmp_serde::to_vec_named(&plain).unwrap()
+    );
+}
