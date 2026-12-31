@@ -228,10 +228,19 @@ class FeatrsTransformer:
                     f"X does not have valid feature names, but {cls} was fitted with feature names"
                 )
             df = df.rename(dict(zip(df.columns, self._input_names, strict=True)))
+        elif df.columns != self._input_names and set(df.columns) == set(self._input_names):
+            # Keep the fitted column order, including for transformers whose
+            # generated feature names depend on the input order.
+            df = df.select(self._input_names)
         return df, container
 
     def _output(
-        self, df: pl.DataFrame, container: Container, source: pl.DataFrame | None = None
+        self,
+        df: pl.DataFrame,
+        container: Container,
+        source: pl.DataFrame | None = None,
+        *,
+        align_feature_names: bool = True,
     ) -> Any:
         n_rows = None
         if df.width == 0 and source is not None and df.height != source.height:
@@ -250,7 +259,28 @@ class FeatrsTransformer:
         get_config = getattr(sys.modules.get("sklearn"), "get_config", None)
         if transform is None and get_config is not None:
             transform = get_config().get("transform_output")
-        return from_polars(df, container, _OUTPUTS.get(transform), n_rows=n_rows)
+        output = _OUTPUTS.get(transform)
+        if (
+            align_feature_names
+            and container.named
+            and source is not None
+            and source.columns != self._input_names
+        ):
+            # Named inputs can contain extra columns or omit columns.
+            # Align the result to the fitted output schema when possible.
+            expected = [str(name) for name in self.get_feature_names_out()]
+            if set(df.columns) == set(expected):
+                if df.columns != expected:
+                    df = df.select(expected)
+            elif (output or container.kind) == "numpy":
+                # Named output can retain extra passthrough columns, but
+                # positional output cannot describe a changed schema.
+                raise InvalidInputError(
+                    "NumPy output columns do not match get_feature_names_out(): "
+                    f"expected {expected!r}, got {df.columns!r}. "
+                    "Use a named output container or the fitted input columns."
+                )
+        return from_polars(df, container, output, n_rows=n_rows)
 
     def fit(self, X: Any, y: Any = None) -> Self:
         """Fit the transformer on ``X``.
@@ -473,7 +503,7 @@ class InverseTransformMixin:
                     f"is expecting {len(names)} features as input."
                 )
             df = df.rename(dict(zip(df.columns, names, strict=True)))
-        return self._output(core.inverse_transform(df), container, df)
+        return self._output(core.inverse_transform(df), container, df, align_feature_names=False)
 
 
 def _same(a: object, b: object) -> bool:
