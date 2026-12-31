@@ -51,6 +51,10 @@
 //!   [`ScoreFunction::serde_name`](feature_selection::select_kbest::ScoreFunction::serde_name).
 //!   The built-in `FClassif` and `FRegression` serialize; a custom score
 //!   function makes serialization fail with an error.
+//! - Non-finite fitted bounds (`OutlierClipper`) and feature scores
+//!   (`SelectKBest`, `SelectPercentile`) are serialized as `"inf"`, `"-inf"`,
+//!   or `"NaN"` in human-readable formats such as JSON, and as native `f64`
+//!   values in binary formats such as MessagePack.
 //! - `LeaveOneOutEncoder` stores its training frames through Polars' own
 //!   serde support (Arrow IPC), so every dtype round-trips exactly. This is
 //!   why the feature also enables `polars/serde`.
