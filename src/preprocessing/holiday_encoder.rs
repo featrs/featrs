@@ -134,7 +134,8 @@ pub enum HolidayCountry {
 ///   ordinary date. The 2019 gap in Japan's Emperor's Birthday *is* handled, by
 ///   the 1989–2018 / since-2020 bounds on the two era-specific rules.
 /// - **Timezones.** A timezone-aware `Datetime` column uses the local
-///   calendar date in its timezone.
+///   calendar date in its timezone. A non-null `Datetime` outside the
+///   supported date range makes `fit` and `transform` return [`Error::InvalidInput`].
 /// - **Holidays on a weekend are still marked** as holidays — this is separate
 ///   from [`DatetimeFeatures`](crate::preprocessing::datetime_features::DatetimeFeatures)
 ///   `IsWeekend`, and the two can both be `1.0` on the same row.
@@ -560,10 +561,18 @@ fn day_values(s: &Series, col: &str, context: &str) -> Result<Int32Chunked> {
             .and_then(|days| days.take(&table.rows))
             .map_err(c_err);
     }
-    if let Some(date) = local_datetime_date(s).map_err(c_err)? {
+    if let Some(date) = local_datetime_date(s)
+        .map_err(|e| Error::InvalidInput(format!("{context}: column '{col}': {e}")))?
+    {
         return Ok(date.into_physical());
     }
     let as_date = s.cast(&DataType::Date).map_err(c_err)?;
+    // Casting to Date inserts nulls when the epoch day does not fit in i32.
+    if as_date.null_count() > s.null_count() {
+        return Err(Error::InvalidInput(format!(
+            "{context}: column '{col}' contains a timestamp outside the supported date range"
+        )));
+    }
     Ok(as_date.to_physical_repr().i32().map_err(c_err)?.clone())
 }
 
@@ -1316,6 +1325,51 @@ mod tests {
                 } else {
                     for error in [fit.unwrap_err(), transform.unwrap_err()] {
                         assert!(error.to_string().contains("date range"), "{error}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_millisecond_datetime_overflow_is_distinct_from_null() {
+        const NOON_ON_NEW_YEARS_DAY: i64 = 43_200_000;
+        for zone in [None, Some("UTC"), Some("America/New_York")] {
+            let tz = TimeZone::opt_try_new(zone).unwrap();
+            let frame = |values: Int64Chunked| {
+                let column = values
+                    .into_datetime(TimeUnit::Milliseconds, tz.clone())
+                    .into_series();
+                DataFrame::new(column.len(), vec![column.into()]).unwrap()
+            };
+
+            // Keep an out-of-range value in the physical buffer under the null.
+            let mask = BooleanChunked::new("".into(), &[true, false]);
+            let validity = mask.downcast_iter().next().unwrap().values().clone();
+            let valid = frame(Int64Chunked::from_vec_validity(
+                "t".into(),
+                vec![NOON_ON_NEW_YEARS_DAY, i64::MIN],
+                Some(validity),
+            ));
+            let mut fitted = HolidayEncoder::new();
+            fitted.fit(valid.clone()).unwrap();
+            let out = fitted.transform(valid).unwrap();
+            assert_flags(&out, "t", &[Some(1.0), None]);
+
+            for value in [i64::MIN, i64::MAX] {
+                let invalid = frame(Int64Chunked::new(
+                    "t".into(),
+                    &[Some(NOON_ON_NEW_YEARS_DAY), None, Some(value)],
+                ));
+                let fit_error = HolidayEncoder::new().fit(invalid.clone()).unwrap_err();
+                let transform_error = fitted.transform(invalid).unwrap_err();
+                for error in [fit_error, transform_error] {
+                    match error {
+                        Error::InvalidInput(msg) => {
+                            assert!(msg.contains("column 't'"), "{msg}");
+                            assert!(msg.contains("date range"), "{msg}");
+                        }
+                        other => panic!("expected Error::InvalidInput, got {other:?}"),
                     }
                 }
             }
