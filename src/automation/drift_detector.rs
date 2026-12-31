@@ -94,6 +94,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use polars::prelude::*;
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 
+use crate::preprocessing::imputer::compensated_mean;
 use crate::traits::{Error, Fit, Result};
 use crate::util::finite_f64_values;
 
@@ -401,9 +402,15 @@ impl DriftDetector {
             .filter(|c| c.is_drifted)
             .map(|c| c.column.clone())
             .collect();
+        let sum = tested.iter().sum::<f64>();
+        let overall_drift_score = if sum.is_infinite() {
+            compensated_mean(&tested)
+        } else {
+            sum / tested.len() as f64
+        };
         Ok(DriftReport {
             per_column,
-            overall_drift_score: tested.iter().sum::<f64>() / tested.len() as f64,
+            overall_drift_score,
             drifted_columns,
             config: self.config.clone(),
         })
@@ -1560,6 +1567,29 @@ mod tests {
         assert_relative_eq!(report.overall_drift_score, 0.5, epsilon = 1e-12);
         assert_eq!(report.drifted_columns, ["a", "b"]);
         assert_eq!(report.config, DriftConfig::default());
+    }
+
+    #[test]
+    fn the_overall_score_averages_large_finite_wasserstein_statistics() {
+        let mut detector = DriftDetector::new(DriftConfig {
+            min_samples: 2,
+            ..config(DriftStatTest::WassDistance)
+        });
+        let frame_with = |values: [f64; 2]| {
+            frame(vec![
+                numbers("x", values.to_vec()),
+                numbers("y", values.to_vec()),
+            ])
+        };
+        detector.fit(frame_with([-1.0, 1.0])).unwrap();
+        let report = detector.detect(&frame_with([1e308; 2])).unwrap();
+
+        assert!(report.overall_drift_score.is_finite());
+        for column in &report.per_column {
+            assert_eq!(column.status, DriftStatus::Tested);
+            assert_eq!(column.statistic, 1e308);
+            assert_eq!(report.overall_drift_score, column.statistic);
+        }
     }
 
     #[test]
