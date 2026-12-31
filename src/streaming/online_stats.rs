@@ -245,8 +245,9 @@ impl OnlineStatistics {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidInput`] if only one of the two estimates quantiles;
-    /// `self` is left unchanged.
+    /// [`Error::InvalidInput`] if only one of the two estimates quantiles, or
+    /// if the merged finite or non-finite count would overflow `u64`; `self`
+    /// is left unchanged.
     pub fn merge(&mut self, other: &OnlineStatistics) -> Result<()> {
         #[cfg(feature = "quantiles")]
         if self.digest.is_some() != other.digest.is_some() {
@@ -257,10 +258,22 @@ impl OnlineStatistics {
             ));
         }
 
-        self.non_finite += other.non_finite;
+        let non_finite = self
+            .non_finite
+            .checked_add(other.non_finite)
+            .ok_or_else(|| {
+                Error::InvalidInput(
+                    "OnlineStatistics.merge: non-finite count would overflow u64.".into(),
+                )
+            })?;
+        let count = self.count.checked_add(other.count).ok_or_else(|| {
+            Error::InvalidInput("OnlineStatistics.merge: finite count would overflow u64.".into())
+        })?;
+
+        self.non_finite = non_finite;
         if other.count > 0 {
             if self.count == 0 {
-                self.count = other.count;
+                self.count = count;
                 self.origin = other.origin;
                 self.quarter_mean = other.quarter_mean;
                 self.quarter_m2 = other.quarter_m2;
@@ -1188,6 +1201,45 @@ mod tests {
             proptest::prop_assert!((s.mean() - mean).abs() <= 1e-12 * (mean.abs() + spread));
             proptest::prop_assert!((s.population_variance() - var).abs() <= 1e-9 * var + f64::MIN_POSITIVE);
         }
+    }
+
+    #[test]
+    fn test_merge_rejects_count_overflow_without_changes() {
+        let mut s = OnlineStatistics::new();
+        s.add(1.0);
+        s.count = u64::MAX;
+        let before = s.clone();
+        let mut other = OnlineStatistics::new();
+        other.add(2.0);
+        other.add(f64::NAN);
+        let err = s.merge(&other).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert_eq!(s.count, before.count);
+        assert_eq!(s.non_finite, before.non_finite);
+        assert_eq!(s.origin, before.origin);
+        assert_eq!(s.quarter_mean, before.quarter_mean);
+        assert_eq!(s.quarter_m2, before.quarter_m2);
+        assert_eq!(s.min, before.min);
+        assert_eq!(s.max, before.max);
+    }
+
+    #[test]
+    fn test_merge_rejects_non_finite_overflow_without_changes() {
+        let mut s = OnlineStatistics::new();
+        s.add(1.0);
+        s.non_finite = u64::MAX;
+        let before = s.clone();
+        let mut other = OnlineStatistics::new();
+        other.add(f64::NAN);
+        let err = s.merge(&other).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert_eq!(s.count, before.count);
+        assert_eq!(s.non_finite, before.non_finite);
+        assert_eq!(s.origin, before.origin);
+        assert_eq!(s.quarter_mean, before.quarter_mean);
+        assert_eq!(s.quarter_m2, before.quarter_m2);
+        assert_eq!(s.min, before.min);
+        assert_eq!(s.max, before.max);
     }
 
     #[cfg(feature = "quantiles")]

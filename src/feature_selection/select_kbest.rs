@@ -717,8 +717,12 @@ impl ScoreFunction for FRegression {
 /// `SelectKBest` is supervised: it implements [`FitSupervised`] and requires a
 /// target `y` at `fit` time. Only `Float64` feature columns are scored; columns
 /// of other dtypes are silently skipped. The target `y` must be a single
-/// column with at least two distinct classes: `Float64`, or for [`FClassif`]
-/// also `String` or `Categorical` class names.
+/// column; further validation is delegated to the selected [`ScoreFunction`].
+/// [`FClassif`] requires at least two
+/// distinct classes and accepts `Float64`, `String`, or `Categorical` class
+/// labels. [`FRegression`] accepts a continuous `Float64` target; a constant
+/// target is also allowed and gives every feature a score of `0.0`. Custom
+/// [`ScoreFunction`] implementations define their own target requirements.
 ///
 /// # Example
 ///
@@ -748,6 +752,10 @@ pub struct SelectKBest {
     #[cfg_attr(feature = "serde", serde(with = "score_fn_serde"))]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "crate::util::serde_f64::opt_named")
+    )]
     scores: Option<Vec<(String, f64)>>,
 }
 
@@ -865,7 +873,7 @@ impl Transform<DataFrame> for SelectKBest {
 }
 
 impl FeatureNamesOut for SelectKBest {
-    /// The learned column subset, in selection order.
+    /// The learned column subset, in input column order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         subset_names(
             self.fitted,

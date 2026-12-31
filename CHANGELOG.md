@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Transform::transform_batch`, a provided method that transforms one batch of
   a stream. It calls `transform` unless a transformer overrides it (#646).
 
+### Changed
+
+- `TFIDFVectorizer.fit` no longer checks `max_output_cells`. If the dense
+  output would exceed the limit, `transform` now raises the error. You can
+  fit on the full corpus and transform it in smaller batches (#790).
+
 ### Changed (breaking)
 
 - Python `LeaveOneOutEncoder.transform` encodes any frame with the
@@ -135,6 +141,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `serde_json` now round-trips valid fitted `OutlierClipper`, `SelectKBest`,
+  and `SelectPercentile` instances that hold non-finite bounds or scores
+  (such as constant-column `OutlierClipper` pass-through bounds or `+inf`
+  perfect-separation scores), encoding non-finite values as `"inf"`, `"-inf"`,
+  or `"NaN"` in human-readable formats while keeping binary formats unchanged.
+  `OutlierClipper::transform` also rejects tampered `NaN` bounds with an
+  error instead of flattening or panicking (#821).
 - A batch that fails in `FitPartial::fit_batches` now drops the statistics of
   the batches before it, so a later `finalize_fit` returns an error instead of
   fitting on part of the data (#789).
@@ -166,9 +179,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an `f32` rounds up, such as `0.8` of 125 columns (#741).
 - `LazyPipeline::feature_names_out` returns `Error::InvalidInput` for a step
   that returns no columns, as `Pipeline` does (#746).
+- Python: every transformer with a `columns` parameter accepts one name as a
+  plain string. `LogTransformer`, `Winsorizer`, `OutlierClipper`,
+  `MissingIndicator`, `FeatureHasher`, `RareCategoryGrouper` and
+  `StringCleaner` used to reject it (#743).
 - `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,
   like the other encoders, instead of marking itself fitted with no categories
   (#744).
+- Loading saved state whose parts do not match, such as an edited file, no
+  longer makes `transform` panic or skip columns without an error. It now
+  returns `Error::Computation` in `BinaryEncoder`, `FrequencyEncoder`,
+  `TargetEncoder`, `LeaveOneOutEncoder`, `MaxAbsScaler`, `KBinsDiscretizer`,
+  `CountVectorizer`, `TFIDFVectorizer` and `CharacterNGramVectorizer` (#747).
 - Python: `get_feature_names_out(input_features)` of a transformer fitted on an
   array uses the given names in generated names too (`a_lag_1`, `a_x_b`), which
   kept `x0`, `x1` before (#659).

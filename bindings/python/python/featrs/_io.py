@@ -103,12 +103,14 @@ def _is_missing(v: object) -> bool:
     return t.__module__.startswith("pandas") and t.__name__ in ("NAType", "NaTType")
 
 
-def categoricals_as_strings(df: pl.DataFrame, columns: Sequence[str] | None) -> pl.DataFrame:
+def categoricals_as_strings(df: pl.DataFrame, columns: str | Sequence[str] | None) -> pl.DataFrame:
     """Cast ``Categorical`` and ``Enum`` columns, all or those named, to ``String``.
 
     pandas ``Categorical`` and Arrow dictionary columns arrive as Polars
     ``Categorical``; the encoders read ``String`` columns only.
     """
+    if isinstance(columns, str):
+        columns = (columns,)
     cats = [
         n
         for n, dt in df.schema.items()

@@ -399,8 +399,14 @@ fn map_rank_to_value(rank: f64, references: &[f64], n_q: usize) -> f64 {
     if lo + 1 >= n_q {
         return references[n_q - 1];
     }
+    let lower = references[lo];
+    let upper = references[lo + 1];
+    if is_degenerate(lower, upper) {
+        // The weighted terms can underflow even when both endpoints are equal.
+        return lower;
+    }
     let frac = pos - lo as f64;
-    references[lo] * (1.0 - frac) + references[lo + 1] * frac
+    lower * (1.0 - frac) + upper * frac
 }
 
 impl InverseTransform<DataFrame> for QuantileTransformer {
@@ -1162,6 +1168,19 @@ mod tests {
         for (w, g) in want.iter().zip(&got) {
             assert_relative_eq!(*w, *g, epsilon = 1e-9);
         }
+    }
+
+    #[test]
+    fn test_inverse_roundtrip_constant_subnormal() {
+        let value = f64::from_bits(1);
+        let mut qt = QuantileTransformer::new();
+        qt.fit(df!("x" => [value, value]).unwrap()).unwrap();
+
+        let transformed = qt.transform(df!("x" => [value]).unwrap()).unwrap();
+        assert_eq!(column_values(&transformed, "x"), vec![0.5]);
+
+        let restored = qt.inverse_transform(transformed).unwrap();
+        assert_eq!(column_values(&restored, "x"), vec![value]);
     }
 
     #[test]

@@ -18,7 +18,7 @@ import pytest
 from sklearn.base import clone
 
 import featrs
-from featrs.exceptions import NotFittedError, SerializationError
+from featrs.exceptions import InvalidInputError, NotFittedError, SerializationError
 
 from cases import Case, all_cases
 from conftest import assert_frame_close
@@ -35,6 +35,27 @@ def _fit(case: Case):
 @pytest.fixture(params=CASES, ids=[c.id for c in CASES])
 def case(request: pytest.FixtureRequest) -> Case:
     return request.param
+
+
+def test_columns_accepts_a_plain_string(case: Case) -> None:
+    """``columns="a"`` means ``columns=["a"]`` in every transformer."""
+    if "columns" not in case.make().get_params():
+        pytest.skip("no columns parameter")
+
+    def outcome(columns):
+        est = case.make().set_params(columns=columns)
+        try:
+            return est.fit(case.X, case.y).transform(case.X)
+        except InvalidInputError as error:  # a dtype it does not read, say
+            return str(error)
+
+    results = [(outcome(name), outcome([name])) for name in case.X.columns]
+    assert any(isinstance(expected, pl.DataFrame) for _, expected in results)
+    for actual, expected in results:
+        if isinstance(expected, str):
+            assert actual == expected
+        else:
+            assert_frame_close(actual, expected)
 
 
 def test_every_public_transformer_has_a_case() -> None:

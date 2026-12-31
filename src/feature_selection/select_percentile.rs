@@ -53,6 +53,10 @@ pub struct SelectPercentile {
     )]
     score_fn: Box<dyn ScoreFunction>,
     selected_columns: Option<Vec<String>>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "crate::util::serde_f64::opt_named")
+    )]
     scores: Option<Vec<(String, f64)>>,
 }
 
@@ -204,7 +208,7 @@ impl Transform<DataFrame> for SelectPercentile {
 }
 
 impl FeatureNamesOut for SelectPercentile {
-    /// The learned column subset, in selection order.
+    /// The learned column subset, in input column order.
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         subset_names(
             self.fitted,
