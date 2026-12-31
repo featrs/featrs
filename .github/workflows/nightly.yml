@@ -83,9 +83,14 @@ jobs:
               status=$(curl -sS -o /dev/null -w '%{http_code}' \
                 -H 'User-Agent: featrs-release-workflow (https://github.com/featrs/featrs)' \
                 "https://crates.io/api/v1/crates/featrs/$latest_version")
-              if [ "$status" = "200" ]; then
-                published=true
-              fi
+              case "$status" in
+                200) published=true ;;
+                404) ;;
+                *)
+                  echo "::error::crates.io answered $status for $latest_tag; not guessing whether it is published."
+                  exit 1
+                  ;;
+              esac
 
               released=false
               if gh release view "$latest_tag" >/dev/null 2>&1; then

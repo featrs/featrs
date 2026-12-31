@@ -58,10 +58,23 @@ jq() {
 """
 
 
+CARGO_PUBLISH_STUB = """\
+cargo() { printf '%s\\n' "$*" >> "$PUBLISH_LOG"; }
+"""
+
+
 def decision_script():
     path = pathlib.Path(__file__).parents[1] / "workflows" / "nightly.yml"
     text = path.read_text(encoding="utf-8")
     step = text.split("      - name: Decide nightly version\n", 1)[1]
+    body = step.split("        run: |\n", 1)[1].split("\n      - name: ", 1)[0]
+    return textwrap.dedent(body)
+
+
+def publish_script():
+    path = pathlib.Path(__file__).parents[1] / "workflows" / "release-crate.yml"
+    text = path.read_text(encoding="utf-8")
+    step = text.split("      - name: Publish to crates.io\n", 1)[1]
     body = step.split("        run: |\n", 1)[1].split("\n      - name: ", 1)[0]
     return textwrap.dedent(body)
 
@@ -111,7 +124,7 @@ class NightlyDecisionTest(unittest.TestCase):
         self.git("add", "Cargo.toml")
         self.git("commit", "-qm", "Write manifest")
 
-    def decide(self, *, crate_status="200", github_released="true", registry_version="0.6.1"):
+    def run_decision(self, *, crate_status="200", github_released="true", registry_version="0.6.1"):
         env = dict(
             self.env,
             CRATE_STATUS=crate_status,
@@ -120,13 +133,16 @@ class NightlyDecisionTest(unittest.TestCase):
             REGISTRY_VERSION=registry_version,
             TEST_PYTHON=sys.executable,
         )
-        result = subprocess.run(
+        return subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", STUBS + decision_script()],
             cwd=self.repo,
             env=env,
             capture_output=True,
             text=True,
         )
+
+    def decide(self, **kwargs):
+        result = self.run_decision(**kwargs)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return dict(line.split("=", 1) for line in self.output.read_text().splitlines())
 
@@ -159,9 +175,75 @@ class NightlyDecisionTest(unittest.TestCase):
             {"release": "true", "bump": "true", "version": "0.6.1", "tag": "v0.6.1"},
         )
 
+    def test_unknown_registry_status_fails_closed(self):
+        for status in ("429", "503"):
+            with self.subTest(status=status):
+                result = self.run_decision(crate_status=status, github_released="true")
+                self.assertNotEqual(
+                    result.returncode,
+                    0,
+                    f"crates.io status {status} was treated as unpublished",
+                )
+                self.assertFalse(
+                    self.output.exists() and self.output.read_text(),
+                    f"crates.io status {status} wrote a release decision",
+                )
+
     def test_first_nightly_has_no_tag_to_compare(self):
         self.git("tag", "-d", "v0.6.1")
         self.assertEqual(
             self.decide(registry_version="0.6.0"),
             {"release": "true", "bump": "true", "version": "0.6.1", "tag": "v0.6.1"},
         )
+
+
+class ReleaseCratePublishTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.log = pathlib.Path(temporary.name) / "cargo-calls"
+
+    def run_publish(self, crate_status):
+        env = dict(
+            os.environ,
+            CARGO_REGISTRY_TOKEN="test-token",
+            CRATE_STATUS=crate_status,
+            PUBLISH_LOG=str(self.log),
+            VERSION="0.6.1",
+        )
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", STUBS + CARGO_PUBLISH_STUB + publish_script()],
+            cwd=self.log.parent,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def published(self):
+        return self.log.exists() and "publish" in self.log.read_text()
+
+    def test_already_published_skips_publish(self):
+        result = self.run_publish("200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.published())
+
+    def test_unpublished_version_is_published(self):
+        result = self.run_publish("404")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.published())
+
+    def test_unknown_status_fails_closed_without_publishing(self):
+        for status in ("429", "500", "503"):
+            with self.subTest(status=status):
+                if self.log.exists():
+                    self.log.unlink()
+                result = self.run_publish(status)
+                self.assertNotEqual(
+                    result.returncode,
+                    0,
+                    f"crates.io status {status} was treated as unpublished",
+                )
+                self.assertFalse(
+                    self.published(),
+                    f"crates.io status {status} led to cargo publish",
+                )
