@@ -96,9 +96,11 @@ def _nan_to_null(df: pl.DataFrame) -> pl.DataFrame:
 
 
 def _is_missing(v: object) -> bool:
-    """None, a Python or NumPy NaN, or pandas' NA or NaT (without importing pandas)."""
+    """None, NaN, NumPy or pandas NaT, or pandas NA (without importing pandas)."""
     if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)):
         return True
+    if isinstance(v, (np.datetime64, np.timedelta64)):
+        return bool(np.isnat(v))
     t = type(v)
     return t.__module__.startswith("pandas") and t.__name__ in ("NAType", "NaTType")
 
@@ -251,9 +253,6 @@ def to_polars(X: Any, *, array_dtype: ArrayDtype = "infer") -> tuple[pl.DataFram
 
 def _classification_array(y: Any) -> npt.NDArray[Any]:
     """Extract nullable integer labels before NumPy can round them to floats."""
-    if isinstance(y, Sequence):
-        # With a NaN or a mix of signed and unsigned integers, NumPy can infer float64.
-        return np.asarray(y, dtype=object)
     module = type(y).__module__
     if module.startswith("pandas"):
         dtype = getattr(y, "dtype", None)
@@ -268,7 +267,15 @@ def _classification_array(y: Any) -> npt.NDArray[Any]:
             dtype = y.type.value_type if pa.types.is_dictionary(y.type) else y.type
             if pa.types.is_integer(dtype):
                 return np.asarray(y.to_pylist(), dtype=object)
-    return np.asarray(y)
+    arr = np.asarray(y)
+    if isinstance(y, Sequence):
+        if arr.dtype.kind == "f":
+            # A NaN or a mix of signed and unsigned integers can promote labels to floats.
+            return np.asarray(y, dtype=object)
+        if arr.dtype.kind == "m":
+            # NumPy 1.x can turn NaT into zero when asarray combines different time units.
+            return np.stack(y)
+    return arr
 
 
 def target_to_polars(y: Any, n_rows: int, *, classification: bool = False) -> pl.DataFrame:

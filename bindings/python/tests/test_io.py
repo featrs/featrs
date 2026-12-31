@@ -288,6 +288,15 @@ def test_get_feature_names_out_keeps_learned_text_for_array_fit() -> None:
         ([[2**53 + 1], [2**53], [np.nan]], [1.0, 0.0, None]),
         ([0.25, 1.5, np.nan], [0.25, 1.5, None]),
         (["a", np.nan, "nan"], ["a", None, "nan"]),
+        (
+            [np.datetime64("2024-01-01"), np.datetime64("2024-01-02"), np.datetime64("NaT", "D")],
+            ["2024-01-01", "2024-01-02", None],
+        ),
+        (
+            [np.timedelta64(24, "h"), np.timedelta64(1, "D"), np.timedelta64("NaT", "D")],
+            ["1 day, 0:00:00", "1 day, 0:00:00", None],
+        ),
+        ([np.datetime64("NaT", "D"), "NaT"], [None, "NaT"]),
     ],
 )
 def test_classification_preserves_sequence_labels(y, expected) -> None:
