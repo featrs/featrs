@@ -997,3 +997,187 @@ fn word_ngram_work_roundtrips_and_defaults_for_older_state() {
             .max_ngram_work(5),
     );
 }
+
+/// Fit `t`, edit its saved state and load it again.
+fn load_edited<T>(mut t: T, df: DataFrame, edit: impl Fn(&mut serde_json::Value)) -> T
+where
+    T: Fit<DataFrame> + Serialize + DeserializeOwned,
+{
+    t.fit(df).unwrap();
+    let mut state = serde_json::to_value(&t).unwrap();
+    edit(&mut state);
+    serde_json::from_value(state).unwrap()
+}
+
+fn assert_inconsistent<T: std::fmt::Debug>(result: Result<T>, what: &str) {
+    match result {
+        Err(Error::Computation(message)) => {
+            assert!(message.contains("inconsistent"), "{what}: {message}")
+        }
+        other => panic!("{what}: expected an error, got {other:?}"),
+    }
+}
+
+/// Saved state whose parts do not match is an error, not a panic or a column
+/// skipped without notice (gh-747).
+#[test]
+fn inconsistent_state_is_an_error() {
+    use serde_json::json;
+
+    let df = categorical_df();
+    for (field, value) in [
+        ("n_bits", json!([])),
+        ("n_bits", json!([64])),
+        ("n_bits", json!([0])),
+        ("category_ids", json!([])),
+    ] {
+        let t = load_edited(BinaryEncoder::new(), df.clone(), |s| {
+            s[field] = value.clone()
+        });
+        assert_inconsistent(t.transform(df.clone()), "BinaryEncoder");
+        if field == "n_bits" {
+            assert_inconsistent(t.feature_names_out(&names(&df)), "BinaryEncoder names");
+        }
+    }
+
+    // Four categories need two bits.
+    let four = df!("c" => ["a", "b", "c", "d"]).unwrap();
+    let t = load_edited(BinaryEncoder::new(), four.clone(), |s| {
+        s["n_bits"] = json!([1])
+    });
+    assert_inconsistent(t.transform(four), "BinaryEncoder narrow");
+
+    let t = load_edited(FrequencyEncoder::new(), df.clone(), |s| {
+        s["mappings"] = json!([])
+    });
+    assert_inconsistent(t.transform(df.clone()), "FrequencyEncoder");
+
+    let mut target = TargetEncoder::new();
+    target.fit(df.clone(), y_binary()).unwrap();
+    let mut state = serde_json::to_value(&target).unwrap();
+    state["encodings"] = json!([]);
+    let target: TargetEncoder = serde_json::from_value(state).unwrap();
+    assert_inconsistent(target.transform(df.clone()), "TargetEncoder");
+
+    let mut loo = LeaveOneOutEncoder::new();
+    loo.fit(df.clone(), y_binary()).unwrap();
+    let mut state = serde_json::to_value(&loo).unwrap();
+    let mut no_names = state.clone();
+    no_names["column_names"] = json!([]);
+    let unnamed: LeaveOneOutEncoder = serde_json::from_value(no_names).unwrap();
+    assert_inconsistent(unnamed.transform(df.clone()), "LeaveOneOutEncoder training");
+    state["encodings"] = json!([]);
+    let loo: LeaveOneOutEncoder = serde_json::from_value(state).unwrap();
+    assert_inconsistent(loo.transform_unseen(df), "LeaveOneOutEncoder");
+
+    let df = numeric_df();
+    let t = load_edited(MaxAbsScaler::new(), df.clone(), |s| {
+        s["max_abs"] = json!([])
+    });
+    assert_inconsistent(t.transform(df.clone()), "MaxAbsScaler");
+    assert_inconsistent(t.inverse_transform(df.clone()), "MaxAbsScaler inverse");
+
+    for (mode, edges) in [
+        (EncodeMode::Ordinal, vec![json!([]), json!([1.0])]),
+        (EncodeMode::OneHot, vec![json!([]), json!([1.0])]),
+        // With one bin, dropping the first would leave no column.
+        (
+            EncodeMode::OneHotDropFirst,
+            vec![json!([]), json!([1.0]), json!([1.0, 2.0])],
+        ),
+    ] {
+        for edges in edges {
+            let bins = KBinsDiscretizer::new().n_bins(2).encode(mode);
+            let t = load_edited(bins, df.clone(), |s| {
+                s["bin_edges"][0]["edges"] = edges.clone()
+            });
+            assert_inconsistent(t.transform(df.clone()), "KBinsDiscretizer");
+            assert_inconsistent(t.feature_names_out(&names(&df)), "KBinsDiscretizer names");
+        }
+    }
+
+    let df = text_df();
+    let column = names(&df)[0].clone();
+    // An index past the terms, and one that repeats another term's.
+    for index in [99, 1] {
+        let edit = |s: &mut serde_json::Value| {
+            let term = s["terms"][0].as_str().unwrap().to_owned();
+            s["vocabulary"][term] = json!(index);
+        };
+        let t = load_edited(CountVectorizer::new().column(&column), df.clone(), edit);
+        assert_inconsistent(t.transform(df.clone()), "CountVectorizer");
+        let t = load_edited(
+            CharacterNGramVectorizer::new().column(&column),
+            df.clone(),
+            edit,
+        );
+        assert_inconsistent(t.transform(df.clone()), "CharacterNGramVectorizer");
+        let t = load_edited(TFIDFVectorizer::new().column(&column), df.clone(), |s| {
+            edit(&mut s["count_vectorizer"])
+        });
+        assert_inconsistent(t.transform(df.clone()), "TFIDFVectorizer");
+    }
+
+    // `fit` never learns an empty term.
+    let empty_term = |s: &mut serde_json::Value| {
+        s["terms"] = json!([""]);
+        s["vocabulary"] = json!({"": 0});
+    };
+    let t = load_edited(
+        CharacterNGramVectorizer::new().column(&column),
+        df.clone(),
+        empty_term,
+    );
+    assert_inconsistent(
+        t.transform(df.clone()),
+        "CharacterNGramVectorizer empty term",
+    );
+
+    for range in [json!([0, 0]), json!([2, 1])] {
+        let t = load_edited(CountVectorizer::new().column(&column), df.clone(), |s| {
+            s["ngram_range"] = range.clone()
+        });
+        assert_inconsistent(t.transform(df.clone()), "CountVectorizer ngram_range");
+    }
+
+    // Saved unigrams that the saved range does not count.
+    for range in [json!([2, 2]), json!([2, 3])] {
+        let t = load_edited(CountVectorizer::new().column(&column), df.clone(), |s| {
+            s["ngram_range"] = range.clone()
+        });
+        assert_inconsistent(t.transform(df.clone()), "CountVectorizer term length");
+    }
+    // A unigram pattern can match a space, so its terms are not measured.
+    let phrase = CountVectorizer::new()
+        .column(&column)
+        .tokenizer(Tokenizer::WordRegex(".+".into()));
+    let t = load_edited(phrase, df.clone(), |_| {});
+    assert!(
+        t.vocabulary()
+            .unwrap()
+            .iter()
+            .any(|term| term.contains(' '))
+    );
+    assert!(t.transform(df.clone()).is_ok());
+
+    // A weight too few, and weights for an empty vocabulary.
+    for empty in [false, true] {
+        let t = load_edited(TFIDFVectorizer::new().column(&column), df.clone(), |s| {
+            if empty {
+                s["count_vectorizer"]["terms"] = json!([]);
+                s["count_vectorizer"]["vocabulary"] = json!({});
+            } else {
+                s["idf"].as_array_mut().unwrap().pop();
+            }
+        });
+        match t.transform(df.clone()) {
+            Err(Error::Computation(message)) => {
+                assert!(
+                    message.contains("inverse document frequencies"),
+                    "{message}"
+                )
+            }
+            other => panic!("TFIDFVectorizer idf: expected an error, got {other:?}"),
+        }
+    }
+}

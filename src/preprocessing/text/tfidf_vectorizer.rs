@@ -582,17 +582,17 @@ impl TFIDFVectorizer {
     /// such as a loaded infinite weight: it makes the cells of absent terms
     /// `NaN`, so they no longer drop out of the totals and norms.
     fn weigh_counts(&self, counts: DataFrame, idf: &[f64]) -> Result<DataFrame> {
-        if counts.width() == 0 {
-            // Empty vocabulary: `counts` already has no columns and one row per
-            // document.
-            return Ok(counts);
-        }
         if idf.len() != counts.width() {
             return Err(Error::Computation(format!(
                 "TFIDFVectorizer: {} inverse document frequencies for a vocabulary of {} terms.",
                 idf.len(),
                 counts.width()
             )));
+        }
+        if counts.width() == 0 {
+            // Empty vocabulary: `counts` already has no columns and one row per
+            // document.
+            return Ok(counts);
         }
 
         let n_rows = counts.height();

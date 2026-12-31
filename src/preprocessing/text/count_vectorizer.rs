@@ -12,9 +12,9 @@
 use super::term_counts::{
     TermStats, block_count, count_columns, fold_documents, map_blocks, merge_blocks, rank_terms,
 };
-use super::{FitOptions, count_frame, normalize_case, term_names, text_column};
+use super::{FitOptions, check_vocabulary, count_frame, normalize_case, term_names, text_column};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::fitted_state;
+use crate::traits::output_names::{ensure_consistent, fitted_state};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS, check_output_cells};
 use polars::prelude::*;
@@ -585,6 +585,16 @@ impl CountVectorizer {
         let state = self.vocabulary.as_ref().zip(self.column.as_ref());
         let (vocabulary, column) =
             fitted_state(self.fitted, state, "CountVectorizer", "transform")?;
+        check_vocabulary(vocabulary, &self.terms, "CountVectorizer")?;
+        let (lo, hi) = self.ngram_range;
+        ensure_consistent(lo >= 1 && lo <= hi, "CountVectorizer")?;
+        // Above unigrams no token contains a space, so the spaces in a term
+        // give its length.
+        let length_in_range = |term: &String| (lo..=hi).contains(&(term.matches(' ').count() + 1));
+        ensure_consistent(
+            hi == 1 || self.terms.iter().all(length_in_range),
+            "CountVectorizer",
+        )?;
         let ca = text_column(x, column, "CountVectorizer", "transform")?;
 
         if vocabulary.is_empty() {
@@ -609,7 +619,6 @@ impl CountVectorizer {
         // Derive retained lengths once per transform, including for older
         // saved vocabularies. With multiple lengths each space separates
         // tokens, but a unigram-only regex may match a space inside a token.
-        let (lo, hi) = self.ngram_range;
         let mut lengths = BTreeSet::new();
         if lo == hi {
             lengths.insert(lo);

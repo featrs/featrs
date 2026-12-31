@@ -100,6 +100,19 @@ pub(crate) fn ensure_fitted(fitted: bool, who: &str) -> Result<()> {
     }
 }
 
+/// Reject fitted state whose parts do not match each other.
+///
+/// `fit` always stores matching parts, so this only fails for saved state that
+/// was edited or damaged before it was loaded (gh-747).
+pub(crate) fn ensure_consistent(consistent: bool, who: &str) -> Result<()> {
+    if consistent {
+        return Ok(());
+    }
+    Err(Error::Computation(format!(
+        "{who}: the fitted state is inconsistent, so the saved copy may be damaged. Fit again."
+    )))
+}
+
 /// The learned `state` of a fitted transformer, or [`Error::NotFitted`] naming
 /// the `method` that needed it.
 ///

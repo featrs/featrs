@@ -179,6 +179,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OrdinalEncoder::fit` returns `Error::InvalidInput` for a frame with 0 rows,
   like the other encoders, instead of marking itself fitted with no categories
   (#744).
+- Loading saved state whose parts do not match, such as an edited file, no
+  longer makes `transform` panic or skip columns without an error. It now
+  returns `Error::Computation` in `BinaryEncoder`, `FrequencyEncoder`,
+  `TargetEncoder`, `LeaveOneOutEncoder`, `MaxAbsScaler`, `KBinsDiscretizer`,
+  `CountVectorizer`, `TFIDFVectorizer` and `CharacterNGramVectorizer` (#747).
 - Python: `get_feature_names_out(input_features)` of a transformer fitted on an
   array uses the given names in generated names too (`a_lag_1`, `a_x_b`), which
   kept `x0`, `x1` before (#659).
