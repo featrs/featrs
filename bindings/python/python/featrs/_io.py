@@ -136,11 +136,10 @@ def _numeric_object_target(values: npt.NDArray[Any], *, classification: bool) ->
     if classification and all(
         isinstance(v, (bool, int, np.bool_, np.integer)) or _is_missing(v) for v in labels
     ):
-        codes: dict[int, int] = {}
+        integers = [None if _is_missing(v) else int(v) for v in labels]
+        codes = {v: i for i, v in enumerate(sorted({v for v in integers if v is not None}))}
         return pl.Series(
-            "target",
-            [None if _is_missing(v) else codes.setdefault(int(v), len(codes)) for v in labels],
-            dtype=pl.Float64,
+            "target", [None if v is None else codes[v] for v in integers], dtype=pl.Float64
         )
     out: list[float | None] = []
     for v in labels:
@@ -248,12 +247,32 @@ def to_polars(X: Any, *, array_dtype: ArrayDtype = "infer") -> tuple[pl.DataFram
     return _from_array(X, array_dtype), Container("numpy", named=False)
 
 
+def _classification_array(y: Any) -> npt.NDArray[Any]:
+    """Extract nullable integer labels before NumPy can round them to floats."""
+    module = type(y).__module__
+    if module.startswith("pandas"):
+        dtype = getattr(y, "dtype", None)
+        categories = getattr(dtype, "categories", None)
+        label_dtype = categories.dtype if categories is not None else dtype
+        if getattr(label_dtype, "kind", None) in ("i", "u"):
+            return np.asarray(y.tolist(), dtype=object)
+    elif module.startswith("pyarrow") and hasattr(y, "to_pylist"):
+        import pyarrow as pa
+
+        if isinstance(y, (pa.Array, pa.ChunkedArray)):
+            dtype = y.type.value_type if pa.types.is_dictionary(y.type) else y.type
+            if pa.types.is_integer(dtype):
+                return np.asarray(y.to_pylist(), dtype=object)
+    return np.asarray(y)
+
+
 def target_to_polars(y: Any, n_rows: int, *, classification: bool = False) -> pl.DataFrame:
     """Convert a target to the single-column frame featrs' supervised fit takes.
 
     Numeric targets, including numbers mixed with ``None`` or ``pd.NA``, become
-    ``Float64``; anything else becomes ``String``. Integer classification labels
-    become distinct numeric codes before the cast to ``Float64``.
+    ``Float64``; anything else becomes ``String``. For classification, integers
+    and Polars decimals become distinct numeric codes before the cast to
+    ``Float64``.
     """
     if isinstance(y, pl.DataFrame) or _is_pandas_frame(y):
         if y.shape[1] != 1:
@@ -264,18 +283,14 @@ def target_to_polars(y: Any, n_rows: int, *, classification: bool = False) -> pl
             y = y.iloc[:, 0] if classification else y.to_numpy()[:, 0]
     if isinstance(y, pl.Series):
         s = y.alias("target")
-        if classification and s.dtype.is_integer():
-            s = s.rank("dense").cast(pl.Float64)
+        if classification and (s.dtype.is_integer() or s.dtype.is_decimal()):
+            s = (s.rank("dense") - 1).cast(pl.Float64)
         elif s.dtype.is_numeric() or s.dtype == pl.Boolean:
             s = s.cast(pl.Float64).fill_nan(None)
         elif s.dtype != pl.String:
             s = s.cast(pl.String)
     else:
-        if classification and _is_pandas_series(y) and y.dtype.kind in "iu":
-            # pandas may convert nullable integers to float when making a NumPy array.
-            arr = y.to_numpy(dtype=object)
-        else:
-            arr = np.asarray(y)
+        arr = _classification_array(y) if classification else np.asarray(y)
         if arr.dtype.kind == "U" and not isinstance(y, np.ndarray):
             # np.asarray(["a", np.nan]) turns the missing value into the string "nan"
             arr = np.asarray(y, dtype=object)
@@ -330,7 +345,11 @@ def from_polars(
         # The default conversion rounds nullable integer IDs through float64.
         # Only these columns need Arrow's validity mask and original integer bits.
         for column in df.iter_columns():
-            if column.dtype.is_integer() and column.null_count():
+            if (
+                column.dtype.is_integer()
+                and column.null_count()
+                and any(abs(v) > 2**53 for v in (column.min(), column.max()) if isinstance(v, int))
+            ):
                 out[column.name] = column.to_pandas(use_pyarrow_extension_array=True)
     except ModuleNotFoundError as e:  # pragma: no cover - depends on environment
         raise ModuleNotFoundError(_PANDAS_MISSING) from e
