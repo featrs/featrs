@@ -15,6 +15,7 @@ import numpy.typing as npt
 
 from ._base import FeatrsTransformer
 from ._io import ArrayDtype
+from .exceptions import InvalidParameterError
 
 __all__ = ["CharacterNGramVectorizer", "CountVectorizer", "TFIDFVectorizer"]
 
@@ -44,6 +45,9 @@ class _Vectorizer(FeatrsTransformer):
 
     def _ngram_range(self) -> tuple[int, int]:
         lo, hi = self.ngram_range
+        for value in (lo, hi):
+            if int(value) != value:
+                raise InvalidParameterError(f"ngram_range must hold integers, got {self.ngram_range!r}")
         return (int(lo), int(hi))
 
     @property
