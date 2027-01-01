@@ -107,7 +107,11 @@ def test_reordered_named_inputs_match_fitted_feature_order(names, input_kind, ou
     if output_kind == "numpy":
         np.testing.assert_array_equal(out, expected)
     elif output_kind == "polars":
-        assert_frame_close(out, expected)
+        # Polars 1.28's assert_frame_equal calls F.col(name) internally, which
+        # interprets regex column names like "^none$" as selectors.
+        assert list(out.columns) == list(expected.columns)
+        assert out.schema == expected.schema
+        np.testing.assert_allclose(out.to_numpy(), expected.to_numpy(), equal_nan=True)
     else:
         pd.testing.assert_frame_equal(out, expected)
 
