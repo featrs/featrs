@@ -141,6 +141,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `AutoPipeline::prepared_pipeline()` now includes a leading `"validate_schema"`
+  step that removes the configured target column when present and enforces the
+  frozen feature schema (column set, dtypes, and order), so calling
+  `transform`, `transform_batch`, or `feature_names_out` on the returned
+  `Pipeline` cannot leak raw target labels or bypass schema validation.
+  Assembled plans always start with `"validate_schema"` (replacing the
+  pass-through `"identity"` step when no other step applies), and
+  `feature_names_out` now rejects duplicate target names instead of filtering
+  them out (#818).
 - `serde_json` now round-trips valid fitted `OutlierClipper`, `SelectKBest`,
   and `SelectPercentile` instances that hold non-finite bounds or scores
   (such as constant-column `OutlierClipper` pass-through bounds or `+inf`

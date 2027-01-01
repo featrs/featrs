@@ -158,12 +158,18 @@ fn test_end_to_end_auto_pipeline() {
     );
     auto.fit(df.clone()).unwrap();
     assert!(auto.is_fitted());
-    assert_eq!(
-        auto.prepared_pipeline().unwrap().steps()[0].0,
-        "column_transformers"
-    );
+    let step_names: Vec<&str> = auto
+        .prepared_pipeline()
+        .unwrap()
+        .steps()
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(step_names, vec!["validate_schema", "column_transformers"]);
 
-    let features = auto.transform(df).unwrap();
+    let features = auto.transform(df.clone()).unwrap();
+    let prepared_features = auto.prepared_pipeline().unwrap().transform(df).unwrap();
+    assert!(prepared_features.equals_missing(&features));
     let names: Vec<String> = features
         .get_column_names()
         .iter()
