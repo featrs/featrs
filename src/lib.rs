@@ -24,6 +24,7 @@
 //! | Module | Description |
 //! |---|---|
 //! | [`automation`] | Data-quality diagnostics (`DataQualityReport`), distribution drift (`DriftDetector`) and schema-driven `AutoPipeline` |
+//! | `export` | ONNX export of a fitted `Pipeline` (experimental, `onnx` feature) |
 //! | [`prelude`] | Convenient glob-import of the most common types |
 //! | [`preprocessing`] | Scaling, encoding, normalization, imputation, binarization, polynomial features, feature hashing, log transformation, auto-type detection |
 //! | [`pipeline`] | `Pipeline` (sequential), `ColumnTransformer` (per-column transforms), `FeatureUnion` (parallel transforms), `ConditionalPipeline` (predicate-routed columns) and `CachedPipeline` (cached step outputs) and `StreamingPipeline` (fitted on batches) |
@@ -70,6 +71,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod automation;
+#[cfg(feature = "onnx")]
+pub mod export;
 pub mod feature_selection;
 pub mod pipeline;
 pub mod preprocessing;

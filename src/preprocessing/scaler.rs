@@ -148,6 +148,17 @@ impl StandardScaler {
         Some(params.iter().map(|p| (p.name.as_str(), p.std)).collect())
     }
 
+    /// Each fitted column with the mean that `transform` subtracts and the
+    /// standard deviation it divides by: 0 and 1 for a part that is off.
+    #[cfg(feature = "onnx")]
+    pub(crate) fn fitted_columns(
+        &self,
+        method: &str,
+    ) -> Result<impl Iterator<Item = (&str, f64, f64)>> {
+        let params = fitted_state(self.fitted, self.params.as_ref(), "StandardScaler", method)?;
+        Ok(params.iter().map(|p| (p.name.as_str(), p.mean, p.std)))
+    }
+
     /// Validate a column's finite-value mean and population variance and
     /// turn them into its fitted parameters. `fit` reads them with Polars
     /// kernels and `finalize_fit` from running statistics, so both apply the
