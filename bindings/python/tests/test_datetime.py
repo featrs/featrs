@@ -10,6 +10,7 @@ import polars as pl
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from sklearn.pipeline import make_pipeline
 
 import featrs
 from featrs.exceptions import InvalidInputError, InvalidParameterError
@@ -164,6 +165,14 @@ def test_datetime_features_pandas_input(timestamps: pl.Series) -> None:
     out = featrs.DatetimeFeatures(components=("quarter",)).fit_transform(pdf)
     assert isinstance(out, pd.DataFrame)
     np.testing.assert_array_equal(out["ts_quarter"], pdf["ts"].dt.quarter)
+
+
+def test_datetime_features_can_impute_missing_pandas_date_parts() -> None:
+    pdf = pd.DataFrame({"ts": pd.to_datetime(["2023-01-01", None, "2025-01-01"])})
+    pipe = make_pipeline(featrs.DatetimeFeatures(components=("year",)), featrs.SimpleImputer())
+    out = pipe.fit_transform(pdf)
+    np.testing.assert_array_equal(out["ts_year"], [2023.0, 2024.0, 2025.0])
+    assert out["ts_year"].dtype == np.float64
 
 
 # ---------------------------------------------------------------------------
