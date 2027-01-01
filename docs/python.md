@@ -158,8 +158,12 @@ kept. Arrays get scikit-learn's default names `x0, x1, ...`. A transformer
 fitted on a DataFrame and given an array (or the reverse) of the same width
 maps columns by position and warns, as scikit-learn does.
 
-**Feature order.** Output columns are in the order the Rust transformer emits
-them, which `get_feature_names_out()` reports exactly.
+**Feature order.** When named input columns are reordered, forward transform
+results with the fitted output schema are aligned to the order reported by
+`get_feature_names_out()`. Named output can still retain extra passthrough
+columns. If a changed input schema produces different output columns, NumPy
+output raises an error rather than returning columns that cannot be matched to
+the fitted feature names. Use a named output container in that case.
 
 **Data types.** How a transformer handles columns with non-matching dtypes
 depends on its family:

@@ -91,6 +91,67 @@ def test_output_columns_match_feature_names_out(case: Case) -> None:
     assert list(est.feature_names_in_) == case.X.columns
 
 
+@pytest.mark.parametrize("names", [("a", "b"), ("*", "^none$"), ("*", "b")])
+@pytest.mark.parametrize("input_kind", ["polars", "pandas"])
+@pytest.mark.parametrize("output_kind", ["polars", "pandas", "numpy"])
+def test_reordered_named_inputs_match_fitted_feature_order(names, input_kind, output_kind) -> None:
+    X = pl.DataFrame({names[0]: [0.0, 2.0], names[1]: [12.0, 8.0]})
+    reordered = X[list(reversed(names))]
+    if input_kind == "pandas":
+        X = X.to_pandas()
+        reordered = reordered.to_pandas()
+    est = featrs.StandardScaler().set_output(transform=output_kind).fit(X)
+    expected = est.transform(X)
+    out = est.transform(reordered)
+    assert list(est.get_feature_names_out()) == list(names)
+    if output_kind == "numpy":
+        np.testing.assert_array_equal(out, expected)
+    elif output_kind == "polars":
+        # Polars 1.28's assert_frame_equal calls F.col(name) internally, which
+        # interprets regex column names like "^none$" as selectors.
+        assert list(out.columns) == list(expected.columns)
+        assert out.schema == expected.schema
+        np.testing.assert_allclose(out.to_numpy(), expected.to_numpy(), equal_nan=True)
+    else:
+        pd.testing.assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize("names", [("*", "^none$"), ("*", "b")])
+def test_output_alignment_uses_literal_column_names(names) -> None:
+    X = pl.DataFrame({names[0]: [1.0, 3.0], names[1]: [4.0, 2.0]})
+    est = featrs.StandardScaler().set_output(transform="numpy").fit(X)
+    # Exercise the output-alignment fallback independently of input reordering.
+    reordered, container = est._to_polars(X[list(reversed(names))])
+    out = est._output(reordered, container, reordered)
+    np.testing.assert_array_equal(out, X.to_numpy())
+
+
+def test_reordered_named_columns_across_transformers(case: Case) -> None:
+    if case.X.width < 2:
+        pytest.skip("needs multiple input columns")
+    est = _fit(case)
+    expected = est.transform(case.X)
+    reordered = case.X.select(case.X.columns[::-1])
+    assert_frame_close(est.transform(reordered), expected)
+
+
+def test_extra_passthrough_columns_require_named_output() -> None:
+    X = pl.DataFrame({"a": [0.0, 2.0], "b": [12.0, 8.0]})
+    extra = X.with_columns(pl.lit("note").alias("extra"))
+    est = featrs.StandardScaler().fit(X)
+    assert est.transform(extra).columns == ["a", "b", "extra"]
+    est.set_output(transform="numpy")
+    with pytest.raises(InvalidInputError, match=r"NumPy output.*get_feature_names_out"):
+        est.transform(extra)
+
+
+def test_extra_columns_dropped_by_transform_can_use_numpy_output() -> None:
+    X = pl.DataFrame({"a": [0.0, 2.0], "b": [12.0, 8.0]})
+    est = featrs.VarianceThreshold().set_output(transform="numpy").fit(X)
+    extra = X.select("b", "a").with_columns(pl.lit("note").alias("extra"))
+    np.testing.assert_array_equal(est.transform(extra), est.transform(X))
+
+
 def test_unfitted_transform_raises(case: Case) -> None:
     est = case.make()
     with pytest.raises(NotFittedError):
