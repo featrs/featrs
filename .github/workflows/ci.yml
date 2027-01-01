@@ -102,10 +102,18 @@ jobs:
           key: stable-all-features
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # lazy, parallel, quantiles and serde in one build. Each feature set
-      # used to be its own job or step, and each one recompiled Polars.
+      # lazy, parallel, quantiles, serde and onnx in one build. Each feature
+      # set used to be its own job or step, and each one recompiled Polars.
       - name: Test
         run: cargo test --all-features
+
+      # Ignored by default, because they run the models in Python's ONNX Runtime.
+      - name: Test ONNX models in ONNX Runtime
+        run: |
+          python3 -m venv "$RUNNER_TEMP/onnx"
+          "$RUNNER_TEMP/onnx/bin/pip" install onnx==1.24.0 onnxruntime==1.32.0
+          FEATRS_ONNX_PYTHON="$RUNNER_TEMP/onnx/bin/python" \
+            cargo test --all-features --test onnx_parity -- --ignored
 
   docs:
     name: Rustdoc

@@ -34,6 +34,7 @@ default-members = ["."]
 
 [dependencies]
 polars = "0.54"
+prost = { version = "0.14", optional = true }
 rayon = { version = "1", optional = true }
 regex = "1"
 serde = { version = "1", features = ["derive"], optional = true }
@@ -58,6 +59,9 @@ parallel = ["dep:rayon"]
 # `polars/serde` lets `LeaveOneOutEncoder` store its training frames as Arrow
 # IPC, which round-trips every dtype exactly.
 serde = ["dep:serde", "polars/serde"]
+# Export a fitted `Pipeline` as an ONNX model. The protobuf types are checked
+# in, so this needs no `protoc`.
+onnx = ["dep:prost"]
 
 [dev-dependencies]
 approx = "0.5"
@@ -80,6 +84,10 @@ required-features = ["lazy"]
 [[test]]
 name = "lazy_pipeline_fit_shape"
 required-features = ["lazy"]
+
+[[test]]
+name = "onnx_parity"
+required-features = ["onnx"]
 
 [[test]]
 name = "serde_roundtrip"

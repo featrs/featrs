@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `onnx` feature (experimental): `export::onnx::export_pipeline_to_onnx`
+  and `save_pipeline_to_onnx` export a fitted `Pipeline` of `StandardScaler`
+  steps as an ONNX model. Other steps are an error that names the step. The
+  module docs say where a model differs from `transform`: overflow gives an
+  infinite value instead of an error, and nulls are not supported (part of #90).
 - `StreamingPipeline::resume_fit_batches`, which continues fitting from the
   first step without a finished fit after a failed `fit_batches` or
   `resume_fit_batches` call instead of refitting earlier steps (#788).
@@ -60,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `DataFrameTransformer` has `Any` as a supertrait, so a type that borrows
+  data no longer implements it. `Pipeline` and the other compositions already
+  refused such a type as a step (part of #90).
 - Python `LeaveOneOutEncoder.transform` encodes any frame with the
   full-sample smoothed category means (what `transform_unseen` did), so the
   encoder works in a scikit-learn `Pipeline` that predicts on new data.

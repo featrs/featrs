@@ -98,6 +98,8 @@
 //! the inverses itself; a wrapper around a [`Pipeline`] has nothing to forward
 //! the call to, for the same type-erasure reason.
 
+#[cfg(feature = "onnx")]
+pub(crate) mod builtin_step;
 pub mod cached_pipeline;
 pub mod column_transformer;
 pub mod conditional_pipeline;
@@ -118,6 +120,7 @@ pub use streaming_pipeline::{StreamingPipeline, StreamingTransformer};
 
 use crate::traits::{Error, FeatureNamesOut, Fit, Result, Transform};
 use polars::prelude::*;
+use std::any::Any;
 use std::collections::HashMap;
 
 /// Trait alias for [`Box<dyn ...>`](Box) type erasure in [`Pipeline`],
@@ -126,13 +129,16 @@ use std::collections::HashMap;
 /// Automatically implemented for any type that satisfies
 /// [`Fit<DataFrame, Output = ()>`](crate::traits::Fit),
 /// [`Transform<DataFrame, Output = DataFrame>`](crate::traits::Transform),
-/// [`FeatureNamesOut`], [`Send`], and [`Sync`].
+/// [`FeatureNamesOut`], [`Any`], [`Send`], and [`Sync`].
 /// [`FeatureNamesOut`] is a supertrait, so every pipeline step can also report
-/// its output schema before transforming data.
+/// its output schema before transforming data. [`Any`] lets this crate recognize
+/// its own transformers behind the trait object, and every type that owns its
+/// data implements it.
 pub trait DataFrameTransformer:
     Fit<DataFrame, Output = ()>
     + Transform<DataFrame, Output = DataFrame>
     + FeatureNamesOut
+    + Any
     + Send
     + Sync
 {
@@ -141,6 +147,7 @@ impl<T> DataFrameTransformer for T where
     T: Fit<DataFrame, Output = ()>
         + Transform<DataFrame, Output = DataFrame>
         + FeatureNamesOut
+        + Any
         + Send
         + Sync
 {
