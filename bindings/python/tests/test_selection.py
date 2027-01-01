@@ -7,6 +7,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import polars as pl
+import pyarrow as pa
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -345,6 +346,49 @@ def test_supervised_target_errors(make, classification) -> None:
     names = make().fit(X, np.where(y > 0, "pos", "neg"))
     numeric = make().fit(X, (y > 0).astype(float))
     np.testing.assert_allclose(names.scores_, numeric.scores_, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        featrs.SelectKBest,
+        featrs.SelectPercentile,
+        featrs.MutualInformationSelector,
+    ],
+)
+@pytest.mark.parametrize(
+    ("make_target", "nullable"),
+    [
+        pytest.param(lambda y: np.array(y, dtype=np.int64), False, id="numpy"),
+        pytest.param(lambda y: np.array(y, dtype=object), True, id="numpy-object"),
+        pytest.param(pl.Series, True, id="polars-series"),
+        pytest.param(lambda y: pl.Series(y).to_frame(), True, id="polars-frame"),
+        pytest.param(lambda y: pd.Series(y, dtype="Int64"), True, id="pandas-series"),
+        pytest.param(lambda y: pd.Series(y, dtype="Int64").to_frame(), True, id="pandas-frame"),
+        pytest.param(lambda y: pd.array(y, dtype="Int64"), True, id="pandas-integer-array"),
+        pytest.param(lambda y: pd.Index(y, dtype="Int64"), True, id="pandas-integer-index"),
+        pytest.param(pd.Categorical, True, id="pandas-categorical"),
+        pytest.param(
+            lambda y: pd.Categorical(pd.array(y, dtype="Int64")),
+            True,
+            id="pandas-nullable-categorical",
+        ),
+        pytest.param(pa.array, True, id="pyarrow-array"),
+        pytest.param(lambda y: pa.chunked_array([y[:4], y[4:]]), True, id="pyarrow-chunked"),
+        pytest.param(
+            lambda y: pl.Series(y, dtype=pl.Int64).cast(pl.Decimal(20, 0)),
+            True,
+            id="polars-decimal",
+        ),
+    ],
+)
+def test_classification_preserves_large_integer_labels(make, make_target, nullable) -> None:
+    X = np.array([0.0, 0.1, 0.3, 0.2, 5.0, 5.1, 5.6, 5.4, 2.5, 2.6])[:, None]
+    labels = [2**53 + 1] * 4 + [2**53] * 4
+    expected = make().fit(X[:8], [1.0] * 4 + [0.0] * 4).scores_
+    y = make_target([*labels, None, None] if nullable else labels)
+    actual = make().fit(X[: len(y)], y).scores_
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
 
 
 @pytest.mark.parametrize(

@@ -68,12 +68,11 @@ use std::collections::HashMap;
 ///   unchanged at their original position/dtype.
 /// - [`transform`](Transform::transform) accepts only the **exact training
 ///   frame** (the frame passed to [`fit`](FitSupervised::fit), or that frame
-///   with its columns reordered — matched by column name, value-for-value
-///   including nulls, with rows in the original order). It returns the per-row
-///   leave-one-out encodings. Any
-///   **other** frame — a row subset, new rows, or a different column set —
-///   returns [`Error::InvalidInput`] instead of silently falling back to
-///   full-sample means, which would leak each row's own target into the
+///   with its columns reordered). Each column must match by name, dtype, and
+///   values (including nulls) in the original row order. It returns the per-row
+///   leave-one-out encodings. For any **other** frame it returns
+///   [`Error::InvalidInput`]. Falling back to full-sample means for a subset
+///   of the training rows would leak each row's own target into the
 ///   training features. For genuinely new data, call
 ///   [`transform_unseen`](LeaveOneOutEncoder::transform_unseen), which applies
 ///   the full-sample per-category means explicitly.
@@ -897,15 +896,13 @@ impl Transform<DataFrame> for LeaveOneOutEncoder {
         let encodings = self.encodings.as_ref().map_or(0, |e| e.len());
         ensure_consistent(names.len() == encodings, "LeaveOneOutEncoder")?;
 
-        // The per-row leave-one-out encodings are only meaningful for the exact
-        // training frame. Detect it by matching every training column by name,
-        // value-for-value including nulls, in any order — so a column reorder of
-        // the training frame still counts as training data.
+        // Match by name to allow reordered columns. Check dtypes before
+        // equals_missing, which can round distinct integer IDs to the same
+        // float when comparing Int64 and Float64 columns.
         let is_training_frame = x.width() == training_source.width()
             && training_source.columns().iter().all(|sc| {
                 x.column(sc.name())
-                    .map(|xc| xc.equals_missing(sc))
-                    .unwrap_or(false)
+                    .is_ok_and(|xc| xc.dtype() == sc.dtype() && xc.equals_missing(sc))
             });
 
         if !is_training_frame {
@@ -1772,6 +1769,19 @@ mod tests {
                 other.map(|_| ())
             ),
         }
+    }
+
+    #[test]
+    fn test_transform_rejects_rounded_float_ids() {
+        let base = 1_i64 << 53;
+        let x = df!("cat" => ["a", "a"], "id" => [base + 1, base + 5]).unwrap();
+        let y = df!("y" => [1.0, 99.0]).unwrap();
+        let mut enc = LeaveOneOutEncoder::new();
+        enc.fit(x, y).unwrap();
+
+        // Both odd training IDs round down to these different IDs as Float64.
+        let other = df!("cat" => ["a", "a"], "id" => [base as f64, (base + 4) as f64]).unwrap();
+        assert!(matches!(enc.transform(other), Err(Error::InvalidInput(_))));
     }
 
     #[test]

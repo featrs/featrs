@@ -69,6 +69,29 @@ def test_pandas_nan_becomes_null_and_index_is_restored() -> None:
     assert np.isnan(out["a"].iloc[1])
 
 
+@pytest.mark.parametrize(
+    ("dtype", "large_id"),
+    [("Int64", 2**53 + 1), ("UInt64", 2**63 + 11)],
+)
+def test_pandas_output_preserves_nullable_large_integers(dtype, large_id) -> None:
+    index = pd.Index(["a", "b", "c"], name="row")
+    pdf = pd.DataFrame(
+        {
+            "id": pd.array([large_id, None, large_id + 1], dtype=dtype),
+            "row": [1, 2, 3],
+            "x": [1.0, np.nan, 3.0],
+        },
+        index=index,
+    )
+    out = featrs.StandardScaler().fit_transform(pdf)
+    assert out.index.equals(index)
+    assert int(out["id"].iloc[0]) == large_id
+    assert pd.isna(out["id"].iloc[1])
+    assert int(out["id"].iloc[2]) == large_id + 1
+    assert out["row"].dtype == pdf["row"].dtype
+    assert np.isnan(out["x"].iloc[1])
+
+
 def test_polars_nan_is_a_value() -> None:
     df = pl.DataFrame({"a": [1.0, float("nan"), 3.0]})
     converted, _ = to_polars(df)
@@ -255,6 +278,29 @@ def test_get_feature_names_out_keeps_learned_text_for_array_fit() -> None:
     assert list(ohe.get_feature_names_out(["a", "b"])) == ["a_x0", "a_x1", "b_u", "b_v"]
     vectorizer = featrs.CountVectorizer().fit(X[:, :1])
     assert list(vectorizer.get_feature_names_out(["a"])) == ["x0", "x1"]
+
+
+@pytest.mark.parametrize(
+    ("y", "expected"),
+    [
+        ([2**53, 2**53 + 1, np.nan], [0.0, 1.0, None]),
+        ((2**63, 2**63 - 1), [1.0, 0.0]),
+        ([[2**53 + 1], [2**53], [np.nan]], [1.0, 0.0, None]),
+        ([0.25, 1.5, np.nan], [0.25, 1.5, None]),
+        (["a", np.nan, "nan"], ["a", None, "nan"]),
+        (
+            [np.datetime64("2024-01-01"), np.datetime64("2024-01-02"), np.datetime64("NaT", "D")],
+            ["2024-01-01", "2024-01-02", None],
+        ),
+        (
+            [np.timedelta64(24, "h"), np.timedelta64(1, "D"), np.timedelta64("NaT", "D")],
+            ["1 day, 0:00:00", "1 day, 0:00:00", None],
+        ),
+        ([np.datetime64("NaT", "D"), "NaT"], [None, "NaT"]),
+    ],
+)
+def test_classification_preserves_sequence_labels(y, expected) -> None:
+    assert target_to_polars(y, len(y), classification=True)["target"].to_list() == expected
 
 
 def test_target_conversion() -> None:

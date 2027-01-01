@@ -8,8 +8,8 @@
 //! streams the output batch by batch.
 
 use super::{
-    DataFrameTransformer, ensure_non_empty_rows, ensure_step_output_for, feature_names_out_steps,
-    wrap_step_error_for,
+    DataFrameTransformer, StepTransform, ensure_non_empty_rows, ensure_step_output_for,
+    feature_names_out_steps, wrap_step_error_for,
 };
 use crate::traits::{Error, FeatureNamesOut, FitPartial, Result, Transform};
 use polars::prelude::DataFrame;
@@ -49,10 +49,11 @@ impl<T> StreamingTransformer for T where T: DataFrameTransformer + FitPartial<Da
 /// Step `k` is fitted on the output of the already fitted steps `0..k`, which
 /// only exists once those steps are finalized. A single sweep over the data
 /// cannot do that, so `fit_batches` reads the source **once per step**: pass
-/// `k` pushes every batch through the finalized steps `0..k`, feeds the result
-/// to step `k`'s `partial_fit`, then calls its `finalize_fit`. A pipeline of
-/// `n` steps reads the data `n` times, and only one batch (plus the running
-/// statistics) is held in memory at a time. The first pass needs no
+/// `k` pushes every batch through the finalized steps `0..k` with
+/// [`transform_batch`](Transform::transform_batch), feeds the result to step
+/// `k`'s `partial_fit`, then calls its `finalize_fit`. A pipeline of `n` steps
+/// reads the data `n` times, and only one batch (plus the running statistics)
+/// is held in memory at a time. The first pass needs no
 /// transforming at all, and the last step is never applied to the data.
 ///
 /// The source must therefore yield the same batches every time it is called.
@@ -171,7 +172,7 @@ impl StreamingPipeline {
     /// # Errors
     ///
     /// The source's error, or the failing step's [`partial_fit`] /
-    /// `finalize_fit` / `transform` error prefixed with the step index and
+    /// `finalize_fit` / `transform_batch` error prefixed with the step index and
     /// name. A step whose pass saw no batch with rows (an empty source, for
     /// instance) reports [`Error::InvalidInput`] from `finalize_fit`.
     ///
@@ -289,7 +290,7 @@ impl StreamingPipeline {
                 for (i, (done_name, done_step)) in done.iter().enumerate() {
                     let in_rows = x.height();
                     x = done_step
-                        .transform(x)
+                        .transform_batch(x)
                         .map_err(|e| wrap_step_error_for(OWNER, e, i, done_name, "transform"))?;
                     ensure_step_output_for(OWNER, in_rows, &x, i, done_name, "transform")?;
                 }
@@ -304,12 +305,8 @@ impl StreamingPipeline {
         }
         result
     }
-}
 
-impl Transform<DataFrame> for StreamingPipeline {
-    type Output = DataFrame;
-
-    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+    fn transform_with(&self, x: DataFrame, run: StepTransform) -> Result<DataFrame> {
         if !self.is_fitted() {
             return Err(Error::NotFitted(
                 "StreamingPipeline has not been fitted. \
@@ -321,13 +318,25 @@ impl Transform<DataFrame> for StreamingPipeline {
         let mut x_curr = x;
         for (i, (name, transformer)) in self.steps.iter().enumerate() {
             let in_rows = x_curr.height();
-            let out = transformer
-                .transform(x_curr)
+            let out = run(&**transformer, x_curr)
                 .map_err(|e| wrap_step_error_for(OWNER, e, i, name, "transform"))?;
             ensure_step_output_for(OWNER, in_rows, &out, i, name, "transform")?;
             x_curr = out;
         }
         Ok(x_curr)
+    }
+}
+
+impl Transform<DataFrame> for StreamingPipeline {
+    type Output = DataFrame;
+
+    fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform(x))
+    }
+
+    /// Apply each step's batch transform in order.
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.transform_with(x, |step, x| step.transform_batch(x))
     }
 }
 
@@ -355,7 +364,8 @@ impl FeatureNamesOut for StreamingPipeline {
 mod tests {
     use super::*;
     use crate::feature_selection::VarianceThreshold;
-    use crate::pipeline::Pipeline;
+    use crate::pipeline::{CachedPipeline, Pipeline};
+    use crate::preprocessing::binarizer::Binarizer;
     use crate::preprocessing::max_abs_scaler::MaxAbsScaler;
     use crate::preprocessing::scaler::{MinMaxScaler, StandardScaler};
     use crate::traits::{Fit, TransformStreaming};
@@ -432,6 +442,162 @@ mod tests {
 
     fn ok_source(batches: Vec<DataFrame>) -> impl FnMut() -> Vec<Result<DataFrame>> {
         move || batches.iter().cloned().map(Ok).collect()
+    }
+
+    struct CachedBinarizer {
+        inner: CachedPipeline,
+        sample: Option<DataFrame>,
+    }
+
+    impl CachedBinarizer {
+        fn new() -> Self {
+            let inner =
+                Pipeline::new(vec![("binary".into(), Box::new(Binarizer::new(0.0)))]).unwrap();
+            Self {
+                inner: CachedPipeline::new(inner),
+                sample: None,
+            }
+        }
+    }
+
+    impl Fit<DataFrame> for CachedBinarizer {
+        type Output = ();
+
+        fn fit(&mut self, x: DataFrame) -> Result<()> {
+            self.inner.fit(x)
+        }
+    }
+
+    impl Transform<DataFrame> for CachedBinarizer {
+        type Output = DataFrame;
+
+        fn transform(&self, x: DataFrame) -> Result<DataFrame> {
+            self.inner.transform(x)
+        }
+
+        fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+            self.inner.transform_batch(x)
+        }
+    }
+
+    impl FeatureNamesOut for CachedBinarizer {
+        fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
+            self.inner.feature_names_out(input_columns)
+        }
+    }
+
+    impl FitPartial<DataFrame> for CachedBinarizer {
+        fn partial_fit(&mut self, x: DataFrame) -> Result<()> {
+            // Binarizer has a fixed threshold. A sample is enough to fit it.
+            self.sample = Some(x);
+            Ok(())
+        }
+
+        fn finalize_fit(&mut self) -> Result<()> {
+            let sample = self
+                .sample
+                .take()
+                .ok_or_else(|| Error::InvalidInput("expected a batch to fit".into()))?;
+            self.fit(sample)
+        }
+
+        fn reset_partial_fit(&mut self) {
+            *self = Self::new();
+        }
+    }
+
+    fn binarizer_batches() -> Vec<DataFrame> {
+        vec![df!("x" => [-1.0]).unwrap(), df!("x" => [1.0]).unwrap()]
+    }
+
+    fn binarizer_then_standard() -> StreamingPipeline {
+        StreamingPipeline::new(vec![
+            ("cached".into(), Box::new(CachedBinarizer::new())),
+            ("standard".into(), Box::new(StandardScaler::new())),
+        ])
+        .unwrap()
+    }
+
+    fn streamed_x(pipeline: &StreamingPipeline, batches: Vec<DataFrame>) -> Vec<f64> {
+        pipeline
+            .transform_batches(batches)
+            .map(|batch| {
+                batch
+                    .unwrap()
+                    .column("x")
+                    .unwrap()
+                    .f64()
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn transform_batches_bypasses_child_cache() {
+        let mut pipeline =
+            StreamingPipeline::new(vec![("cached".into(), Box::new(CachedBinarizer::new()))])
+                .unwrap();
+        let batches = binarizer_batches();
+        pipeline.fit_batches(ok_source(batches.clone())).unwrap();
+
+        // Plain transform keeps using the cache for equally shaped frames.
+        let first = pipeline.transform(batches[0].clone()).unwrap();
+        assert!(first.equals_missing(&df!("x" => [0.0]).unwrap()));
+        let second = pipeline.transform(batches[1].clone()).unwrap();
+        assert!(second.equals_missing(&first));
+
+        assert_eq!(streamed_x(&pipeline, batches), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn fit_batches_bypasses_child_cache_during_replay() {
+        let mut pipeline = binarizer_then_standard();
+        let batches = binarizer_batches();
+
+        // Replaying the first batch's cached result gives the scaler zero variance.
+        pipeline.fit_batches(ok_source(batches.clone())).unwrap();
+        assert_eq!(streamed_x(&pipeline, batches), [-1.0, 1.0]);
+    }
+
+    #[test]
+    fn resume_fit_batches_bypasses_child_cache_during_replay() {
+        let mut pipeline = binarizer_then_standard();
+        let batches = binarizer_batches();
+        let mut passes = 0;
+        let err = pipeline
+            .fit_batches(|| {
+                passes += 1;
+                if passes == 1 {
+                    batches.iter().cloned().map(Ok).collect()
+                } else {
+                    vec![
+                        Ok(batches[0].clone()),
+                        Err(Error::Computation("read failed".into())),
+                    ]
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(&err, Error::Computation(msg) if msg == "read failed"));
+        assert!(matches!(
+            pipeline.transform_batch(batches[0].clone()),
+            Err(Error::NotFitted(_))
+        ));
+
+        // The first step kept its fit, so its cache can be populated before resuming.
+        let first = pipeline.steps()[0].1.transform(batches[0].clone()).unwrap();
+        assert!(first.equals_missing(&df!("x" => [0.0]).unwrap()));
+
+        let mut resume_passes = 0;
+        pipeline
+            .resume_fit_batches(|| {
+                resume_passes += 1;
+                batches.iter().cloned().map(Ok).collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(resume_passes, 1);
+        assert_eq!(streamed_x(&pipeline, batches), [-1.0, 1.0]);
     }
 
     #[test]

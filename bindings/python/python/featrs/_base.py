@@ -446,6 +446,9 @@ class SupervisedMixin:
 
     _supervised: ClassVar[bool] = True
 
+    def _is_classification(self) -> bool:
+        return False
+
     def _fit_input(self: Any, X: Any, y: Any) -> tuple[pl.DataFrame, pl.DataFrame, Container]:
         """The training frame, the target frame and the container of ``X``."""
         if y is None:
@@ -453,7 +456,8 @@ class SupervisedMixin:
                 f"{type(self).__name__} requires y to be passed, but the target y is None."
             )
         df, container = self._input(X, reset=True)
-        return df, target_to_polars(y, df.height), container
+        target = target_to_polars(y, df.height, classification=self._is_classification())
+        return df, target, container
 
     def fit(self: Any, X: Any, y: Any = None) -> Any:
         """Fit the transformer on ``X`` and the target ``y``.

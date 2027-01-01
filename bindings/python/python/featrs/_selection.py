@@ -272,6 +272,9 @@ class SelectKBest(SupervisedMixin, _ScoresMixin, _SelectorMixin, FeatrsTransform
         self.score_func = score_func
         self.k = k
 
+    def _is_classification(self) -> bool:
+        return self.score_func == "f_classif"
+
     def _native_params(self) -> dict[str, Any]:
         return {"score_func": self.score_func, "k": _native_k(self.k)}
 
@@ -317,6 +320,9 @@ class SelectPercentile(SupervisedMixin, _ScoresMixin, _SelectorMixin, FeatrsTran
     ) -> None:
         self.score_func = score_func
         self.percentile = percentile
+
+    def _is_classification(self) -> bool:
+        return self.score_func == "f_classif"
 
     def _native_params(self) -> dict[str, Any]:
         return {"score_func": self.score_func, "percentile": float(self.percentile)}
@@ -378,6 +384,9 @@ class MutualInformationSelector(SupervisedMixin, _ScoresMixin, _SelectorMixin, F
         self.k = k
         self.task = task
         self.n_neighbors = n_neighbors
+
+    def _is_classification(self) -> bool:
+        return self.task == "classification"
 
     def _native_params(self) -> dict[str, Any]:
         return {"k": _native_k(self.k), "task": self.task, "n_neighbors": self.n_neighbors}
