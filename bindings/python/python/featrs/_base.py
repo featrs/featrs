@@ -231,7 +231,8 @@ class FeatrsTransformer:
         elif df.columns != self._input_names and set(df.columns) == set(self._input_names):
             # Keep the fitted column order, including for transformers whose
             # generated feature names depend on the input order.
-            df = df.select(self._input_names)
+            # Index by literal names: select() interprets wildcard/regex names.
+            df = df[self._input_names]
         return df, container
 
     def _output(
@@ -271,7 +272,7 @@ class FeatrsTransformer:
             expected = [str(name) for name in self.get_feature_names_out()]
             if set(df.columns) == set(expected):
                 if df.columns != expected:
-                    df = df.select(expected)
+                    df = df[expected]
             elif (output or container.kind) == "numpy":
                 # Named output can retain extra passthrough columns, but
                 # positional output cannot describe a changed schema.
