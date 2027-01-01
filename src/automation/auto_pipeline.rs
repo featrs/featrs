@@ -35,11 +35,11 @@
 //! # Schema contract
 //!
 //! `fit` freezes the feature columns and dtypes it saw (after removing the
-//! target). `transform` requires exactly those columns with those dtypes and
-//! rejects missing, retyped and extra columns with
-//! [`Error::InvalidInput`]. A model fitted
-//! on `(age, city)` therefore cannot silently score a frame that renamed
-//! `city` or switched it to `Int64`.
+//! target). `transform` requires exactly those columns with those dtypes in the
+//! fitted order and rejects missing, retyped, extra, and reordered columns with
+//! [`Error::InvalidInput`]. A model fitted on `(age, city)` therefore cannot
+//! silently score a frame that renamed `city`, reordered the columns, or
+//! switched `city` to `Int64`.
 //!
 //! # Example
 //!
@@ -405,8 +405,6 @@ pub struct AutoPipeline {
     config: AutoPipelineConfig,
     max_output_cells: usize,
     inner: Option<Pipeline>,
-    /// Feature columns and dtypes seen at fit, in input order (target removed).
-    feature_schema: Vec<(String, DataType)>,
 }
 
 impl AutoPipeline {
@@ -421,7 +419,6 @@ impl AutoPipeline {
             config,
             max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             inner: None,
-            feature_schema: Vec::new(),
         }
     }
 
@@ -444,7 +441,6 @@ impl AutoPipeline {
             self.max_output_cells = n;
             self.fitted = false;
             self.inner = None;
-            self.feature_schema.clear();
         }
         self
     }
@@ -513,6 +509,13 @@ impl AutoPipeline {
 
     /// The assembled, fitted pipeline, for inspection or reuse.
     ///
+    /// The leading `"validate_schema"` step removes the configured target
+    /// column when present and enforces the feature schema frozen at fit time,
+    /// so transforming or calling
+    /// [`feature_names_out`](FeatureNamesOut::feature_names_out) through the
+    /// returned pipeline preserves the same invariants as [`AutoPipeline`]
+    /// itself.
+    ///
     /// Before a successful `fit` this returns [`Error::NotFitted`]; there is no
     /// assembled pipeline to inspect yet.
     pub fn prepared_pipeline(&self) -> Result<&Pipeline> {
@@ -524,80 +527,6 @@ impl AutoPipeline {
         )
     }
 
-    /// Check feature column names (target already removed) against the
-    /// layout frozen at fit time: no duplicates, nothing missing, nothing
-    /// extra, and the fitted order. The output keeps the input's column
-    /// order, so a reordered input would silently reorder the output.
-    fn validate_feature_columns(&self, columns: &[String], phase: &str) -> Result<()> {
-        let mut seen = HashSet::new();
-        if let Some(name) = columns.iter().find(|name| !seen.insert(name.as_str())) {
-            return Err(Error::InvalidInput(format!(
-                "AutoPipeline.{phase}: duplicate column '{name}' in the input."
-            )));
-        }
-        if let Some((name, _)) = self
-            .feature_schema
-            .iter()
-            .find(|(name, _)| !seen.contains(name.as_str()))
-        {
-            return Err(Error::InvalidInput(format!(
-                "AutoPipeline.{phase}: fitted column '{name}' is missing from the input."
-            )));
-        }
-        let expected: HashSet<&str> = self
-            .feature_schema
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if let Some(name) = columns
-            .iter()
-            .find(|name| !expected.contains(name.as_str()))
-        {
-            return Err(Error::InvalidInput(format!(
-                "AutoPipeline.{phase}: unexpected column '{name}'. The feature schema was frozen at fit time."
-            )));
-        }
-        // Same set, no duplicates: both lists have the same length, so zip
-        // covers every position.
-        if let Some((position, (actual, (fitted, _)))) = columns
-            .iter()
-            .zip(&self.feature_schema)
-            .enumerate()
-            .find(|(_, (actual, (fitted, _)))| *actual != fitted)
-        {
-            return Err(Error::InvalidInput(format!(
-                "AutoPipeline.{phase}: column order differs from the fitted order. \
-                 Position {position} is '{actual}' but was '{fitted}' at fit time."
-            )));
-        }
-        Ok(())
-    }
-
-    /// Remove the target column if it is present, leaving the features.
-    fn strip_target(&self, x: DataFrame) -> Result<DataFrame> {
-        let Some(target) = self.config.target.as_deref() else {
-            return Ok(x);
-        };
-        if !x
-            .get_column_names()
-            .iter()
-            .any(|name| name.as_str() == target)
-        {
-            return Ok(x);
-        }
-        let keep: Vec<&str> = x
-            .get_column_names()
-            .iter()
-            .filter(|name| name.as_str() != target)
-            .map(|name| name.as_str())
-            .collect();
-        x.select(keep).map_err(|error| {
-            Error::Computation(format!(
-                "AutoPipeline: failed to remove target column '{target}': {error}"
-            ))
-        })
-    }
-
     /// Build the step list for a feature frame, using `y` for target encoding.
     fn assemble(
         &self,
@@ -606,6 +535,11 @@ impl AutoPipeline {
         classification: bool,
     ) -> Result<Pipeline> {
         let config = &self.config;
+        let feature_schema: Vec<(String, DataType)> = features
+            .columns()
+            .iter()
+            .map(|column| (column.name().to_string(), column.dtype().clone()))
+            .collect();
         let height = features.height();
         let all_names: Vec<String> = features
             .get_column_names()
@@ -761,7 +695,10 @@ impl AutoPipeline {
         let use_target_encoder =
             config.target.is_some() && classification && !high_cardinality.is_empty();
 
-        let mut steps: Vec<(String, Box<dyn DataFrameTransformer>)> = Vec::new();
+        let mut steps: Vec<(String, Box<dyn DataFrameTransformer>)> = vec![(
+            "validate_schema".to_string(),
+            Box::new(SchemaGuard::new(config.target.clone(), feature_schema)),
+        )];
         if !all_null.is_empty() {
             steps.push((
                 "drop_all_null".to_string(),
@@ -853,9 +790,6 @@ impl AutoPipeline {
             ));
         }
 
-        if steps.is_empty() {
-            steps.push(("identity".to_string(), Box::new(Identity::new())));
-        }
         Pipeline::new(steps)
     }
 }
@@ -940,7 +874,6 @@ impl Fit<DataFrame> for AutoPipeline {
         // usable with the new data.
         self.fitted = false;
         self.inner = None;
-        self.feature_schema.clear();
 
         if x.height() == 0 {
             return Err(Error::InvalidInput(
@@ -992,7 +925,11 @@ impl Fit<DataFrame> for AutoPipeline {
                     "AutoPipeline.fit: failed to isolate target column '{target}': {error}"
                 ))
             })?;
-            (self.strip_target(x)?, Some(y), classification)
+            (
+                strip_target(x, Some(target.as_str()))?,
+                Some(y),
+                classification,
+            )
         } else {
             (x, None, false)
         };
@@ -1004,18 +941,12 @@ impl Fit<DataFrame> for AutoPipeline {
             ));
         }
 
-        self.feature_schema = features
-            .columns()
+        let feature_names: Vec<String> = features
+            .get_column_names()
             .iter()
-            .map(|column| (column.name().to_string(), column.dtype().clone()))
+            .map(|name| name.to_string())
             .collect();
-
         let mut pipeline = self.assemble(&features, y.as_ref(), classification)?;
-        let feature_names: Vec<String> = self
-            .feature_schema
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect();
         pipeline.fit(features)?;
         // `Pipeline::fit` never transforms its last step, and the column
         // transformer only rejects colliding output names (an input column
@@ -1023,7 +954,6 @@ impl Fit<DataFrame> for AutoPipeline {
         // output. Plan the names now, so a plan whose `transform` would always
         // fail is rejected here.
         if let Err(e) = pipeline.feature_names_out(&feature_names) {
-            self.feature_schema.clear();
             return Err(match e {
                 Error::InvalidInput(msg) => Error::InvalidInput(format!(
                     "AutoPipeline.fit: the fitted plan cannot produce its output: {msg} \
@@ -1042,85 +972,196 @@ impl Transform<DataFrame> for AutoPipeline {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        let pipeline = self.prepared_pipeline()?;
-        if x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "AutoPipeline.transform: the DataFrame has 0 rows.".to_string(),
-            ));
-        }
-        let features = self.strip_target(x)?;
+        self.prepared_pipeline()?.transform(x)
+    }
 
-        // Freeze the feature schema: missing or retyped columns are drift.
-        let pairs: Vec<(&str, DataType)> = self
-            .feature_schema
-            .iter()
-            .map(|(name, dtype)| (name.as_str(), dtype.clone()))
-            .collect();
-        validate_schema(&SchemaSpec::exact(&pairs), &features)?;
-        let names: Vec<String> = features
-            .get_column_names()
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        self.validate_feature_columns(&names, "transform")?;
-
-        pipeline.transform(features)
+    fn transform_batch(&self, x: DataFrame) -> Result<DataFrame> {
+        self.prepared_pipeline()?.transform_batch(x)
     }
 }
 
 impl FeatureNamesOut for AutoPipeline {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        let pipeline = self.prepared_pipeline()?;
-        let feature_columns: Vec<String> = match self.config.target.as_deref() {
-            Some(target) => input_columns
-                .iter()
-                .filter(|name| name.as_str() != target)
-                .cloned()
-                .collect(),
-            None => input_columns.to_vec(),
-        };
-        self.validate_feature_columns(&feature_columns, "feature_names_out")?;
-        pipeline.feature_names_out(&feature_columns)
+        self.prepared_pipeline()?.feature_names_out(input_columns)
     }
 }
 
-/// Pass-through step used when no other transformation applies.
-struct Identity {
+/// Remove the target column if it is present, leaving the features.
+fn strip_target(x: DataFrame, target: Option<&str>) -> Result<DataFrame> {
+    let Some(target) = target else {
+        return Ok(x);
+    };
+    if !x
+        .get_column_names()
+        .iter()
+        .any(|name| name.as_str() == target)
+    {
+        return Ok(x);
+    }
+    let keep: Vec<&str> = x
+        .get_column_names()
+        .iter()
+        .filter(|name| name.as_str() != target)
+        .map(|name| name.as_str())
+        .collect();
+    if keep.is_empty() {
+        return DataFrame::new(x.height(), Vec::<Column>::new()).map_err(|error| {
+            Error::Computation(format!(
+                "AutoPipeline: failed to remove target column '{target}': {error}"
+            ))
+        });
+    }
+    x.select(keep).map_err(|error| {
+        Error::Computation(format!(
+            "AutoPipeline: failed to remove target column '{target}': {error}"
+        ))
+    })
+}
+
+/// Leading step of every assembled [`AutoPipeline`] plan: removes the
+/// configured target column when present and enforces the exact feature schema
+/// (column set, dtypes and order) frozen at fit time.
+struct SchemaGuard {
+    target: Option<String>,
+    feature_names: Vec<String>,
+    schema_spec: SchemaSpec,
     fitted: bool,
 }
 
-impl Identity {
-    fn new() -> Self {
-        Self { fitted: false }
+impl SchemaGuard {
+    fn new(target: Option<String>, feature_schema: Vec<(String, DataType)>) -> Self {
+        let feature_names = feature_schema
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let schema_spec = SchemaSpec::from_names(feature_schema);
+        Self {
+            target,
+            feature_names,
+            schema_spec,
+            fitted: false,
+        }
+    }
+
+    /// Check feature column names (target already removed) against the
+    /// layout frozen at fit time: no duplicates, nothing missing, nothing
+    /// extra, and the fitted order. The output keeps the input's column
+    /// order, so a reordered input would silently reorder the output.
+    fn validate_feature_columns(&self, columns: &[&str], phase: &str) -> Result<()> {
+        let mut seen = HashSet::with_capacity(columns.len());
+        if let Some(name) = columns.iter().copied().find(|&name| !seen.insert(name)) {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: duplicate column '{name}' in the input."
+            )));
+        }
+        self.validate_unique_feature_columns(columns, &seen, phase)
+    }
+
+    fn validate_unique_feature_columns(
+        &self,
+        columns: &[&str],
+        seen: &HashSet<&str>,
+        phase: &str,
+    ) -> Result<()> {
+        if let Some(name) = self
+            .feature_names
+            .iter()
+            .find(|name| !seen.contains(name.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: fitted column '{name}' is missing from the input."
+            )));
+        }
+        let expected: HashSet<&str> = self.feature_names.iter().map(String::as_str).collect();
+        if let Some(name) = columns
+            .iter()
+            .copied()
+            .find(|&name| !expected.contains(name))
+        {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: unexpected column '{name}'. The feature schema was frozen at fit time."
+            )));
+        }
+        // Same set, no duplicates: both lists have the same length, so zip
+        // covers every position.
+        if let Some((position, (actual, fitted))) = columns
+            .iter()
+            .copied()
+            .zip(&self.feature_names)
+            .enumerate()
+            .find(|(_, (actual, fitted))| *actual != fitted.as_str())
+        {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: column order differs from the fitted order. \
+                 Position {position} is '{actual}' but was '{fitted}' at fit time."
+            )));
+        }
+        Ok(())
+    }
+
+    fn prepare(&self, x: DataFrame, phase: &str) -> Result<DataFrame> {
+        if x.height() == 0 {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.{phase}: the DataFrame has 0 rows."
+            )));
+        }
+        let features = strip_target(x, self.target.as_deref())?;
+        // Freeze the feature schema: missing or retyped columns are drift.
+        validate_schema(&self.schema_spec, &features)?;
+        let names: Vec<&str> = features
+            .get_column_names()
+            .iter()
+            .map(|name| name.as_str())
+            .collect();
+        self.validate_feature_columns(&names, phase)?;
+        Ok(features)
     }
 }
 
-impl Fit<DataFrame> for Identity {
+impl Fit<DataFrame> for SchemaGuard {
     type Output = ();
 
     fn fit(&mut self, x: DataFrame) -> Result<()> {
-        if x.height() == 0 {
-            return Err(Error::InvalidInput(
-                "Identity.fit: the DataFrame has 0 rows.".to_string(),
-            ));
-        }
+        self.fitted = false;
+        self.prepare(x, "fit")?;
         self.fitted = true;
         Ok(())
     }
 }
 
-impl Transform<DataFrame> for Identity {
+impl Transform<DataFrame> for SchemaGuard {
     type Output = DataFrame;
 
     fn transform(&self, x: DataFrame) -> Result<DataFrame> {
-        ensure_fitted(self.fitted, "Identity")?;
-        Ok(x)
+        ensure_fitted(self.fitted, "SchemaGuard")?;
+        self.prepare(x, "transform")
     }
 }
 
-impl FeatureNamesOut for Identity {
+impl FeatureNamesOut for SchemaGuard {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
-        identity_names(self.fitted, "Identity", input_columns)
+        ensure_fitted(self.fitted, "SchemaGuard")?;
+        let mut seen = HashSet::with_capacity(input_columns.len());
+        if let Some(name) = input_columns
+            .iter()
+            .find(|name| !seen.insert(name.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "AutoPipeline.feature_names_out: duplicate column '{name}' in the input."
+            )));
+        }
+        let feature_columns: Vec<&str> = match self.target.as_deref() {
+            Some(target) => input_columns
+                .iter()
+                .map(String::as_str)
+                .filter(|&name| name != target)
+                .collect(),
+            None => input_columns.iter().map(String::as_str).collect(),
+        };
+        // `self.feature_names` never contains the configured target, so `seen`
+        // holds the exact presence set needed to check missing features.
+        self.validate_unique_feature_columns(&feature_columns, &seen, "feature_names_out")?;
+        Ok(feature_columns.into_iter().map(str::to_string).collect())
     }
 }
 
@@ -1414,10 +1455,17 @@ mod tests {
         let actual = auto.transform(x).unwrap();
 
         assert!(actual.equals_missing(&expected));
+        let step_names: Vec<&str> = auto
+            .prepared_pipeline()
+            .unwrap()
+            .steps()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         assert_eq!(
-            auto.prepared_pipeline().unwrap().steps().len(),
-            1,
-            "only the column transformer should be needed"
+            step_names,
+            vec!["validate_schema", "column_transformers"],
+            "only the schema guard and column transformer should be needed"
         );
     }
 
@@ -1707,7 +1755,14 @@ mod tests {
         let out = auto.transform(x.clone()).unwrap();
 
         assert!(out.equals_missing(&x));
-        assert_eq!(auto.prepared_pipeline().unwrap().steps()[0].0, "identity");
+        let step_names: Vec<&str> = auto
+            .prepared_pipeline()
+            .unwrap()
+            .steps()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(step_names, vec!["validate_schema"]);
         let names: Vec<String> = out
             .get_column_names()
             .iter()
@@ -2145,10 +2200,14 @@ mod tests {
         let mut auto =
             AutoPipeline::new(AutoPipelineConfig::default().scaler(AutoScalerConfig::default()));
         auto.fit(first).unwrap();
-        assert_eq!(
-            auto.prepared_pipeline().unwrap().steps()[0].0,
-            "column_transformers"
-        );
+        let step_names: Vec<&str> = auto
+            .prepared_pipeline()
+            .unwrap()
+            .steps()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(step_names, vec!["validate_schema", "column_transformers"]);
 
         let second = frame(vec![f64_column("b", &[4.0, 5.0, 6.0])]);
         auto.fit(second.clone()).unwrap();
@@ -2312,5 +2371,264 @@ mod tests {
 
         assert_eq!(out.width(), 4);
         assert!(out.get_column_names()[0].as_str().starts_with("hashed_"));
+    }
+
+    /// #818: transforming or querying `feature_names_out` through
+    /// `prepared_pipeline()` must strip the configured target column and match
+    /// `AutoPipeline` across labeled, reordered-target, and unlabeled inputs.
+    #[test]
+    fn prepared_pipeline_strips_target_and_matches_auto_pipeline() {
+        // Minimal reproduction from #818 (no encoding/scaling steps).
+        let train = frame(vec![i64_column("id", &[1, 2]), i64_column("y", &[0, 1])]);
+        let mut auto = AutoPipeline::new(AutoPipelineConfig::new().target("y"));
+        auto.fit(train.clone()).unwrap();
+
+        let prepared = auto.prepared_pipeline().unwrap();
+        let safe = auto.transform(train.clone()).unwrap();
+        let via_prepared = prepared.transform(train.clone()).unwrap();
+        assert_eq!(safe.get_column_names(), vec!["id"]);
+        assert!(via_prepared.equals_missing(&safe));
+
+        let via_auto_batch = auto.transform_batch(train.clone()).unwrap();
+        assert!(via_auto_batch.equals_missing(&safe));
+        let via_prepared_batch = prepared.transform_batch(train).unwrap();
+        assert!(via_prepared_batch.equals_missing(&safe));
+
+        // Target column with a different dtype at transform time is still stripped.
+        let retyped_target = frame(vec![
+            i64_column("id", &[1, 2]),
+            str_column("y", &["zero", "one"]),
+        ]);
+        assert!(
+            prepared
+                .transform(retyped_target.clone())
+                .unwrap()
+                .equals_missing(&auto.transform(retyped_target).unwrap())
+        );
+
+        let moved_target = frame(vec![i64_column("y", &[1, 0]), i64_column("id", &[1, 2])]);
+        assert!(
+            prepared
+                .transform(moved_target.clone())
+                .unwrap()
+                .equals_missing(&auto.transform(moved_target).unwrap())
+        );
+
+        let unlabeled = frame(vec![i64_column("id", &[1, 2])]);
+        assert!(
+            prepared
+                .transform(unlabeled.clone())
+                .unwrap()
+                .equals_missing(&auto.transform(unlabeled).unwrap())
+        );
+
+        for names in [
+            vec!["id".to_string(), "y".to_string()],
+            vec!["y".to_string(), "id".to_string()],
+            vec!["id".to_string()],
+        ] {
+            let expected = auto.feature_names_out(&names).unwrap();
+            let actual = prepared.feature_names_out(&names).unwrap();
+            assert_eq!(expected, vec!["id".to_string()]);
+            assert_eq!(actual, expected);
+        }
+
+        // Richer plan with numeric scaling and one-hot encoding.
+        let rich = frame(vec![
+            f64_column("height", &[1.0, 2.0, 3.0, 4.0]),
+            str_column("city", &["a", "b", "a", "b"]),
+            i64_column("y", &[0, 1, 0, 1]),
+        ]);
+        let mut rich_auto = AutoPipeline::new(
+            AutoPipelineConfig::default()
+                .target("y")
+                .scaler(AutoScalerConfig::default()),
+        );
+        rich_auto.fit(rich.clone()).unwrap();
+        let rich_prepared = rich_auto.prepared_pipeline().unwrap();
+
+        let expected = rich_auto.transform(rich.clone()).unwrap();
+        let actual = rich_prepared.transform(rich).unwrap();
+        assert!(actual.equals_missing(&expected));
+        assert!(
+            !actual
+                .get_column_names()
+                .iter()
+                .any(|name| name.as_str() == "y")
+        );
+
+        let rich_names = vec!["height".to_string(), "city".to_string(), "y".to_string()];
+        assert_eq!(
+            rich_prepared.feature_names_out(&rich_names).unwrap(),
+            rich_auto.feature_names_out(&rich_names).unwrap()
+        );
+
+        // Target-encoded high-cardinality string: prepared_pipeline() must
+        // produce identical output whether labels are original, flipped, or omitted.
+        let te_train = frame(vec![
+            str_column("city", &["a", "b", "c", "d", "e", "f"]),
+            Column::from(Series::new("y".into(), &[0_i32, 1, 0, 1, 0, 1])),
+        ]);
+        let mut te_auto =
+            AutoPipeline::new(AutoPipelineConfig::default().target("y").cat_threshold(3));
+        te_auto.fit(te_train.clone()).unwrap();
+        let te_prepared = te_auto.prepared_pipeline().unwrap();
+
+        let te_expected = te_auto.transform(te_train.clone()).unwrap();
+        assert_eq!(te_expected.get_column_names(), vec!["city"]);
+        assert!(
+            te_prepared
+                .transform(te_train)
+                .unwrap()
+                .equals_missing(&te_expected)
+        );
+        let te_flipped = frame(vec![
+            str_column("city", &["a", "b", "c", "d", "e", "f"]),
+            Column::from(Series::new("y".into(), &[1_i32, 0, 1, 0, 1, 0])),
+        ]);
+        assert!(
+            te_prepared
+                .transform(te_flipped)
+                .unwrap()
+                .equals_missing(&te_expected)
+        );
+        let te_unlabeled = frame(vec![str_column("city", &["a", "b", "c", "d", "e", "f"])]);
+        assert!(
+            te_prepared
+                .transform(te_unlabeled)
+                .unwrap()
+                .equals_missing(&te_expected)
+        );
+
+        // Target named like a generated one-hot column is stripped before
+        // encoding, so the output contains the generated indicator, not raw labels.
+        let colliding_target = frame(vec![
+            str_column("city", &["a", "b", "a", "b"]),
+            i64_column("city_a", &[10, 20, 30, 40]),
+        ]);
+        let mut colliding_auto = AutoPipeline::new(AutoPipelineConfig::default().target("city_a"));
+        colliding_auto.fit(colliding_target.clone()).unwrap();
+        let colliding_out = colliding_auto
+            .prepared_pipeline()
+            .unwrap()
+            .transform(colliding_target)
+            .unwrap();
+        assert_eq!(
+            colliding_out.column("city_a").unwrap().dtype(),
+            &DataType::Float64
+        );
+        assert_eq!(
+            colliding_out
+                .column("city_a")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .get(0),
+            Some(1.0)
+        );
+    }
+
+    /// #818: `prepared_pipeline()` must enforce the same frozen feature schema
+    /// (missing, extra, retyped, reordered, empty, and duplicate columns) as
+    /// `AutoPipeline`.
+    #[test]
+    fn prepared_pipeline_enforces_fitted_schema_and_rejects_drift() {
+        let train = frame(vec![
+            f64_column("a", &[1.0, 2.0, 3.0]),
+            f64_column("b", &[4.0, 5.0, 6.0]),
+            i64_column("y", &[0, 1, 0]),
+        ]);
+        let mut auto = AutoPipeline::new(AutoPipelineConfig::default().target("y"));
+        auto.fit(train.clone()).unwrap();
+        let prepared = auto.prepared_pipeline().unwrap();
+
+        // Missing feature column.
+        let missing = frame(vec![
+            f64_column("a", &[1.0, 2.0, 3.0]),
+            i64_column("y", &[0, 1, 0]),
+        ]);
+        assert!(matches!(
+            prepared.transform(missing).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
+
+        // Target-only frame (all feature columns missing).
+        let target_only = frame(vec![i64_column("y", &[0, 1, 0])]);
+        assert!(matches!(
+            prepared.transform(target_only).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
+
+        // Unexpected extra column.
+        let extra = frame(vec![
+            f64_column("a", &[1.0, 2.0, 3.0]),
+            f64_column("b", &[4.0, 5.0, 6.0]),
+            f64_column("c", &[7.0, 8.0, 9.0]),
+        ]);
+        let err = prepared.transform(extra).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("unexpected column 'c'"), "{err}");
+
+        // Retyped column.
+        let retyped = frame(vec![
+            i64_column("a", &[1, 2, 3]),
+            f64_column("b", &[4.0, 5.0, 6.0]),
+        ]);
+        assert!(matches!(
+            prepared.transform(retyped).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
+
+        // Reordered features.
+        let reordered = frame(vec![
+            f64_column("b", &[4.0, 5.0, 6.0]),
+            i64_column("y", &[0, 1, 0]),
+            f64_column("a", &[1.0, 2.0, 3.0]),
+        ]);
+        let err = prepared.transform(reordered.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("column order differs"), "{err}");
+        assert!(matches!(
+            prepared.transform_batch(reordered).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
+
+        // Zero-row frame.
+        assert!(matches!(
+            prepared.transform(train.head(Some(0))).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
+
+        // Schema and duplicate checks in `feature_names_out`.
+        for bad_names in [
+            vec!["a".to_string()],
+            vec!["y".to_string()],
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            vec!["b".to_string(), "a".to_string()],
+            vec!["b".to_string(), "y".to_string(), "a".to_string()],
+            vec!["a".to_string(), "a".to_string(), "b".to_string()],
+            vec![
+                "y".to_string(),
+                "y".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+            ],
+            vec![],
+        ] {
+            assert!(
+                matches!(
+                    prepared.feature_names_out(&bad_names).unwrap_err(),
+                    Error::InvalidInput(_)
+                ),
+                "expected InvalidInput for {bad_names:?}"
+            );
+            assert!(
+                matches!(
+                    auto.feature_names_out(&bad_names).unwrap_err(),
+                    Error::InvalidInput(_)
+                ),
+                "expected AutoPipeline InvalidInput for {bad_names:?}"
+            );
+        }
     }
 }
