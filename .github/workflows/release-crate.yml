@@ -78,11 +78,14 @@ jobs:
           status=$(curl -sS -o /dev/null -w '%{http_code}' \
             -H 'User-Agent: featrs-release-workflow (https://github.com/featrs/featrs)' \
             "https://crates.io/api/v1/crates/featrs/$VERSION")
-          if [ "$status" = "200" ]; then
-            echo "featrs $VERSION is already on crates.io; skipping publish."
-          else
-            cargo publish
-          fi
+          case "$status" in
+            200) echo "featrs $VERSION is already on crates.io; skipping publish." ;;
+            404) cargo publish ;;
+            *)
+              echo "::error::crates.io answered $status for $VERSION; not guessing whether it is published." >&2
+              exit 1
+              ;;
+          esac
 
       - name: Build release notes
         run: |
