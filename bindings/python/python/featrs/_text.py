@@ -47,7 +47,9 @@ class _Vectorizer(FeatrsTransformer):
         lo, hi = self.ngram_range
         for value in (lo, hi):
             if int(value) != value:
-                raise InvalidParameterError(f"ngram_range must hold integers, got {self.ngram_range!r}")
+                raise InvalidParameterError(
+                    f"ngram_range must hold integers, got {self.ngram_range!r}"
+                )
         return (int(lo), int(hi))
 
     @property
