@@ -20,8 +20,8 @@ import numpy as np
 import numpy.typing as npt
 import polars as pl
 
-from ._base import FeatrsTransformer, SupervisedMixin, column_list
-from ._io import ArrayDtype, Container
+from ._base import _UNSET, FeatrsTransformer, SupervisedMixin, _UnsetType, column_list
+from ._io import ArrayDtype
 
 __all__ = [
     "BinaryEncoder",
@@ -53,24 +53,26 @@ class _ColumnSelection(_StringEncoder):
 
     columns: Sequence[str] | None
 
-    def _input(self, X: Any, *, reset: bool) -> tuple[pl.DataFrame, Container]:
-        df, container = super()._input(X, reset=reset)
-        if reset:
-            self._string_columns = [name for name, dt in df.schema.items() if dt == pl.String]
-        return df, container
-
-    def _selected_columns(self) -> list[str]:
-        columns = column_list(self.columns)
+    def _selected_columns(
+        self,
+        df: pl.DataFrame,
+        selected_columns: tuple[str, ...] | _UnsetType | None = _UNSET,
+    ) -> list[str]:
+        if isinstance(selected_columns, _UnsetType):
+            columns = column_list(self.columns)
+        else:
+            columns = None if selected_columns is None else list(selected_columns)
         if columns is None:
-            return list(self.__dict__.get("_string_columns", []))
+            return [name for name, dt in df.schema.items() if dt == pl.String]
         return columns
 
 
 def _categories(est: FeatrsTransformer) -> list[npt.NDArray[np.object_]]:
     """Fitted categories per input column; empty for a column with none."""
-    core: Any = est._check_fitted()
+    fitted = est._check_fitted()
+    core: Any = fitted.core
     by_name: dict[str, list[str]] = dict(core.categories())
-    return [np.array(by_name.get(n, []), dtype=object) for n in est._input_names]
+    return [np.array(by_name.get(n, []), dtype=object) for n in fitted.input_names]
 
 
 class OneHotEncoder(_StringEncoder):
@@ -180,7 +182,7 @@ class LabelEncoder(_StringEncoder):
     @property
     def classes_(self) -> npt.NDArray[np.object_]:
         """The classes, each at the index of its code."""
-        core: Any = self._check_fitted()
+        core: Any = self._check_fitted().core
         return np.array(core.classes(), dtype=object)
 
 
@@ -379,12 +381,12 @@ class LeaveOneOutEncoder(SupervisedMixin, _StringEncoder):
         different one was requested with :meth:`set_output` or, when it was not
         called, with scikit-learn's global ``transform_output``.
         """
-        core = self._check_fitted()
-        df, container = self._input(X, reset=False)
+        fitted = self._check_fitted()
+        df, container = self._transform_input(X, fitted)
         # The native method is specific to this class, so it is not part of
         # the NativeTransformer protocol.
-        native: Any = core
-        return self._output(native.transform_unseen(df), container, df)
+        native: Any = fitted.core
+        return self._output(native.transform_unseen(df), container, df, fitted=fitted)
 
     def transform_unseen(self, X: Any) -> Any:
         """Deprecated alias of :meth:`transform`."""
@@ -448,9 +450,13 @@ class FeatureHasher(_ColumnSelection):
         self.field_aware = field_aware
         self.max_output_cells = max_output_cells
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for_fit(
+        self,
+        df: pl.DataFrame,
+        selected_columns: tuple[str, ...] | _UnsetType | None = _UNSET,
+    ) -> dict[str, Any]:
         return {
-            "columns": self._selected_columns(),
+            "columns": self._selected_columns(df, selected_columns),
             "n_features": self.n_features,
             "field_aware": self.field_aware,
             "max_output_cells": self.max_output_cells,
@@ -505,9 +511,13 @@ class RareCategoryGrouper(_ColumnSelection):
         self.other_label = other_label
         self.treat_null_as_rare = treat_null_as_rare
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for_fit(
+        self,
+        df: pl.DataFrame,
+        selected_columns: tuple[str, ...] | _UnsetType | None = _UNSET,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {
-            "columns": self._selected_columns(),
+            "columns": self._selected_columns(df, selected_columns),
             "other_label": self.other_label,
             "treat_null_as_rare": self.treat_null_as_rare,
         }
@@ -584,7 +594,11 @@ class StringCleaner(_ColumnSelection):
         self.replacements = replacements
         self.max_replacement_work = max_replacement_work
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for_fit(
+        self,
+        df: pl.DataFrame,
+        selected_columns: tuple[str, ...] | _UnsetType | None = _UNSET,
+    ) -> dict[str, Any]:
         if isinstance(self.replacements, str):
             raise ValueError("replacements must be a sequence of (pattern, replacement) pairs")
         pairs = []
@@ -596,7 +610,7 @@ class StringCleaner(_ColumnSelection):
             pattern, replacement = pair
             pairs.append((pattern, replacement))
         return {
-            "columns": self._selected_columns(),
+            "columns": self._selected_columns(df, selected_columns),
             "trim": self.trim,
             "collapse_internal_ws": self.collapse_internal_ws,
             "case_style": self.case_style,

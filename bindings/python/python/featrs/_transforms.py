@@ -128,8 +128,9 @@ class PowerTransformer(InverseTransformMixin, FeatrsTransformer):
     @property
     def lambdas_(self) -> npt.NDArray[np.float64]:
         """The fitted ``lambda`` of each input column, in input order."""
-        core: Any = self._check_fitted()
-        return _by_input(self, core.lambdas())
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        return _by_input(fitted, core.lambdas())
 
 
 class QuantileTransformer(InverseTransformMixin, FeatrsTransformer):
@@ -180,11 +181,12 @@ class QuantileTransformer(InverseTransformMixin, FeatrsTransformer):
     @property
     def quantiles_(self) -> npt.NDArray[np.float64]:
         """The fitted quantiles, one column per input column."""
-        core: Any = self._check_fitted()
+        fitted = self._check_fitted()
+        core: Any = fitted.core
         by_name: dict[str, list[float]] = dict(core.quantiles())
         n_quantiles = len(next(iter(by_name.values())))
-        out = np.full((n_quantiles, len(self._input_names)), np.nan)
-        for i, name in enumerate(self._input_names):
+        out = np.full((n_quantiles, len(fitted.input_names)), np.nan)
+        for i, name in enumerate(fitted.input_names):
             if name in by_name:
                 out[:, i] = by_name[name]
         return out
@@ -297,8 +299,9 @@ class KBinsDiscretizer(FeatrsTransformer):
     def n_bins_(self) -> npt.NDArray[np.int64]:
         """Effective number of bins of each discretized column, in input order."""
         # Class-specific native methods are not in the NativeTransformer protocol.
-        core: Any = self._check_fitted()
-        counts: list[int | None] = core.effective_bins(list(self._input_names))
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        counts: list[int | None] = core.effective_bins(list(fitted.input_names))
         return np.asarray([n for n in counts if n is not None], dtype=np.int64)
 
 
@@ -428,13 +431,13 @@ class AutoScaler(FeatrsTransformer):
     @property
     def chosen_(self) -> str | None:
         """The scaler(s) applied, e.g. ``"StandardScaler+RobustScaler"``."""
-        core: Any = self._check_fitted()  # chosen_name is AutoScaler-specific
+        core: Any = self._check_fitted().core  # chosen_name is AutoScaler-specific
         name: str | None = core.chosen_name()
         return name
 
     @property
     def column_types_(self) -> dict[str, str]:
         """The strategy applied to each scaled column, in inspection order."""
-        core: Any = self._check_fitted()
+        core: Any = self._check_fitted().core
         types: list[tuple[str, str]] | None = core.column_types()
         return dict(types or [])

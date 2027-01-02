@@ -66,8 +66,9 @@ class SimpleImputer(FeatrsTransformer):
     @property
     def statistics_(self) -> npt.NDArray[np.float64]:
         """The fill value of each input column, in input order."""
-        core: Any = self._check_fitted()
-        return _by_input(self, core.statistics())
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        return _by_input(fitted, core.statistics())
 
 
 class AutoImputer(FeatrsTransformer):
@@ -152,14 +153,14 @@ class AutoImputer(FeatrsTransformer):
     @property
     def chosen_(self) -> str | None:
         """The strategies used, e.g. ``"Mean+Median"``."""
-        core: Any = self._check_fitted()  # chosen_name is AutoImputer-specific
+        core: Any = self._check_fitted().core  # chosen_name is AutoImputer-specific
         name: str | None = core.chosen_name()
         return name
 
     @property
     def column_types_(self) -> dict[str, str]:
         """The decision for each column that had a missing value."""
-        core: Any = self._check_fitted()
+        core: Any = self._check_fitted().core
         types: list[tuple[str, str]] | None = core.column_types()
         return dict(types or [])
 
@@ -208,6 +209,7 @@ class MissingIndicator(FeatrsTransformer):
     @property
     def features_(self) -> npt.NDArray[np.intp]:
         """Input-column indices of the marked columns, in indicator order."""
-        core: Any = self._check_fitted()
-        position = {n: i for i, n in enumerate(self._input_names)}
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        position = {n: i for i, n in enumerate(fitted.input_names)}
         return np.array([position[c] for c in core.columns()], dtype=np.intp)

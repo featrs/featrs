@@ -86,5 +86,5 @@ class AutoTypeDetector(FeatrsTransformer):
     @property
     def column_types_(self) -> dict[str, str]:
         """Detected type of each input column from the last fit."""
-        core = cast("_Typed", self._check_fitted())
+        core = cast("_Typed", self._check_fitted().core)
         return dict(core.column_types() or [])

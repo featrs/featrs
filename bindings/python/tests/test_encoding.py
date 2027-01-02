@@ -517,18 +517,22 @@ def test_loo_fit_matches_the_state_of_fit_transform(rows, alpha) -> None:
 
 def test_loo_fit_errors_speak_of_fit() -> None:
     X = pl.DataFrame({"c": ["a", "b"], "x": [1.0, 2.0]})
-    enc = featrs.LeaveOneOutEncoder()
     for frame, y, match in [
         (X.select("x"), [1.0, 2.0], r"^LeaveOneOutEncoder\.fit: no String columns found"),
         (X, ["1", "2"], r"^LeaveOneOutEncoder\.fit: target column .* expected Float64"),
         (X, [np.nan, np.nan], r"^LeaveOneOutEncoder\.fit: target column contains no non-null"),
     ]:
-        enc.fit(X, [1.0, 2.0])
+        fresh = featrs.LeaveOneOutEncoder()
         with pytest.raises(InvalidInputError, match=match):
-            enc.fit(frame, y)
+            fresh.fit(frame, y)
         with pytest.raises(NotFittedError):
-            enc.transform(X)
-    assert enc.fit(X, [1.0, 2.0]).transform(X)["c"].to_list() == [1.0, 2.0]
+            fresh.transform(X)
+
+        fitted = featrs.LeaveOneOutEncoder().fit(X, [1.0, 2.0])
+        with pytest.raises(InvalidInputError, match=match):
+            fitted.fit(frame, y)
+        assert fitted.transform(X)["c"].to_list() == [1.0, 2.0]
+        assert list(fitted.feature_names_in_) == ["c", "x"]
 
 
 def test_loo_invalid_alpha() -> None:
