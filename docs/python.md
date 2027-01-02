@@ -388,9 +388,10 @@ for measured results and how they were produced, and
 - CI tests the oldest (3.11) and newest (3.15) supported versions on Linux,
   and the oldest supported versions of the dependencies (polars 1.28,
   numpy 1.26, pandas 2.1, scikit-learn 1.6), on pull requests that touch
-  `src/**`, `bindings/**`, `Cargo.toml` or `.github/workflows/python.yml`.
-  PRs that only change documentation (such as `README.md` or `docs/python.md`)
-  skip Python CI, including `tests/test_docs.py`. Pushes to `main` and every
+  `src/**`, `bindings/**`, `Cargo.toml`, `README.md`, `docs/python.md` or
+  `.github/workflows/python.yml`. Changes to any of the three documents with
+  executable Python examples therefore run `tests/test_docs.py` before merge.
+  Pushes to `main` and every
   release also build wheels for Linux (`x86_64`, `aarch64`), macOS
   (`aarch64`, `x86_64`) and Windows (`x64`), and run the test suite against
   each wheel except Intel macOS (`x86_64`).
