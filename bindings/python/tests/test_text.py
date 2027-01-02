@@ -167,6 +167,12 @@ def test_count_vectorizer_array_input() -> None:
     np.testing.assert_array_equal(est.transform(arr), [[1, 0, 1], [1, 1, 0]])
 
 
+def test_fractional_ngram_range_is_rejected_not_truncated() -> None:
+    est = featrs.CountVectorizer(ngram_range=(1.5, 2.8))
+    with pytest.raises(InvalidParameterError):
+        est.fit(pl.DataFrame({"x0": ["a b c"]}))
+
+
 def test_count_vectorizer_token_with_space_and_ngrams_is_rejected() -> None:
     df = pl.DataFrame({"t": ["new york city"]})
     est = featrs.CountVectorizer(token_pattern=r"new york|\w+", ngram_range=(1, 2))
