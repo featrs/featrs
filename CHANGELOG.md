@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
+- `LazyTransformer` now requires `Send + Sync`, so a `LazyPipeline` can be
+  moved or shared across threads. Custom steps that share mutable state
+  must use thread-safe storage, for example `Arc<Mutex<T>>` in place of
+  `Rc<RefCell<T>>` when `T: Send` (#819).
 - Python `LeaveOneOutEncoder.transform` encodes any frame with the
   full-sample smoothed category means (what `transform_unseen` did), so the
   encoder works in a scikit-learn `Pipeline` that predicts on new data.

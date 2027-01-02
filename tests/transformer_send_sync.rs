@@ -11,6 +11,13 @@ fn transformers_are_send_and_sync() {
     assert_send_sync::<dyn DataFrameTransformer>();
     assert_send_sync::<Pipeline>();
     assert_send_sync::<CachedPipeline>();
+    #[cfg(feature = "lazy")]
+    {
+        use featrs::pipeline::{LazyPipeline, LazyTransformer};
+
+        assert_send_sync::<LazyPipeline>();
+        assert_send_sync::<Box<dyn LazyTransformer>>();
+    }
     assert_send_sync::<StandardScaler>();
     assert_send_sync::<OneHotEncoder>();
     assert_send_sync::<Normalizer>();
