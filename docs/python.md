@@ -123,14 +123,14 @@ sequenceDiagram
     participant N as native class (Rust)
     participant C as featrs crate
     U->>P: fit(X, y)
-    P->>P: to_polars(X); record n_features_in_, feature_names_in_
+    P->>P: to_polars(X); stage input schema
     P->>N: Native(**params)  (parameters validated here)
     P->>N: fit(df[, target])
     N->>N: release the GIL, take the write lock
     N->>C: Fit::fit / FitSupervised::fit
     C-->>N: Ok(()) or featrs::Error
     N-->>P: None, or featrs.exceptions.* raised
-    P->>P: self._core = native
+    P->>P: publish fitted state (native + input schema)
     U->>P: transform(X)
     P->>N: transform(df)  (GIL released, read lock: concurrent calls run in parallel)
     N-->>P: polars.DataFrame

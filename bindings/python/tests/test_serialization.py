@@ -88,3 +88,27 @@ def test_array_fitted_pickle_round_trip() -> None:
     restored = pickle.loads(pickle.dumps(est))
     np.testing.assert_array_equal(restored.transform(arr), est.transform(arr))
     assert not hasattr(restored, "feature_names_in_")
+
+
+def test_corrupt_pickle_metadata_raises() -> None:
+    est = featrs.StandardScaler().fit(X)
+    for mutate in [
+        lambda s: s.update(_core_bytes=None),
+        lambda s: s.update(_core_bytes=123),
+        lambda s: s.update(n_features_in_=99),
+        lambda s: s.update(n_features_in_=True),
+        lambda s: s.update(n_features_in_=2.0),
+        lambda s: s.update(_input_names=123),
+        lambda s: s.update(_input_names="ab"),
+        lambda s: s.update(feature_names_in_=np.asarray(["wrong", "names"], dtype=object)),
+        lambda s: s.update(
+            _input_names=["stale_a", "stale_b"],
+            feature_names_in_=np.asarray(["stale_a", "stale_b"], dtype=object),
+        ),
+        lambda s: (s.pop("_input_names"), s.pop("feature_names_in_"), s.pop("n_features_in_")),
+    ]:
+        state = est.__getstate__()
+        mutate(state)
+        restored = featrs.StandardScaler.__new__(featrs.StandardScaler)
+        with pytest.raises(SerializationError, match="Corrupt StandardScaler pickle state"):
+            restored.__setstate__(state)

@@ -7,23 +7,25 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from ._base import FeatrsTransformer, InverseTransformMixin
+from ._base import FeatrsTransformer, InverseTransformMixin, _FittedState
 
 __all__ = ["MaxAbsScaler", "MinMaxScaler", "RobustScaler", "StandardScaler"]
 
 
-def _by_input(est: Any, pairs: list[tuple[str, float]]) -> npt.NDArray[np.float64]:
+def _by_input(fitted: _FittedState, pairs: list[tuple[str, float]]) -> npt.NDArray[np.float64]:
     """Fitted ``(column, value)`` pairs as an array in input order.
 
     Columns without a fitted value (such as non-``Float64`` ones) are ``nan``.
     """
     by_name = dict(pairs)
-    return np.array([by_name.get(n, np.nan) for n in est._input_names], dtype=np.float64)
+    return np.array([by_name.get(n, np.nan) for n in fitted.input_names], dtype=np.float64)
 
 
-def _optional(est: Any, pairs: list[tuple[str, float]] | None) -> npt.NDArray[np.float64] | None:
+def _optional(
+    fitted: _FittedState, pairs: list[tuple[str, float]] | None
+) -> npt.NDArray[np.float64] | None:
     """Like ``_by_input``, but ``None`` for an attribute the settings turn off."""
-    return None if pairs is None else _by_input(est, pairs)
+    return None if pairs is None else _by_input(fitted, pairs)
 
 
 class StandardScaler(InverseTransformMixin, FeatrsTransformer):
@@ -74,14 +76,16 @@ class StandardScaler(InverseTransformMixin, FeatrsTransformer):
     @property
     def mean_(self) -> npt.NDArray[np.float64] | None:
         """Mean of each feature in the training data, in input order."""
-        core: Any = self._check_fitted()
-        return _optional(self, core.mean())
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        return _optional(fitted, core.mean())
 
     @property
     def scale_(self) -> npt.NDArray[np.float64] | None:
         """Standard deviation of each feature in the training data, in input order."""
-        core: Any = self._check_fitted()
-        return _optional(self, core.std())
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        return _optional(fitted, core.std())
 
     @property
     def var_(self) -> npt.NDArray[np.float64] | None:
@@ -127,11 +131,14 @@ class MinMaxScaler(InverseTransformMixin, FeatrsTransformer):
         lo, hi = self.feature_range
         return {"feature_range": (float(lo), float(hi))}
 
-    def _min_max(self) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-        core: Any = self._check_fitted()
+    def _min_max(
+        self, fitted: _FittedState | None = None
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        state = self._check_fitted() if fitted is None else fitted
+        core: Any = state.core
         triples = core.data_min_max()
-        lo = _by_input(self, [(n, a) for n, a, _ in triples])
-        hi = _by_input(self, [(n, b) for n, _, b in triples])
+        lo = _by_input(state, [(n, a) for n, a, _ in triples])
+        hi = _by_input(state, [(n, b) for n, _, b in triples])
         return lo, hi
 
     @property
@@ -153,17 +160,23 @@ class MinMaxScaler(InverseTransformMixin, FeatrsTransformer):
     @property
     def scale_(self) -> npt.NDArray[np.float64]:
         """Per-feature scale of the fitted transformation, in input order."""
-        core: Any = self._check_fitted()
+        fitted = self._check_fitted()
+        core: Any = fitted.core
         fitted_range: tuple[float, float] = core.fitted_feature_range()
+        lo, hi = self._min_max(fitted)
         r_min, r_max = fitted_range
-        return (r_max - r_min) / self.data_range_
+        return (r_max - r_min) / (hi - lo)
 
     @property
     def min_(self) -> npt.NDArray[np.float64]:
         """Per-feature offset of the fitted transformation, in input order."""
-        core: Any = self._check_fitted()
+        fitted = self._check_fitted()
+        core: Any = fitted.core
         fitted_range: tuple[float, float] = core.fitted_feature_range()
-        return fitted_range[0] - self.data_min_ * self.scale_
+        lo, hi = self._min_max(fitted)
+        r_min, r_max = fitted_range
+        scale = (r_max - r_min) / (hi - lo)
+        return r_min - lo * scale
 
 
 class RobustScaler(InverseTransformMixin, FeatrsTransformer):
@@ -197,14 +210,16 @@ class RobustScaler(InverseTransformMixin, FeatrsTransformer):
     @property
     def center_(self) -> npt.NDArray[np.float64] | None:
         """Median of each feature in the training data, in input order."""
-        core: Any = self._check_fitted()
-        return _optional(self, core.center())
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        return _optional(fitted, core.center())
 
     @property
     def scale_(self) -> npt.NDArray[np.float64] | None:
         """Interquartile range of each feature in the training data, in input order."""
-        core: Any = self._check_fitted()
-        return _optional(self, core.scale())
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        return _optional(fitted, core.scale())
 
 
 class MaxAbsScaler(InverseTransformMixin, FeatrsTransformer):
@@ -228,8 +243,9 @@ class MaxAbsScaler(InverseTransformMixin, FeatrsTransformer):
     @property
     def max_abs_(self) -> npt.NDArray[np.float64]:
         """Largest absolute value of each feature in the training data, in input order."""
-        core: Any = self._check_fitted()
-        return _by_input(self, core.max_abs())
+        fitted = self._check_fitted()
+        core: Any = fitted.core
+        return _by_input(fitted, core.max_abs())
 
     @property
     def scale_(self) -> npt.NDArray[np.float64]:

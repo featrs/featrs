@@ -8,13 +8,16 @@ is not carried over.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import numpy.typing as npt
 
 from ._base import FeatrsTransformer
 from ._io import ArrayDtype
+
+if TYPE_CHECKING:
+    import polars as pl
 
 __all__ = ["CharacterNGramVectorizer", "CountVectorizer", "TFIDFVectorizer"]
 
@@ -32,13 +35,12 @@ class _Vectorizer(FeatrsTransformer):
     # Older word vectorizer pickles lack this instance attribute.
     max_ngram_work: int | None = None
 
-    def _column(self) -> str | None:
+    def _column(self, df: pl.DataFrame) -> str | None:
         # ``None`` means "the only column": the natural choice for a
         # one-column frame or a 2-D array of shape (n_documents, 1).
         if self.column is None:
-            names: list[str] = self.__dict__.get("_input_names", [])
-            if len(names) == 1:
-                return names[0]
+            if df.width == 1:
+                return df.columns[0]
             return None
         return str(self.column)
 
@@ -49,7 +51,7 @@ class _Vectorizer(FeatrsTransformer):
     @property
     def vocabulary_(self) -> dict[str, int]:
         """The output-column index of each learned term."""
-        core: Any = self._check_fitted()
+        core: Any = self._check_fitted().core
         return {term: i for i, term in enumerate(core.vocabulary())}
 
 
@@ -149,9 +151,9 @@ class CharacterNGramVectorizer(_Vectorizer):
         self.max_term_bytes = max_term_bytes
         self.max_ngram_work = max_ngram_work
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         params = self.get_params(deep=False)
-        params["column"] = self._column()
+        params["column"] = self._column(df)
         params["ngram_range"] = self._ngram_range()
         return params
 
@@ -249,9 +251,9 @@ class CountVectorizer(_Vectorizer):
         self.max_output_cells = max_output_cells
         self.max_ngram_work = max_ngram_work
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         params = self.get_params(deep=False)
-        params["column"] = self._column()
+        params["column"] = self._column(df)
         params["ngram_range"] = self._ngram_range()
         params["stop_words"] = _stop_words(self.stop_words)
         return params
@@ -355,9 +357,9 @@ class TFIDFVectorizer(_Vectorizer):
         self.max_output_cells = max_output_cells
         self.max_ngram_work = max_ngram_work
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         params = self.get_params(deep=False)
-        params["column"] = self._column()
+        params["column"] = self._column(df)
         params["ngram_range"] = self._ngram_range()
         params["stop_words"] = _stop_words(self.stop_words)
         return params
@@ -365,5 +367,5 @@ class TFIDFVectorizer(_Vectorizer):
     @property
     def idf_(self) -> npt.NDArray[np.float64]:
         """The inverse document frequency of each term, in output-column order."""
-        core: Any = self._check_fitted()
+        core: Any = self._check_fitted().core
         return np.array(core.idf(), dtype=np.float64)

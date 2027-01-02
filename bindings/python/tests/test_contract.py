@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import pickle
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -18,7 +19,13 @@ import pytest
 from sklearn.base import clone
 
 import featrs
-from featrs.exceptions import InvalidInputError, NotFittedError, SerializationError
+from featrs.exceptions import (
+    ComputationError,
+    InvalidInputError,
+    InvalidParameterError,
+    NotFittedError,
+    SerializationError,
+)
 
 from cases import Case, all_cases
 from conftest import assert_frame_close
@@ -288,6 +295,282 @@ def test_refit_replaces_state(case: Case) -> None:
     first = est.transform(case.X)
     est.fit(case.X, case.y)
     assert_frame_close(est.transform(case.X), first, rtol=0, atol=0)
+
+
+def test_failed_fit_leaves_unfitted_estimator_clean() -> None:
+    est = featrs.StandardScaler()
+    with pytest.raises(ComputationError):
+        est.fit(pl.DataFrame({"x": [1.0, 2.0], "const": [5.0, 5.0]}))
+    assert not est.__sklearn_is_fitted__()
+    assert not hasattr(est, "n_features_in_")
+    assert not hasattr(est, "feature_names_in_")
+    with pytest.raises(NotFittedError):
+        est.transform(pl.DataFrame({"x": [1.0, 2.0]}))
+
+
+def test_failed_refit_preserves_prior_fitted_state() -> None:
+    X_ok = pl.DataFrame({"a": [1.0, 2.0, 3.0]})
+    X_const = pl.DataFrame({"x": [1.0, 2.0], "const": [5.0, 5.0]})
+    scaler = featrs.StandardScaler().fit(X_ok)
+    expected = scaler.transform(X_ok)
+
+    with pytest.raises(ComputationError):
+        scaler.fit(X_const)
+    assert scaler.__sklearn_is_fitted__()
+    assert scaler.n_features_in_ == 1
+    assert list(scaler.feature_names_in_) == ["a"]
+    assert_frame_close(scaler.transform(X_ok), expected, rtol=0, atol=0)
+
+    with pytest.raises(ComputationError):
+        scaler.fit_transform(X_const)
+    assert scaler.__sklearn_is_fitted__()
+    assert scaler.n_features_in_ == 1
+    assert list(scaler.feature_names_in_) == ["a"]
+    assert_frame_close(scaler.transform(X_ok), expected, rtol=0, atol=0)
+
+    # Named -> unnamed failure keeps feature_names_in_; unnamed -> named keeps it absent.
+    with pytest.raises(ComputationError):
+        scaler.fit(np.array([[1.0, 5.0], [2.0, 5.0]]))
+    assert list(scaler.feature_names_in_) == ["a"]
+
+    arr_ok = np.array([[1.0], [2.0], [3.0]])
+    arr_scaler = featrs.StandardScaler().fit(arr_ok)
+    arr_expected = arr_scaler.transform(arr_ok)
+    with pytest.raises(ComputationError):
+        arr_scaler.fit(X_const)
+    assert arr_scaler.__sklearn_is_fitted__()
+    assert arr_scaler.n_features_in_ == 1
+    assert not hasattr(arr_scaler, "feature_names_in_")
+    np.testing.assert_array_equal(arr_scaler.transform(arr_ok), arr_expected)
+
+
+def test_failed_refit_preserves_supervised_and_frame_dependent_estimators() -> None:
+    X_sel = pl.DataFrame({"a": [1.0, 2.0, 3.0, 4.0]})
+    y_sel = [0, 1, 0, 1]
+    sel = featrs.SelectKBest(k=1).fit(X_sel, y_sel)
+    expected_sel = sel.transform(X_sel)
+    with pytest.raises(InvalidInputError, match="inconsistent numbers of samples"):
+        sel.fit(pl.DataFrame({"x": [1.0, 2.0], "y": [3.0, 4.0]}), [0])
+    assert sel.__sklearn_is_fitted__()
+    assert sel.n_features_in_ == 1
+    assert list(sel.feature_names_in_) == ["a"]
+    assert_frame_close(sel.transform(X_sel), expected_sel, rtol=0, atol=0)
+
+    sel.set_params(k=0)
+    with pytest.raises(InvalidParameterError):
+        sel.fit(pl.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "y": [4.0, 3.0, 2.0, 1.0]}), y_sel)
+    assert sel.__sklearn_is_fitted__()
+    assert sel.n_features_in_ == 1
+    assert list(sel.feature_names_in_) == ["a"]
+    assert_frame_close(sel.transform(X_sel), expected_sel, rtol=0, atol=0)
+
+    # _ColumnSelection (_encoding.py): no leaked _string_columns or torn metadata,
+    # and categorical casting still follows the fitted column selection after set_params.
+    X_cat = pl.DataFrame({"city": pl.Series(["a", "a", "b"], dtype=pl.Categorical)})
+    grouper = featrs.RareCategoryGrouper(min_frequency=2).fit(X_cat)
+    expected_cat = grouper.transform(X_cat)
+    grouper.set_params(columns=["missing"])
+    with pytest.raises(InvalidInputError):
+        grouper.fit(X_cat)
+    assert grouper.__sklearn_is_fitted__()
+    assert grouper.n_features_in_ == 1
+    assert list(grouper.feature_names_in_) == ["city"]
+    assert "_string_columns" not in grouper.__dict__
+    assert_frame_close(grouper.transform(X_cat), expected_cat, rtol=0, atol=0)
+    restored_grouper = pickle.loads(pickle.dumps(grouper))
+    assert_frame_close(restored_grouper.transform(X_cat), expected_cat, rtol=0, atol=0)
+
+    # _WindowTransformer (_time_series.py) and _Vectorizer (_text.py).
+    X_ts = pl.DataFrame({"v": [1.0, 2.0, 3.0, 4.0]})
+    roll = featrs.RollingAggregator(window=2).fit(X_ts)
+    expected_ts = roll.transform(X_ts)
+    with pytest.raises(InvalidInputError):
+        roll.fit(pl.DataFrame({"s1": ["a", "b"], "s2": ["c", "d"]}))
+    assert roll.__sklearn_is_fitted__()
+    assert roll.n_features_in_ == 1
+    assert list(roll.feature_names_in_) == ["v"]
+    assert_frame_close(roll.transform(X_ts), expected_ts, rtol=0, atol=0)
+
+    X_txt = pl.DataFrame({"doc": ["alpha beta", "beta gamma"]})
+    vec = featrs.CountVectorizer().fit(X_txt)
+    expected_txt = vec.transform(X_txt)
+    with pytest.raises(InvalidInputError):
+        vec.fit(pl.DataFrame({"d1": ["a"], "d2": ["b"]}))
+    assert vec.__sklearn_is_fitted__()
+    assert vec.n_features_in_ == 1
+    assert list(vec.feature_names_in_) == ["doc"]
+    assert_frame_close(vec.transform(X_txt), expected_txt, rtol=0, atol=0)
+
+
+def test_failed_fit_transform_output_conversion_preserves_prior_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import featrs._base as base_mod
+
+    X_first = pl.DataFrame({"a": [1.0, 2.0, 3.0, 4.0]})
+    X_second = pl.DataFrame({"b": [10.0, 20.0, 30.0, 40.0], "c": [5.0, 15.0, 25.0, 35.0]})
+    y = [0, 1, 0, 1]
+
+    scaler = featrs.StandardScaler().fit(X_first)
+    expected_scaler = scaler.transform(X_first)
+    sel = featrs.SelectKBest(k=1).fit(X_first, y)
+    expected_sel = sel.transform(X_first)
+
+    def broken_from_polars(*args, **kwargs):
+        raise ModuleNotFoundError("pandas unavailable")
+
+    monkeypatch.setattr(base_mod, "from_polars", broken_from_polars)
+
+    with pytest.raises(ModuleNotFoundError, match="pandas unavailable"):
+        scaler.fit_transform(X_second)
+    with pytest.raises(ModuleNotFoundError, match="pandas unavailable"):
+        sel.fit_transform(X_second, y)
+
+    monkeypatch.undo()
+    assert list(scaler.feature_names_in_) == ["a"]
+    assert_frame_close(scaler.transform(X_first), expected_scaler, rtol=0, atol=0)
+    assert list(sel.feature_names_in_) == ["a"]
+    assert_frame_close(sel.transform(X_first), expected_sel, rtol=0, atol=0)
+
+
+def test_concurrent_fit_interleaving_keeps_core_and_metadata_consistent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df_first = pl.DataFrame({"first": [1.0, 2.0, 3.0, 4.0]})
+    df_second = pl.DataFrame({"second": [10.0, 20.0, 30.0, 40.0], "third": [5.0, 15.0, 25.0, 35.0]})
+    expected_first = featrs.StandardScaler().fit_transform(df_first)
+
+    est = featrs.StandardScaler()
+    first_built = threading.Event()
+    second_done = threading.Event()
+    orig_make_native = featrs.StandardScaler._make_native
+
+    def staged_make_native(self: featrs.StandardScaler, df: pl.DataFrame, *args, **kwargs):
+        native = orig_make_native(self, df, *args, **kwargs)
+        if df.columns == ["first"]:
+            first_built.set()
+            assert second_done.wait(timeout=5.0)
+        return native
+
+    monkeypatch.setattr(featrs.StandardScaler, "_make_native", staged_make_native)
+
+    errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            est.fit(df_first)
+        except BaseException as exc:  # pragma: no cover - assertion helper
+            errors.append(exc)
+
+    def run_second() -> None:
+        try:
+            assert first_built.wait(timeout=5.0)
+            est.fit(df_second)
+        except BaseException as exc:  # pragma: no cover - assertion helper
+            errors.append(exc)
+        finally:
+            second_done.set()
+
+    t1 = threading.Thread(target=run_first)
+    t2 = threading.Thread(target=run_second)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+    assert not errors
+
+    # Thread 1 committed last: both native core and schema metadata must match df_first.
+    assert est.n_features_in_ == 1
+    assert list(est.feature_names_in_) == ["first"]
+    assert list(est.get_feature_names_out()) == ["first"]
+    assert est.mean_ is not None
+    assert est.mean_.shape == (1,)
+    assert_frame_close(est.transform(df_first), expected_first, rtol=0, atol=0)
+
+
+def test_concurrent_fit_and_transform_never_observe_torn_snapshot() -> None:
+    # Same column set in opposite orders and very different scales so any torn read
+    # between fitted column order and native scaler state produces mismatched values.
+    df_a = pl.DataFrame({"a": [1.0, 2.0, 3.0, 4.0], "b": [10.0, 20.0, 30.0, 40.0]})
+    df_b = pl.DataFrame({"b": [100.0, 200.0, 300.0, 400.0], "a": [1000.0, 2000.0, 3000.0, 4000.0]})
+    df_bad = pl.DataFrame({"a": [1.0, 2.0], "b": [5.0, 5.0]})
+    probe = pl.DataFrame({"a": [2.0, 3.0], "b": [20.0, 30.0]})
+
+    est_a = featrs.StandardScaler().set_output(transform="numpy").fit(df_a)
+    est_b = featrs.StandardScaler().set_output(transform="numpy").fit(df_b)
+    expected_a = est_a.transform(probe)
+    expected_b = est_b.transform(probe)
+    mean_a, mean_b = est_a.mean_, est_b.mean_
+    assert mean_a is not None
+    assert mean_b is not None
+
+    est = featrs.StandardScaler().set_output(transform="numpy").fit(df_a)
+    n_readers = 3
+    readers_started = threading.Barrier(n_readers + 1)
+    reader_counts = [0] * n_readers
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer(frame: pl.DataFrame, *, expect_error: bool = False) -> None:
+        try:
+            for _ in range(40):
+                if expect_error:
+                    with pytest.raises(ComputationError):
+                        est.fit(frame)
+                else:
+                    est.fit(frame)
+        except BaseException as exc:  # pragma: no cover - assertion helper
+            errors.append(exc)
+
+    def reader(idx: int) -> None:
+        try:
+            readers_started.wait(timeout=5.0)
+            while not stop.is_set():
+                out = est.transform(probe)
+                if not (np.allclose(out, expected_a) or np.allclose(out, expected_b)):
+                    raise AssertionError(f"Observed torn transform output: {out!r}")
+                names = list(est.get_feature_names_out())
+                if names not in (["a", "b"], ["b", "a"]):
+                    raise AssertionError(f"Observed invalid feature names: {names!r}")
+                mean = est.mean_
+                if mean is None or not (np.allclose(mean, mean_a) or np.allclose(mean, mean_b)):
+                    raise AssertionError(f"Observed torn mean_: {mean!r}")
+                restored = pickle.loads(pickle.dumps(est))
+                restored_out = restored.transform(probe)
+                if not (
+                    np.allclose(restored_out, expected_a) or np.allclose(restored_out, expected_b)
+                ):
+                    raise AssertionError(f"Observed torn pickled state: {restored_out!r}")
+                reader_counts[idx] += 1
+        except BaseException as exc:  # pragma: no cover - assertion helper
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader, args=(i,)) for i in range(n_readers)]
+    writers = [
+        threading.Thread(target=writer, args=(df_a,)),
+        threading.Thread(target=writer, args=(df_b,)),
+        threading.Thread(target=writer, args=(df_bad,), kwargs={"expect_error": True}),
+    ]
+    for t in readers:
+        t.start()
+    readers_started.wait(timeout=5.0)
+    for t in writers:
+        t.start()
+    for t in writers:
+        t.join(timeout=20.0)
+        assert not t.is_alive()
+    stop.set()
+    for t in readers:
+        t.join(timeout=20.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert all(count > 0 for count in reader_counts)
+    assert est.__sklearn_is_fitted__()
+    assert est.n_features_in_ == 2
+    assert list(est.feature_names_in_) == list(est.get_feature_names_out())
 
 
 def test_concurrent_transform(case: Case) -> None:

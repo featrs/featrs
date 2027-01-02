@@ -47,8 +47,9 @@ class _SelectorMixin:
         of ``transform`` keeps that order, so ``X[:, get_support()]`` equals
         ``transform(X)``.
         """
-        selected = set(self.get_feature_names_out())
-        mask = np.array([name in selected for name in self._input_names], dtype=bool)
+        fitted = self._check_fitted()
+        selected = set(fitted.core.feature_names_out(list(fitted.input_names)))
+        mask = np.array([name in selected for name in fitted.input_names], dtype=bool)
         return np.flatnonzero(mask) if indices else mask
 
 
@@ -62,9 +63,10 @@ class _ScoresMixin:
         Features that were not scored (columns that are not ``Float64``)
         are ``nan``.
         """
-        core = cast("_Scored", self._check_fitted())
+        fitted = self._check_fitted()
+        core = cast("_Scored", fitted.core)
         by_name = dict(core.scores() or [])
-        return np.array([by_name.get(n, np.nan) for n in self._input_names], dtype=np.float64)
+        return np.array([by_name.get(n, np.nan) for n in fitted.input_names], dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------

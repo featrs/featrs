@@ -11,10 +11,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from numbers import Integral
-from typing import Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from ._base import FeatrsTransformer, column_list
 from .exceptions import InvalidParameterError
+
+if TYPE_CHECKING:
+    import polars as pl
 
 __all__ = [
     "CyclicalEncoder",
@@ -34,9 +37,9 @@ class _WindowTransformer(FeatrsTransformer):
     _row_independent: ClassVar[bool] = False
     columns: Sequence[str] | None
 
-    def _resolved_columns(self) -> list[str]:
+    def _resolved_columns(self, df: pl.DataFrame) -> list[str]:
         columns = column_list(self.columns)
-        return list(self._input_names) if columns is None else columns
+        return list(df.columns) if columns is None else columns
 
 
 class Lagger(_WindowTransformer):
@@ -70,13 +73,13 @@ class Lagger(_WindowTransformer):
         self.columns = columns
         self.periods = periods
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         periods: list[int]
         if isinstance(self.periods, Integral):
             periods = [int(self.periods)]
         else:
             periods = list(cast("Sequence[int]", self.periods))
-        return {"columns": self._resolved_columns(), "periods": periods}
+        return {"columns": self._resolved_columns(df), "periods": periods}
 
 
 class RollingAggregator(_WindowTransformer):
@@ -136,9 +139,9 @@ class RollingAggregator(_WindowTransformer):
         self.function = function
         self.columns = columns
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         return {
-            "columns": self._resolved_columns(),
+            "columns": self._resolved_columns(df),
             "window": self.window,
             "max_rolling_work": self.max_rolling_work,
             "function": self.function,
@@ -190,9 +193,9 @@ class ExpandingAggregator(_WindowTransformer):
         self.min_periods = min_periods
         self.columns = columns
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         return {
-            "columns": self._resolved_columns(),
+            "columns": self._resolved_columns(df),
             "function": self.function,
             "min_periods": self.min_periods,
         }
@@ -278,9 +281,9 @@ class ExponentiallyWeightedMovingAverage(_WindowTransformer):
         self.ignore_na = ignore_na
         self.columns = columns
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         return {
-            "columns": self._resolved_columns(),
+            "columns": self._resolved_columns(df),
             "com": self.com,
             "span": self.span,
             "halflife": self.halflife,
@@ -333,9 +336,9 @@ class Difference(_WindowTransformer):
         self.pct_change = pct_change
         self.columns = columns
 
-    def _native_params(self) -> dict[str, Any]:
+    def _native_params_for(self, df: pl.DataFrame) -> dict[str, Any]:
         return {
-            "columns": self._resolved_columns(),
+            "columns": self._resolved_columns(df),
             "periods": self.periods,
             "pct_change": self.pct_change,
         }
